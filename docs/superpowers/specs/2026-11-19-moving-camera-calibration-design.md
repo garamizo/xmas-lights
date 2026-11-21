@@ -124,7 +124,7 @@ video ─> single decode pass (validated timestamps)
           └─> keyframe JPEGs (index/timestamp manifest)
                    └─> pycolmap SfM ─> poses + intrinsics
                                  │
-    observations (ID, x, y) at registered keyframes, ON-coverage check (add keyframes)
+         observations (ID, x, y) at registered keyframes
                                  │
        per-bulb robust triangulation (all candidate tracks per ID) + geometric checks
                                  │
@@ -133,8 +133,9 @@ video ─> single decode pass (validated timestamps)
                        header / snippet + report + results
 ```
 
-Modules (names are a proposal; the builder may adjust): `blinkcode.py`, `video.py`,
-`tracking.py`, `decode.py`, `sfm.py`, `triangulate.py`, `orient.py`, `export.py`,
+Modules (kept few on purpose): `blinkcode.py` (code + table generator),
+`track_decode.py` (video pass, tracking, clock, IDs), `sfm_triangulate.py` (keyframes,
+pycolmap, triangulation), `export.py` (orientation, normalization, gates, header, report),
 `cli.py` (`xmas-calibrate` via `[project.scripts]` in `pyproject.toml`).
 
 ### 3. Video input
@@ -146,15 +147,15 @@ Modules (names are a proposal; the builder may adjust): `blinkcode.py`, `video.p
   PyAV if OpenCV's backend does not provide them). Require finite, strictly increasing
   values; otherwise stop with an actionable error ("re-export the video at constant frame
   rate").
-- Optional downscale to a max height (default 1080). All pixel thresholds are specified at
-  1080p and scale with resolution.
+- Frames taller than 1080 px are downscaled to 1080 (fixed, not an option). All pixel
+  thresholds are specified at 1080p.
 
 ### 4. Bulb tracking (2D)
 
 - Detection per frame: bright compact blobs (local maxima of brightness above the local
   background by a margin; area limits scaled by image diagonal). Lamps, windows and
   reflections pass here; non-blinking ones are rejected by decoding, and blinking
-  reflections are handled in §7.
+  reflections are mostly outvoted by RANSAC in §7.
 - Prediction uses **local** motion, not one global warp: each track's displacement is
   predicted from the motion of nearby detected bulbs and nearby LK-tracked features within
   a radius (median), since bulbs and background sit at different depths. Prediction
@@ -177,7 +178,7 @@ Modules (names are a proposal; the builder may adjust): `blinkcode.py`, `video.p
   `(ON - OFF) / noise`. Tracks below a minimum contrast are not used for the clock and are
   not decoded. (A full-track median is not a valid threshold: words are 13 ON / 11 OFF.)
 - Global clock: per frame, compute the fraction of high-contrast tracks currently ON.
-  Fit slot period (search ±3 % around `SLOT_MS`) and phase over the whole recording by
+  Fit slot period (search ±3 % around the firmware's `SLOT_MS`, a constant in `blinkcode.py`) and phase over the whole recording by
   matching the preamble template only (slots 0–2 fully ON, slot 3 fully OFF); data slots
   carry no weight because their ON fraction varies by slot (144–256 of 400). Use frame
   timestamps, so VFR is handled. Require at least 3 complete words and a clear correlation
@@ -191,12 +192,11 @@ Modules (names are a proposal; the builder may adjust): `blinkcode.py`, `video.p
   erasure, invalid Manchester pair, or bad parity.
 - Track ID: decode every complete word. Accept the track's ID if at least 1 valid word
   decodes and no valid word disagrees; record the number of agreeing words as confidence.
-  If valid words disagree, split the track at the boundary between them and decode the
-  pieces separately (likely swap).
+  If valid words disagree (likely a swap), reject the whole track.
 - An ID is attached only to the frames of the span its words cover (plus the coasting
   margin), not to the whole track.
-- Multiple tracks with the same ID are kept as candidates; the 3D stage resolves them
-  (§7). No choice by word count.
+- Multiple tracks with the same ID are all kept; their observations are pooled per ID and
+  §7's RANSAC picks the consistent point. No choice by word count.
 
 ### 6. Camera poses (SfM)
 
@@ -211,11 +211,10 @@ Modules (names are a proposal; the builder may adjust): `blinkcode.py`, `video.p
 - Model checks: no model → "not enough texture or too fast"; several models → keep the
   largest and report how many keyframes were left out; < 70 % of keyframes registered →
   stop with advice. Angular coverage is checked after orientation (§8).
-- ON-coverage: after decoding, for each ID count registered keyframes where some candidate
-  track is detected ON. For IDs with fewer than 3 such views or less than the minimum
-  baseline angle, add frames where they are ON (preferring frames near registered ones),
-  register them by continuing the existing model, and recount. IDs still short are
-  reported.
+- ON-coverage is not repaired: IDs with fewer than 3 ON views in registered keyframes end
+  up "missing", are listed in the report, and count against the 90 % gate. (shortcut:
+  registering extra frames into the model is deferred until real recordings show many
+  such IDs.)
 - Pin a tested `pycolmap` version in `pyproject.toml`; a small integration test runs the
   SfM stage on a few synthetic or bundled images to catch API changes.
 
@@ -230,10 +229,9 @@ Modules (names are a proposal; the builder may adjust): `blinkcode.py`, `video.p
   positive depth in every inlier view. Refine over inliers with Huber least squares, poses
   fixed. Validity: ≥ 3 inlier views, max inlier ray angle ≥ 10°, positive depth everywhere,
   point covariance (from the Jacobian) below a limit. Failures make the ID "missing".
-- Reflections and duplicate candidates: if inliers from different candidate tracks support
-  two separate 3D points, prefer the point inside the tree hull (near the bulb cloud's
-  axis and close to its strand neighbours by index). If neither is clearly better, mark the
-  ID "ambiguous" (treated as missing for the gates) and list it in the report.
+- Reflections and duplicates: RANSAC keeps the point with the most inlier views. If a
+  second, separate point also has ≥ 3 inlier views, mark the ID "ambiguous" (treated as
+  missing for the gates) and list it in the report; no attempt to pick the real one.
 
 ### 8. Orientation, normalization and output
 
@@ -263,7 +261,8 @@ Modules (names are a proposal; the builder may adjust): `blinkcode.py`, `video.p
 ### 9. Gates, header writing and exit codes
 
 Structural validation (always enforced, `--force` cannot bypass):
-- `--num-bulbs` ≤ 512 and equal to `NUM_LEDS` parsed from the target header.
+- Bulb count = `NUM_LEDS` parsed from the target header (400 when no `--header`); must be
+  ≤ 512 and equal to the firmware table's count.
 - Exactly one finite XYZ row per ID; every value within [-128, 127] before conversion
   (out of range is an error, never clamped silently).
 - The header contains exactly one `cartesian` array and one each of the `height` and
@@ -287,16 +286,11 @@ Writing:
 
 ### 10. CLI and work directory
 
-`xmas-calibrate VIDEO [--header PATH] [--work-dir DIR] [--slot-ms 100] [--num-bulbs 400]
-[--max-height 1080] [--force]`
+`xmas-calibrate VIDEO [--header PATH] [--force]`
 
-- Work dir defaults to `<video-stem>_calib/` next to the video. It caches stage outputs so
-  a rerun skips finished work.
-- Cache contract: each stage writes its outputs plus a `stage.json` with a fingerprint of
-  its inputs (video size, mtime and a hash of the first and last MB; relevant CLI options;
-  package version; upstream stage fingerprints). A stage is reused only if its fingerprint
-  matches and its completion marker exists (written last, after the outputs). Any mismatch
-  reruns that stage and everything downstream.
+- Output dir is `<video-stem>_calib/` next to the video, overwritten on each run. No stage
+  cache: every run starts from the video. (shortcut: add a cache for the SfM stage only if
+  its runtime turns out to hurt.)
 - Prints a short summary: reconstructed / filled / ambiguous / total, median reprojection
   error, gate results, where files went, exit status.
 
@@ -319,17 +313,14 @@ Development tests (`pytest`, new dev extra, `tests/`):
 - Clock recovery on synthetic timestamps at 30 and 60 fps, VFR jitter, ±1 % clock mismatch:
   slot boundaries within 5 ms over a 3-minute recording; no clock reported when the
   preamble is absent.
-- Synthetic video: blinking dots at several depths under a moving projective camera over
-  a textured background, with constant-light distractors, a mirrored (blinking) copy of
-  part of the tree, branch occlusions and close bulb pairs. ≥ 95 % of visible IDs decoded,
-  0 wrong IDs in the final 3D result, mirrored copies resolved or marked ambiguous.
+- One small synthetic video: blinking dots at two depths under a moving projective camera
+  over a textured background, plus a constant-light distractor. ≥ 95 % of visible IDs
+  decoded, 0 wrong IDs. The real recording is the test for occlusions and reflections.
 - Triangulation with noisy known cameras: points within noise bounds; low-angle and
   negative-depth cases rejected.
 - Orientation: known tilt, sign and handedness recovered, including after int8 rounding.
 - Header writer on a copy of the real `coordinates.h`: only the array and two constants
   change; structural failures and write failures leave the original untouched.
-- Cache: changed options or video invalidate downstream stages; an interrupted stage is
-  rerun.
 - pycolmap integration smoke test (§6).
 
 Release validation (manual, by the user):
