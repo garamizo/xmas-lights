@@ -147,7 +147,7 @@ pycolmap, triangulation), `export.py` (orientation, normalization, gates, header
   PyAV if OpenCV's backend does not provide them). Require finite, strictly increasing
   values; otherwise stop with an actionable error ("re-export the video at constant frame
   rate").
-- Frames taller than 1080 px are downscaled to 1080 (fixed, not an option). All pixel
+- Frames whose shorter side exceeds 1080 px are downscaled so it is 1080 (fixed, not an option). All pixel
   thresholds are specified at 1080p.
 
 ### 4. Bulb tracking (2D)
@@ -184,8 +184,10 @@ pycolmap, triangulation), `export.py` (orientation, normalization, gates, header
   timestamps, so VFR is handled. Require at least 3 complete words and a clear correlation
   peak (best phase beats the next-best phase by a margin); otherwise stop with "clock not
   found". Dropped frames are missing samples (erasures), not errors.
-- Timing accuracy requirement: predicted slot boundaries stay within 10 ms of truth across
-  the whole recording. Slot samples use only frames in the middle 50 % of the slot.
+- Timing accuracy requirement: predicted slot boundaries stay within 10 ms, or half a frame
+  interval when the frame rate is commensurate with SLOT_MS (e.g. 30 fps / 100 ms), across
+  the whole recording (at commensurate rates a boundary is only observable to a frame gap;
+  the middle-50 % sampling window, +-25 ms, absorbs it). Slot samples use only frames in the middle 50 % of the slot.
 - Per track, per complete word: re-estimate ON/OFF levels from that word's own preamble
   (slots 0–2 ON, slot 3 OFF), which tracks exposure changes. Each slot value is the median
   of its samples; a slot with no valid sample is an erasure. Reject the word on any

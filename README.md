@@ -10,8 +10,8 @@
 6. Flash `Arduino/xmas_light_alexa`
 
 `xmas-calibrate VIDEO [--header PATH] [--force]` writes `<video-stem>_calib/` next to the video:
-`report.png`, `results.json`, `results.npz`, `coordinates_snippet.h`, `keyframes/`. Check
-`report.png`. The header is only replaced when every quality gate passes (>= 90 % of bulbs
+`report.png`, `results.json`, `results.npz`, `coordinates_snippet.h`, `keyframes/`, `sfm/`. Check
+`report.png`. The header is only replaced when every quality gate passes, or with `--force` (>= 90 % of bulbs
 reconstructed, median reprojection error < 2 px at 1080p-equivalent, >= 270 deg angular
 coverage, strand continuity). The header's bulb count must match the firmware's `NUM_LEDS`.
 
