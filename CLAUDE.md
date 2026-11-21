@@ -13,19 +13,18 @@ of every bulb, so the firmware can draw space-dependent patterns.
     from `coordinates.h` (`const int8_t cartesian[NUM_LEDS][3]`). `credentials.h` is
     gitignored.
   - `pulsing/`, `test_blink/` — small hardware test sketches.
-- `src/xmas_lights/` — current Python calibration library (installed editable, `pip install -e .`).
+- `src/xmas_lights/` — current Python calibration library (installed editable).
   - `core.py` — video decode: `read_video`, `select_frames` (finds the last full cycle via
     global brightness transitions), `filter_frames` (averages the frames of each digit),
     `digits_from_frame` (hue -> digit), `xy_from_image` (per-ID blob centroid),
-    `init_camera_pose` (pairwise essential matrix), `solve_pose_graph`,
+    `init_camera_pose` (essential matrix of each view vs view 0 -> poses),
     `init_world_positions` (triangulation), `filt_sequence_inliers`.
   - `ba.py` — PyTorch LBFGS bundle adjustment (`torch_least_squares`,
     `ba_residuals_batch`; params = poses of views 1..N-1 as rotvec+t, bulb points, one
     shared focal length; view 0 is the origin).
 - `notebooks/bundle_adjust_tree.ipynb` — the end-to-end calibration driver; prints the
   `cartesian` array to paste into `coordinates.h`.
-  Older (2020–2023) versions live only in git history (removed in the cleanup on
-  `feat/moving-camera`).
+- Older (2020–2023) scripts, MATLAB and notebooks are only in git history (before 84aa39f).
 
 ## Calibration pipeline (current)
 
@@ -50,5 +49,5 @@ of every bulb, so the firmware can draw space-dependent patterns.
 ```
 python3 -m venv .env && . .env/bin/activate
 pip install --upgrade pip setuptools wheel
-pip install -e .[notebook]
+pip install -e '.[notebook]'
 ```

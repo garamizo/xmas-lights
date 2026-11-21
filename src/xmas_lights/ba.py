@@ -138,7 +138,7 @@ def ba_residuals_batch(x, obs, cameraMatrix):
     cam_params = x[:6*(num_views-1)]
     pts  = x[6*(num_views-1):-1].reshape(-1, 3)
 
-    K = cameraMatrix.clone()
+    K = cameraMatrix.to(x.dtype).clone()
     K[0,0] = x[-1]
     K[1,1] = x[-1]
 

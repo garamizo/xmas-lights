@@ -33,7 +33,7 @@ Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope CurrentUser  # give per
 Update pip and build tools
 ```
 pip install --upgrade pip setuptools wheel
-pip install -e .[notebook]
+pip install -e '.[notebook]'
 ```
 Verify installation
 ```
