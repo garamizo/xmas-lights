@@ -1,4 +1,5 @@
 """Orientation, normalization, gap fill, quality gates and header writing (spec §8-9)."""
+import json
 import os
 import re
 import shutil
@@ -165,7 +166,8 @@ def update_header(text: str, cart: np.ndarray, height: float, diameter: float) -
     new = {"height": f"{height:g}", "diameter": f"{diameter:g}", "cartesian": _rows(cart)}
     parts = _outside(text, spans)
     out = parts[0] + "".join(new[name] + parts[k + 1] for k, (_, _, name) in enumerate(spans))
-    assert _outside(out, _spans(out)) == parts, "header text outside the replaced spans changed"
+    if _outside(out, _spans(out)) != parts:
+        raise CalibrationError("internal error: header text outside the replaced spans changed; not writing")
     return out
 
 
@@ -197,3 +199,71 @@ def write_header_atomic(path: Path, text: str) -> None:
         if tmp is not None and os.path.exists(tmp):
             os.unlink(tmp)
         raise CalibrationError(f"could not write {path}: {e}") from e
+
+
+def _ids(mask: np.ndarray) -> str:
+    return ", ".join(map(str, np.flatnonzero(mask))) or "none"
+
+
+def _report_png(path: Path, r: dict) -> None:
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    cart = r["cart"].astype(float)
+    filled = r["filled"]
+    n = len(cart)
+    fig = plt.figure(figsize=(18, 11))
+    for k, az in enumerate((0, 120, 240)):
+        ax = fig.add_subplot(2, 3, k + 1, projection="3d")
+        ax.scatter(*cart[~filled].T, c=np.flatnonzero(~filled), cmap="viridis", vmin=0, vmax=n, s=8)
+        ax.scatter(*cart[filled].T, c="red", marker="x", s=20)
+        ax.view_init(elev=10, azim=az)
+        ax.set_title(f"bulbs, azimuth {az} deg (x = filled)")
+    ax = fig.add_subplot(2, 3, 4)
+    c = r["centers_tree"]
+    ax.plot(c[:, 0], c[:, 1], ".-", ms=3)
+    ax.scatter(*cart[~filled, :2].T, s=3, c="green")
+    ax.set_aspect("equal")
+    ax.set_title("camera path, top view")
+    ax = fig.add_subplot(2, 3, 5)
+    ax.bar(np.arange(n), [f.n_views for f in r["fits"]], width=1.0, color="gray")
+    ax.set_xlabel("bulb ID")
+    ax.set_ylabel("views")
+    ax2 = ax.twinx()
+    ax2.plot(np.arange(n), [f.rms_px for f in r["fits"]], "r.", ms=3)
+    ax2.set_ylabel("rms px at 1080p", color="red")
+    ax.set_title("views and reprojection error per bulb")
+    ax = fig.add_subplot(2, 3, 6)
+    ax.axis("off")
+    status = np.array([f.status for f in r["fits"]])
+    lines = [f"missing: {_ids(status == 'missing')}", f"ambiguous: {_ids(status == 'ambiguous')}",
+             f"filled: {_ids(filled)}", f"flagged fills: {_ids(r['flagged'])}", ""]
+    lines += [f"{'PASS' if ok else 'FAIL'} {name}: {msg}" for name, ok, msg in r["gates"]]
+    ax.text(0, 1, "\n".join(lines), va="top", family="monospace", fontsize=8, wrap=True)
+    fig.tight_layout()
+    fig.savefig(path, dpi=80)
+    plt.close(fig)
+
+
+def save_outputs(out_dir: Path, r: dict) -> None:
+    out_dir = Path(out_dir)
+    frames = sorted(r["poses"])
+    results = {
+        "bulbs": [{"id": i, "status": f.status, "views": f.n_views,
+                   "rms_px": float(f.rms_px) if np.isfinite(f.rms_px) else None,  # JSON has no NaN
+                   "filled": bool(r["filled"][i]), "flagged": bool(r["flagged"][i])}
+                  for i, f in enumerate(r["fits"])],
+        "gates": [{"name": name, "passed": ok, "detail": msg} for name, ok, msg in r["gates"]],
+        "camera": r["camera_params"],
+        "height": r["height"], "diameter": r["diameter"],
+    }
+    try:
+        (out_dir / "coordinates_snippet.h").write_text(snippet(r["cart"], r["height"], r["diameter"]))
+        (out_dir / "results.json").write_text(json.dumps(results, indent=1))
+        np.savez(out_dir / "results.npz", points_world=r["points_world"], points_tree=r["points_tree"],
+                 cart=r["cart"], centers_tree=r["centers_tree"], pose_frames=np.array(frames),
+                 poses=np.array([r["poses"][f] for f in frames]))
+        _report_png(out_dir / "report.png", r)
+    except OSError as e:
+        raise CalibrationError(f"could not write outputs to {out_dir}: {e}") from e

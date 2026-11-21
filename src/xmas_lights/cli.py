@@ -1,0 +1,103 @@
+"""`xmas-calibrate VIDEO [--header PATH] [--force]`: bulb coordinates from a walk-around video (spec §10)."""
+import argparse
+import shutil
+import sys
+from pathlib import Path
+
+import numpy as np
+
+from xmas_lights import CalibrationError
+from xmas_lights.blinkcode import MAX_BULBS
+from xmas_lights.export import (
+    coverage_deg, evaluate_gates, gap_fill, normalize, orient, parse_num_leds, save_outputs, to_int8,
+    tree_dims, update_header, write_header_atomic)
+from xmas_lights.sfm_triangulate import camera_centers, camera_ups, observations, run_sfm, triangulate
+from xmas_lights.track_decode import assign_ids, fit_clock, scan_video
+
+DEFAULT_BULBS = 400
+
+
+def _read(path: Path) -> str:
+    try:
+        return path.read_text()
+    except OSError as e:
+        raise CalibrationError(f"cannot read {path}: {e}") from e
+
+
+def bulb_count(header: Path | None) -> int:
+    if header is None:
+        return DEFAULT_BULBS
+    n = parse_num_leds(_read(header))
+    table = header.parent.parent / "calibrate_xmas_tree_binary" / "code_table.h"
+    n_table = parse_num_leds(_read(table))
+    if n != n_table:
+        raise CalibrationError(
+            f"{header} has NUM_LEDS {n} but the firmware table {table} has {n_table}; "
+            "regenerate the table with `python -m xmas_lights.blinkcode` and reflash")
+    if n > MAX_BULBS:
+        raise CalibrationError(f"NUM_LEDS {n} exceeds the blink code limit of {MAX_BULBS}")
+    return n
+
+
+def run(video: Path, header: Path | None, force: bool) -> int:
+    n = bulb_count(header)
+    out = video.parent / f"{video.stem}_calib"
+    try:
+        shutil.rmtree(out, ignore_errors=True)
+        out.mkdir()
+    except OSError as e:
+        raise CalibrationError(f"cannot create output dir {out}: {e}") from e
+
+    scan = scan_video(video, out / "keyframes")
+    clock = fit_clock(scan.tracks)
+    decoded = assign_ids(scan.tracks, clock, n)
+    cams = run_sfm(scan.keyframes, out / "keyframes", out / "sfm")
+    obs = observations(decoded, cams.poses)  # unfiltered: track numbers index into `decoded`
+    points_world, fits = triangulate(obs, cams, n)
+    R, warning = orient(points_world, camera_centers(cams), camera_ups(cams))
+    if warning:
+        print(f"warning: {warning}")
+    points_tree, T = normalize(points_world, R)
+    centers_tree = camera_centers(cams) @ T[:3, :3].T + T[:3, 3]
+    filled_pts, filled, flagged = gap_fill(points_tree)
+    cart = to_int8(filled_pts)
+    height, diameter = tree_dims(cart, ~filled)
+    gates = evaluate_gates(fits, points_tree, coverage_deg(centers_tree))
+    save_outputs(out, dict(
+        cart=cart, height=height, diameter=diameter, points_world=points_world, points_tree=points_tree,
+        fits=fits, filled=filled, flagged=flagged, centers_tree=centers_tree, poses=cams.poses, gates=gates,
+        camera_params={"model": cams.camera.model.name, "params": list(map(float, cams.camera.params))}))
+
+    passed = all(ok for _, ok, _ in gates)
+    if header is not None and (passed or force):
+        write_header_atomic(header, update_header(_read(header), cart, height, diameter))
+    status = np.array([f.status for f in fits])
+    rms = [f.rms_px for f in fits if f.status == "ok"]
+    code = 0 if passed or force else 2
+    print(f"reconstructed {(status == 'ok').sum()} / filled {filled.sum()} / ambiguous "
+          f"{(status == 'ambiguous').sum()} / total {n}")
+    print(f"median reprojection error {np.median(rms) if rms else float('nan'):.2f} px at 1080p")
+    for _, ok, msg in gates:
+        print(f"  {'✓' if ok else '✗'} {msg}")
+    if not passed:
+        print("quality gates failed" + (", bypassed by --force" if force else "; header left untouched"))
+    print(f"outputs: {out}" + (f"; header: {header}" if header is not None and code == 0 else ""))
+    print(f"exit status {code}")
+    return code
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(prog="xmas-calibrate", description="Calibrate bulb coordinates from a video.")
+    p.add_argument("video", type=Path)
+    p.add_argument("--header", type=Path, help="coordinates.h to update (default: 400 bulbs, no header)")
+    p.add_argument("--force", action="store_true", help="write the header even if quality gates fail")
+    a = p.parse_args(argv)
+    try:
+        return run(a.video, a.header, a.force)
+    except CalibrationError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

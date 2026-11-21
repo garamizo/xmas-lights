@@ -1,0 +1,143 @@
+import json
+from pathlib import Path
+
+import numpy as np
+import pycolmap
+import pytest
+from synth import make_scene, render_video
+
+from xmas_lights import CalibrationError, cli
+from xmas_lights.blinkcode import code_table_h
+from xmas_lights.export import normalize
+from xmas_lights.sfm_triangulate import Cameras
+
+HEADER = Path(__file__).parents[1] / "Arduino" / "xmas_light_alexa" / "coordinates.h"
+
+
+def make_tree(tmp, n_leds, n_table=None):
+    h = tmp / "Arduino" / "xmas_light_alexa" / "coordinates.h"
+    h.parent.mkdir(parents=True)
+    h.write_text(HEADER.read_text().replace("#define NUM_LEDS    400", f"#define NUM_LEDS    {n_leds}"))
+    table = tmp / "Arduino" / "calibrate_xmas_tree_binary" / "code_table.h"
+    table.parent.mkdir(parents=True)
+    table.write_text(code_table_h(n_table or n_leds))
+    return h
+
+
+def stub_sfm(monkeypatch, scene):
+    def run_sfm(keyframes, image_dir, work_dir):
+        w, h = scene.size
+        cam = pycolmap.Camera.create_from_model_name(1, "SIMPLE_RADIAL", scene.K[0, 0], w, h)
+        cam.params = [scene.K[0, 0], w / 2, h / 2, 0.0]
+        return Cameras(cam, {k: scene.poses[k] for k, _, _ in keyframes}, len(keyframes))
+    monkeypatch.setattr(cli, "run_sfm", run_sfm)
+
+
+def render(tmp_path_factory, name, **kw):
+    tmp = tmp_path_factory.mktemp(name)
+    room = kw.pop("room", False)
+    scene = make_scene(**kw)
+    render_video(scene, tmp / "v.mp4", distractor=True, room=room)
+    return scene, tmp
+
+
+def ok_mask(video):
+    res = json.loads((video.parent / "v_calib" / "results.json").read_text())
+    return np.array([b["status"] == "ok" for b in res["bulbs"]])
+
+
+def best_z_rotation(a, b):
+    """Rotation about z (applied to a) that best matches b, both (N, 3)."""
+    U, _, Vt = np.linalg.svd(a[:, :2].T @ b[:, :2])
+    R2 = U @ np.diag([1, np.sign(np.linalg.det(U @ Vt))]) @ Vt
+    return a @ np.block([[R2, np.zeros((2, 1))], [np.zeros((1, 2)), np.ones((1, 1))]])
+
+
+def header_cart(text, n):
+    body = text[text.index("cartesian[NUM_LEDS][3] = {") :].split("};")[0]
+    rows = [r.strip(" {},") for r in body.splitlines()[1:]]
+    return np.array([[int(v) for v in r.split(",")] for r in rows[:n]], float)
+
+
+@pytest.fixture(scope="module")
+def full_orbit(tmp_path_factory):
+    return render(tmp_path_factory, "full", n_bulbs=100, seconds=30, orbit_deg=360)
+
+
+@pytest.fixture(scope="module")
+def half_orbit(tmp_path_factory):
+    return render(tmp_path_factory, "half", n_bulbs=100, seconds=30, orbit_deg=150)
+
+
+def test_cli_full_orbit_writes_header(full_orbit, tmp_path, monkeypatch):
+    scene, vdir = full_orbit
+    stub_sfm(monkeypatch, scene)
+    h = make_tree(tmp_path, 100)
+    old = h.read_text()
+    video = vdir / "v.mp4"
+    assert cli.main([str(video), "--header", str(h)]) == 0
+    assert h.with_suffix(".h.bak").read_text() == old
+    ok = ok_mask(video)
+    assert ok.mean() >= 0.9
+    new = h.read_text()
+    tail = old.index("class AngularPattern")
+    assert new[new.index("class AngularPattern") :] == old[tail:]
+    # truth normalized the same way: same rotation (identity up to heading) and same bulb set
+    _, T = normalize(np.where(ok[:, None], scene.points, np.nan), np.eye(3))
+    truth = scene.points @ T[:3, :3].T + T[:3, 3]
+    got = best_z_rotation(header_cart(new, 100), truth)
+    err = np.linalg.norm(got - truth, axis=1)[ok]
+    assert np.quantile(err, 0.95) <= 3, np.sort(err)[-10:]
+
+
+def test_cli_half_orbit_exit_2(half_orbit, tmp_path, monkeypatch):
+    scene, vdir = half_orbit
+    stub_sfm(monkeypatch, scene)
+    h = make_tree(tmp_path, 100)
+    old = h.read_bytes()
+    video = vdir / "v.mp4"
+    assert cli.main([str(video), "--header", str(h)]) == 2
+    assert h.read_bytes() == old
+    out = vdir / "v_calib"
+    for name in ("coordinates_snippet.h", "report.png", "results.json", "results.npz"):
+        assert (out / name).exists(), name
+    assert cli.main([str(video), "--header", str(h), "--force"]) == 0
+    assert h.read_bytes() != old
+
+
+def test_cli_count_mismatch_not_forced(tmp_path, capsys):
+    h = make_tree(tmp_path, 401, n_table=100)
+    old = h.read_bytes()
+    assert cli.main([str(tmp_path / "missing.mp4"), "--header", str(h), "--force"]) == 1
+    assert h.read_bytes() == old
+    err = capsys.readouterr().err
+    assert "401" in err and "100" in err
+
+
+def test_cli_sfm_failure_message(full_orbit, tmp_path, monkeypatch, capsys):
+    _, vdir = full_orbit
+
+    def fail(*a):
+        raise CalibrationError("not enough texture or the camera moved too fast")
+    monkeypatch.setattr(cli, "run_sfm", fail)
+    assert cli.main([str(vdir / "v.mp4")]) == 1
+    err = capsys.readouterr().err
+    assert "texture" in err and "Traceback" not in err
+
+
+@pytest.mark.slow
+def test_cli_real_sfm_handoff(tmp_path_factory):
+    scene, vdir = render(tmp_path_factory, "room", n_bulbs=50, seconds=20, orbit_deg=120, room=True)
+    video = vdir / "v.mp4"
+    # gates run over the default 400 IDs, so the reconstructed gate fails without --header
+    assert cli.main([str(video)]) in (0, 2)
+    ok = ok_mask(video)[:50]
+    assert ok.mean() >= 0.8
+    pts = np.load(vdir / "v_calib" / "results.npz")["points_tree"][:50][ok]
+    # similarity-align the truth onto the tree-unit points, so errors are in tree units
+    a, b = scene.points[ok] - scene.points[ok].mean(0), pts - pts.mean(0)
+    U, S, Vt = np.linalg.svd(a.T @ b)
+    D = np.diag([1, 1, np.sign(np.linalg.det(U @ Vt))])
+    s = (S * np.diag(D)).sum() / (a ** 2).sum()
+    err = np.linalg.norm(s * a @ (U @ D @ Vt) - b, axis=1)
+    assert np.quantile(err, 0.95) <= 5, np.sort(err)[-10:]
