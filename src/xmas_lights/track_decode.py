@@ -6,11 +6,12 @@ from pathlib import Path
 import cv2
 import numpy as np
 from scipy.optimize import linear_sum_assignment, minimize_scalar
+from scipy.spatial import cKDTree
 
 from xmas_lights import CalibrationError
 from xmas_lights.blinkcode import SLOT_MS, WORD_SLOTS, decode
 
-# pixel values are for 1080p and scale with image height (areas with the diagonal)
+# pixel values are for 1080p and scale with the shorter image side (areas with its square)
 TOPHAT_PX = 41
 MARGIN = 60  # gray levels above the local background
 MIN_AREA, MAX_AREA = 4, 800
@@ -19,10 +20,12 @@ GATE_PX, GATE_GROWTH_PX = 6, 2  # gate radius, plus this per coasted frame
 MIN_NEIGHBORS = 1  # a track counts as its own neighbour: LK corners (background) suffer parallax
 SAMPLE_HALF = 2  # 5x5 window
 MAX_COAST_MS = 3 * SLOT_MS
-MERGE_AREA, MERGE_AXIS, MERGE_SHAPE_MIN_AREA = 2.0, 1.6, 8  # two bulbs in one blob: sampled intensity mixes their words
+MERGE_AREA, MERGE_AXIS, MERGE_SHAPE_MIN_AREA = 3.0, 1.6, 8  # two bulbs in one blob: sampled intensity mixes their words
+MERGE_K = 8  # area is compared with the median of this many nearest blobs: brightness varies across the tree
 
 
-def read_frames(path: str | Path, max_height: int = 1080) -> Iterator[tuple[int, float, np.ndarray]]:
+def read_frames(path: str | Path, max_side: int = 1080) -> Iterator[tuple[int, float, np.ndarray]]:
+    """Frames downscaled so the shorter side is at most max_side."""
     cap = cv2.VideoCapture(str(path))
     if not cap.isOpened():
         raise CalibrationError(f"cannot open video {path}")
@@ -37,8 +40,9 @@ def read_frames(path: str | Path, max_height: int = 1080) -> Iterator[tuple[int,
                 raise CalibrationError(
                     f"bad timestamp {t} ms at frame {i} of {path}: re-export the video at constant frame rate")
             h, w = bgr.shape[:2]
-            if h > max_height:
-                bgr = cv2.resize(bgr, (round(w * max_height / h), max_height), interpolation=cv2.INTER_AREA)
+            if min(h, w) > max_side:
+                f = max_side / min(h, w)
+                bgr = cv2.resize(bgr, (round(w * f), round(h * f)), interpolation=cv2.INTER_AREA)
             yield i, t, bgr
             prev, i = t, i + 1
     finally:
@@ -46,7 +50,7 @@ def read_frames(path: str | Path, max_height: int = 1080) -> Iterator[tuple[int,
 
 
 def _background(gray):
-    k = 2 * round(TOPHAT_PX * gray.shape[0] / 1080 / 2) + 1
+    k = 2 * round(TOPHAT_PX * min(gray.shape) / 1080 / 2) + 1
     return cv2.morphologyEx(gray, cv2.MORPH_OPEN, np.ones((k, k), np.uint8))
 
 
@@ -55,9 +59,9 @@ def detect_blobs(gray: np.ndarray) -> np.ndarray:
 
 
 def _detect_blobs(gray):
-    """Blob centroids (K, 2) and merged flags (K,): area > MERGE_AREA x frame median, or axis ratio > MERGE_AXIS."""
-    h, w = gray.shape
-    a = np.hypot(w, h) / np.hypot(1920, 1080)
+    """Blob centroids (K, 2) and merged flags (K,): area > MERGE_AREA x median of the MERGE_K nearest blobs,
+    or axis ratio > MERGE_AXIS."""
+    a = min(gray.shape) / 1080
     top = gray - _background(gray)  # top-hat; opening <= gray, so no underflow
     n, lab, stats, _ = cv2.connectedComponentsWithStats((top > MARGIN).astype(np.uint8))
     area = stats[1:, cv2.CC_STAT_AREA]
@@ -77,7 +81,11 @@ def _detect_blobs(gray):
     ratio = np.sqrt(lmax / np.maximum(lmin, 1e-9))
     # a few pixels cannot show a shape: their minor-axis variance is ~0 and the ratio explodes
     shaped = m >= MERGE_SHAPE_MIN_AREA * a * a
-    merged = (m > MERGE_AREA * np.median(m)) | (shaped & (ratio > MERGE_AXIS)) if len(m) else np.zeros(0, bool)
+    merged = shaped & (ratio > MERGE_AXIS)
+    if len(m) > 1:
+        k = min(MERGE_K, len(m) - 1)
+        near = cKDTree(xy).query(xy, k + 1)[1][:, 1:]  # column 0 is the blob itself
+        merged |= m > MERGE_AREA * np.median(m[near], axis=1)
     return xy, merged
 
 
@@ -96,6 +104,7 @@ class Scan:
     frame_t_ms: np.ndarray
     keyframes: list[tuple[int, float, str]]
     image_size: tuple[int, int]
+    merged_fraction: float  # of all detections; high = bulbs too close in the image, intensity samples lost
 
 
 class _Live:
@@ -213,10 +222,11 @@ def scan_video(path, keyframe_dir: Path, n_keyframes: int = 250, seed: int = 0) 
         keyframes.append((k, t, name))
 
     live, done, frame_t, prev_gray, corners, w_idx, t0 = [], [], [], None, None, 0, None
+    n_det = n_merged = 0
     for k, t, bgr in read_frames(path):
         gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
         h, w = gray.shape
-        s = h / 1080
+        s = min(h, w) / 1080
         frame_t.append(t)
         t0 = t if t0 is None else t0
 
@@ -230,6 +240,7 @@ def scan_video(path, keyframe_dir: Path, n_keyframes: int = 250, seed: int = 0) 
             best = (sharp, k, t, bgr.copy())
 
         dets, merged = _detect_blobs(gray)
+        n_det, n_merged = n_det + len(dets), n_merged + merged.sum()
         pred, corners = _predict(live, prev_gray, gray, s, corners)
         gates = np.array([(GATE_PX + GATE_GROWTH_PX * tr.coasted()) * s for tr in live])
         pairs, ended = _associate(pred, gates, dets)
@@ -270,7 +281,8 @@ def scan_video(path, keyframe_dir: Path, n_keyframes: int = 250, seed: int = 0) 
         raise CalibrationError(f"no frames in video {path}")
     if best is not None:
         close_window()
-    return Scan([tr.finish() for tr in done + live], np.array(frame_t), keyframes, (w, h))
+    return Scan([tr.finish() for tr in done + live], np.array(frame_t), keyframes, (w, h),
+                float(n_merged / max(n_det, 1)))
 
 
 @dataclass

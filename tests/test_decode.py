@@ -172,6 +172,7 @@ def short_scan(tmp_path_factory):
 
 def test_end_to_end_synthetic_video(short_scan):
     scene, scan = short_scan
+    assert 0 <= scan.merged_fraction < 0.1, scan.merged_fraction
     clock = fit_clock(scan.tracks)
     assert_frames_classified(clock, scene.t_ms, SLOT_MS, scene.word_offset_ms)
     out = assign_ids(scan.tracks, clock, num_bulbs=len(scene.points))

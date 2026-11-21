@@ -133,7 +133,7 @@ def _refine(cam, P, xy, X0):
 def triangulate(obs: dict[int, list[tuple[int, int, float, float]]], cams: Cameras,
                 num_bulbs: int) -> tuple[np.ndarray, list[BulbFit]]:
     cam = cams.camera
-    px = cam.height / 1080
+    px = min(cam.height, cam.width) / 1080
     centers = camera_centers(cams)
     scale = np.median(pdist(centers)) if len(centers) > 1 else 0.0
     rng = np.random.default_rng(0)

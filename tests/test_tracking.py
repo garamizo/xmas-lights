@@ -27,6 +27,15 @@ def test_read_frames_downscales_and_timestamps(big_video):
         assert abs(t - i * 1000 / 30) < 1
 
 
+def test_read_frames_keeps_portrait_1080(tmp_path):
+    path = tmp_path / "portrait.mp4"
+    out = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"mp4v"), 30, (1080, 1920))
+    for i in range(3):
+        out.write(np.full((1920, 1080, 3), 40 * i, np.uint8))
+    out.release()
+    assert [bgr.shape for _, _, bgr in read_frames(path)] == [(1920, 1080, 3)] * 3
+
+
 def test_read_frames_rejects_bad_timestamps(big_video, monkeypatch):
     real = cv2.VideoCapture
 
@@ -64,6 +73,33 @@ def test_detect_blobs_finds_dots():
     d = np.linalg.norm(found[:, None] - truth[None], axis=2)
     assert d.min(1).max() < 1 and d.min(0).max() < 1
     assert detect_blobs(np.full((1080, 1920), 80, np.uint8)).shape == (0, 2)
+
+
+def test_detect_blobs_same_in_portrait():
+    rng = np.random.default_rng(1)
+    img = np.zeros((1080, 1920))
+    ys, xs = np.mgrid[:1080, :1920]
+    for x, y in np.stack([rng.uniform(50, 1870, 30), rng.uniform(50, 1030, 30)], 1):
+        img += 150 * np.exp(-((xs - x) ** 2 + (ys - y) ** 2) / (2 * 1.2 ** 2))
+    land = np.clip(img, 0, 255).astype(np.uint8)
+    a, b = detect_blobs(land), detect_blobs(np.ascontiguousarray(land.T))
+    assert len(a) == len(b) > 0
+    assert np.abs(np.sort(a, 0) - np.sort(b[:, ::-1], 0)).max() < 1e-6
+
+
+def test_detect_blobs_brightness_spread_not_merged():
+    rng = np.random.default_rng(0)
+    gx, gy = np.meshgrid(np.arange(20), np.arange(10))
+    truth = np.stack([100 + 85 * gx.ravel(), 100 + 90 * gy.ravel()], 1) + rng.uniform(-20, 20, (200, 2))
+    amp = 100 * 16 ** rng.uniform(0, 1, 200)  # 16x brightness spread; bright bulbs saturate and bloom
+    sigma = 1.5 + 2 * truth[:, 0] / 1920  # 1.5-3.5: focus and distance vary across the frame
+    img = np.zeros((1080, 1920))
+    ys, xs = np.mgrid[:1080, :1920]
+    for (x, y), a, s in zip(truth, amp, sigma):
+        win = slice(int(y) - 20, int(y) + 21), slice(int(x) - 20, int(x) + 21)
+        img[win] += a * np.exp(-((xs[win] - x) ** 2 + (ys[win] - y) ** 2) / (2 * s * s))
+    xy, merged = _detect_blobs(np.clip(img, 0, 255).astype(np.uint8))
+    assert len(xy) == 200 and merged.mean() < 0.02, merged.mean()
 
 
 def test_detect_blobs_flags_merged():
