@@ -221,6 +221,12 @@ def scan_video(path, keyframe_dir: Path, n_keyframes: int = 250, seed: int = 0) 
                 tr.add(k, t, pred[i], False)
             survivors.append(tr)
         used = set(matched.values())
+        # a bulb back ON just outside a coasting gate would spawn a twin track and end both as ambiguous
+        coast = [tr for tr in survivors if not tr.det[-1]]
+        if coast:
+            cxy = np.array([tr.xy[-1] for tr in coast])
+            cgate = np.array([(GATE_PX + GATE_GROWTH_PX * tr.coasted()) * s for tr in coast])
+            used |= {j for j, d in enumerate(dets) if (np.linalg.norm(cxy - d, axis=1) < 2 * cgate).any()}
         live = survivors + [_Live(k, t, d) for j, d in enumerate(dets) if j not in used]
 
         half = max(1, round(SAMPLE_HALF * s))

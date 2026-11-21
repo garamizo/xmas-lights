@@ -70,6 +70,23 @@ def test_associate_ends_ambiguous_tracks():
     assert pairs == [(0, 0)] and ended == set()
 
 
+def test_reappearing_bulb_outside_coast_gate_stays_one_track(tmp_path):
+    # 540p: gate = 3 px + 1 px per coasted frame. OFF in frames 10-11, back ON 6.5 px away:
+    # outside the gate in frames 12-13 (5, 6 px), inside from frame 14 (7 px).
+    out = cv2.VideoWriter(str(tmp_path / "v.mp4"), cv2.VideoWriter_fourcc(*"mp4v"), 30, (960, 540))
+    ys, xs = np.mgrid[:540, :960]
+    for k in range(30):
+        x = 100 if k < 10 else 106.5
+        img = 230 * np.exp(-((xs - x) ** 2 + (ys - 100) ** 2) / (2 * 1.5 ** 2)) * (k not in (10, 11))
+        out.write(cv2.cvtColor(img.astype(np.uint8), cv2.COLOR_GRAY2BGR))
+    out.release()
+    scan = scan_video(tmp_path / "v.mp4", tmp_path / "kf", n_keyframes=2)
+    assert len(scan.tracks) == 1
+    tr = scan.tracks[0]
+    assert tr.frames[0] == 0 and tr.frames[-1] == 29
+    assert not tr.detected[10:14].any() and tr.detected[14:].all()
+
+
 def match_tracks(scene, tracks):
     """Label each track with the bulb nearest its first detection (within 2 px), or -1."""
     labels = []
