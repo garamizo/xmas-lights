@@ -28,9 +28,17 @@ def test_read_frames_downscales_and_timestamps(big_video):
 
 
 def test_read_frames_rejects_bad_timestamps(big_video, monkeypatch):
-    class StuckClock(cv2.VideoCapture):
+    real = cv2.VideoCapture
+
+    class StuckClock:  # never subclass cv2 native types: their dealloc corrupts the heap
+        def __init__(self, *args):
+            self._cap = real(*args)
+
+        def __getattr__(self, name):
+            return getattr(self._cap, name)
+
         def get(self, prop):
-            return 40.0 if prop == cv2.CAP_PROP_POS_MSEC else super().get(prop)
+            return 40.0 if prop == cv2.CAP_PROP_POS_MSEC else self._cap.get(prop)
 
     monkeypatch.setattr(cv2, "VideoCapture", StuckClock)
     with pytest.raises(CalibrationError, match="constant frame rate"):

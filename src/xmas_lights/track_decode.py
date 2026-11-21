@@ -82,7 +82,7 @@ class Scan:
 class _Live:
     def __init__(self, k, t, xy):
         self.frames, self.t, self.xy, self.det, self.inten = [], [], [], [], []
-        self.t_det = t
+        self.t_det, self.n_det, self.vel = t, None, None
         self.add(k, t, xy, True)
 
     def add(self, k, t, xy, det):
@@ -91,6 +91,8 @@ class _Live:
         self.xy.append(np.asarray(xy, float))
         self.det.append(det)
         if det:
+            if self.n_det is not None:  # px per frame between the last two detections
+                self.vel = (self.xy[-1] - self.xy[self.n_det - 1]) / (len(self.det) - self.n_det)
             self.t_det, self.n_det = t, len(self.det)
 
     def coasted(self):
@@ -132,6 +134,10 @@ def _predict(live, prev_gray, gray, s, corners):
     disp = np.array([tr.xy[-1] - tr.xy[-2] for tr in moved]).reshape(-1, 2)
     motion = _local_motion(pos, anchors, disp, NEIGHBOR_PX * s)
     lost, nxt = np.isnan(motion[:, 0]), None
+    # no anchors (e.g. preamble slot 3, all OFF): background LK median can jump tracks onto neighbours
+    vel = np.array([np.full(2, np.nan) if tr.vel is None else tr.vel for tr in live]).reshape(-1, 2)
+    motion[lost] = vel[lost]
+    lost = np.isnan(motion[:, 0])
     if lost.any() and prev_gray is not None:
         corners, flow, nxt = _lk_flow(prev_gray, gray, s, corners)
         motion[lost] = _local_motion(pos[lost], corners, flow, NEIGHBOR_PX * s)
@@ -297,7 +303,7 @@ def _plateau_center(sc, i, cyclic):
     return i + (hi - lo) / 2
 
 
-def fit_clock(tracks: list[Track], min_contrast: float = 4.0) -> Clock:
+def fit_clock(tracks: list[Track], min_contrast: float = 6.0) -> Clock:
     fr, ts, on = [], [], []
     for tr in tracks:
         off, hi, contrast = track_levels(tr.intensity)
@@ -375,7 +381,7 @@ class DecodedTrack:
     n_words: int
 
 
-def assign_ids(tracks: list[Track], clock: Clock, num_bulbs: int, min_contrast: float = 4.0) -> list[DecodedTrack]:
+def assign_ids(tracks: list[Track], clock: Clock, num_bulbs: int, min_contrast: float = 6.0) -> list[DecodedTrack]:
     out = []
     for tr in tracks:
         if track_levels(tr.intensity)[2] < min_contrast:
