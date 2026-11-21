@@ -9,10 +9,18 @@ dependencies = [
     "opencv-python",
     "matplotlib",
     "torch",
+    "pycolmap==4.2.1",
 ]
 
 [project.optional-dependencies]
 notebook = ["ipykernel"]
+dev = ["pytest"]
+
+[project.scripts]
+xmas-calibrate = "xmas_lights.cli:main"
+
+[tool.pytest.ini_options]
+markers = ["slow: real SfM end-to-end"]
 
 [tool.setuptools]
 package-dir = {"" = "src"}
