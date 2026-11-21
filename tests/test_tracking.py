@@ -72,6 +72,12 @@ def test_detect_blobs_flags_merged():
     gray = np.clip(dot(500, 300) + dot(900, 500) + dot(905, 500) + dot(1300, 700), 0, 255).astype(np.uint8)
     xy, merged = _detect_blobs(gray)
     assert len(xy) == 3 and merged.tolist() == [False, True, False]  # sorted by label: row-major order
+    # small thresholded blobs (a 4x1 line, a 5 px 3+2 shape) have no measurable shape and are not merged
+    small = np.zeros((1080, 1920), np.uint8)
+    small[100, 100:104] = 200
+    small[300, 300:303] = small[301, 300:302] = 200
+    xy, merged = _detect_blobs(small)
+    assert len(xy) == 2 and not merged.any()
 
 
 def test_associate_ends_ambiguous_tracks():

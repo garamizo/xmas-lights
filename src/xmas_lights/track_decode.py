@@ -19,7 +19,7 @@ GATE_PX, GATE_GROWTH_PX = 6, 2  # gate radius, plus this per coasted frame
 MIN_NEIGHBORS = 1  # a track counts as its own neighbour: LK corners (background) suffer parallax
 SAMPLE_HALF = 2  # 5x5 window
 MAX_COAST_MS = 3 * SLOT_MS
-MERGE_AREA, MERGE_AXIS = 2.0, 1.6  # two bulbs in one blob: sampled intensity mixes their words
+MERGE_AREA, MERGE_AXIS, MERGE_SHAPE_MIN_AREA = 2.0, 1.6, 8  # two bulbs in one blob: sampled intensity mixes their words
 
 
 def read_frames(path: str | Path, max_height: int = 1080) -> Iterator[tuple[int, float, np.ndarray]]:
@@ -75,7 +75,9 @@ def _detect_blobs(gray):
     root = np.sqrt(((cxx - cyy) / 2) ** 2 + cxy ** 2)
     lmax, lmin = (cxx + cyy) / 2 + root, (cxx + cyy) / 2 - root
     ratio = np.sqrt(lmax / np.maximum(lmin, 1e-9))
-    merged = (m > MERGE_AREA * np.median(m)) | (ratio > MERGE_AXIS) if len(m) else np.zeros(0, bool)
+    # a few pixels cannot show a shape: their minor-axis variance is ~0 and the ratio explodes
+    shaped = m >= MERGE_SHAPE_MIN_AREA * a * a
+    merged = (m > MERGE_AREA * np.median(m)) | (shaped & (ratio > MERGE_AXIS)) if len(m) else np.zeros(0, bool)
     return xy, merged
 
 
