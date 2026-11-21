@@ -5,10 +5,10 @@ from pathlib import Path
 
 import cv2
 import numpy as np
-from scipy.optimize import linear_sum_assignment
+from scipy.optimize import linear_sum_assignment, minimize_scalar
 
 from xmas_lights import CalibrationError
-from xmas_lights.blinkcode import SLOT_MS
+from xmas_lights.blinkcode import SLOT_MS, WORD_SLOTS, decode
 
 # pixel values are for 1080p and scale with image height (areas with the diagonal)
 TOPHAT_PX = 41
@@ -243,3 +243,148 @@ def scan_video(path, keyframe_dir: Path, n_keyframes: int = 250, seed: int = 0) 
     if best is not None:
         close_window()
     return Scan([tr.finish() for tr in done + live], np.array(frame_t), keyframes, (w, h))
+
+
+@dataclass
+class Clock:
+    period_ms: float
+    t0_ms: float  # start of some word's slot 0
+
+    def slot_of(self, t_ms) -> np.ndarray:
+        return np.floor((np.asarray(t_ms) - self.t0_ms) / self.period_ms).astype(int)
+
+    def slot_frac(self, t_ms) -> np.ndarray:
+        rel = (np.asarray(t_ms) - self.t0_ms) / self.period_ms
+        return rel - np.floor(rel)
+
+
+def track_levels(intensity: np.ndarray) -> tuple[float, float, float]:
+    """(off, on, contrast) by two-class Otsu; contrast = (on - off) / pooled within-class std."""
+    v = np.sort(intensity[np.isfinite(intensity)])
+    if len(v) < 2 or v[0] == v[-1]:
+        m = float(v.mean()) if len(v) else np.nan
+        return m, m, 0.0
+    n, k = len(v), np.arange(1, len(v))
+    c1, c2 = np.cumsum(v)[:-1], np.cumsum(v * v)[:-1]
+    m0, m1 = c1 / k, (v.sum() - c1) / (n - k)
+    i = np.argmax(k * (n - k) * (m1 - m0) ** 2)
+    ss = (c2[i] - c1[i] ** 2 / k[i]) + ((v * v).sum() - c2[i]) - (v.sum() - c1[i]) ** 2 / (n - k[i])
+    noise = np.sqrt(max(ss, 0) / n)
+    return float(m0[i]), float(m1[i]), float((m1[i] - m0[i]) / noise) if noise > 0 else np.inf
+
+
+def _phase_scores(t, on_frac, period):
+    """Preamble agreement for each word phase on a ~1 ms grid; phase j puts slot 0 at j * word / nb."""
+    word = WORD_SLOTS * period
+    nb = int(round(word))
+    b = np.minimum((np.mod(t, word) / word * nb).astype(int), nb - 1)
+    S = np.concatenate([[0], np.cumsum(np.tile(np.bincount(b, on_frac, nb), 2))])
+    N = np.concatenate([[0], np.cumsum(np.tile(np.bincount(b, minlength=nb), 2))])
+    j, e3, e4 = np.arange(nb), round(3 * nb / WORD_SLOTS), round(4 * nb / WORD_SLOTS)
+    err = (N[j + e3] - N[j]) - (S[j + e3] - S[j]) + (S[j + e4] - S[j + e3])  # template 1 1 1 0
+    tot = N[j + e4] - N[j]
+    return 1 - err / np.maximum(tot, 1)
+
+
+def _plateau_center(sc, i, cyclic):
+    """Fractional index of the middle of the run of scores equal to sc[i] (the maximum) around i."""
+    n, top = len(sc), sc[i] - 1e-9
+    lo = hi = 0
+    while lo < n - 1 and (cyclic or i - lo > 0) and sc[(i - lo - 1) % n] >= top:
+        lo += 1
+    while hi < n - 1 and (cyclic or i + hi < n - 1) and sc[(i + hi + 1) % n] >= top:
+        hi += 1
+    return i + (hi - lo) / 2
+
+
+def fit_clock(tracks: list[Track], min_contrast: float = 4.0) -> Clock:
+    fr, ts, on = [], [], []
+    for tr in tracks:
+        off, hi, contrast = track_levels(tr.intensity)
+        ok = np.isfinite(tr.intensity)
+        if contrast >= min_contrast:
+            fr.append(tr.frames[ok])
+            ts.append(tr.t_ms[ok])
+            on.append(tr.intensity[ok] > (off + hi) / 2)
+    if not fr:
+        raise CalibrationError("clock not found: no track blinks clearly; check focus and exposure")
+    fr = np.concatenate(fr)
+    cnt = np.bincount(fr)
+    has = cnt > 0
+    t = (np.bincount(fr, np.concatenate(ts)) / np.maximum(cnt, 1))[has]
+    on_frac = (np.bincount(fr, np.concatenate(on).astype(float)) / np.maximum(cnt, 1))[has]
+
+    tc = (t[0] + t[-1]) / 2  # phase referenced mid-video, so period and phase errors decouple
+    t = t - tc
+
+    def best(p):
+        return _phase_scores(t, on_frac, p).max()
+
+    periods = SLOT_MS * (1 + 0.001 * np.arange(-30, 31))
+    p = periods[np.argmax([best(p) for p in periods])]
+    p = minimize_scalar(lambda q: -best(q), bounds=(p - 0.001 * SLOT_MS, p + 0.001 * SLOT_MS),
+                        method="bounded", options={"xatol": 1e-5}).x
+    # few words or commensurate frame rates leave a plateau of equal scores: take its middle
+    grid = p + 0.005 * np.arange(-120, 121)
+    p = np.interp(_plateau_center(np.array([best(q) for q in grid]), 120, cyclic=False),
+                  np.arange(len(grid)), grid)
+    sc = _phase_scores(t, on_frac, p)
+    nb, i = len(sc), int(np.argmax(sc))
+    center = _plateau_center(sc, i, cyclic=True)
+    d = np.abs(np.arange(nb) - center) % nb
+    runner = sc[np.minimum(d, nb - d) >= 2 * nb / WORD_SLOTS].max()
+    word = WORD_SLOTS * p
+    t0 = tc + (center + 0.5) * word / nb
+    n_words = np.floor((t[-1] + tc - t0) / word) - np.ceil((t[0] + tc - t0) / word)
+    if n_words < 3:
+        raise CalibrationError(f"clock not found: video covers {max(n_words, 0):.0f} complete blink words, "
+                               "need at least 3; record longer")
+    if sc[i] - runner < 0.2:
+        raise CalibrationError(f"clock not found: preamble score {sc[i]:.2f} vs {runner:.2f} at another phase; "
+                               "check that the tree runs the calibration sketch")
+    return Clock(float(p), float(t0))
+
+
+def decode_track(track: Track, clock: Clock) -> list[tuple[int, int | None]]:
+    """Decode every 24-slot window fully inside the track, stepped by 24 from its first complete slot."""
+    slot, frac = clock.slot_of(track.t_ms), clock.slot_frac(track.t_ms)
+    first = int(np.ceil((track.t_ms[0] - clock.t0_ms) / clock.period_ms))
+    last = int(np.floor((track.t_ms[-1] - clock.t0_ms) / clock.period_ms)) - 1
+    ok = (frac >= 0.25) & (frac < 0.75) & np.isfinite(track.intensity)
+    s_ok, v_ok = slot[ok], track.intensity[ok]
+    out = []
+    for s0 in range(first, last - WORD_SLOTS + 2, WORD_SLOTS):
+        edges = np.searchsorted(s_ok, np.arange(s0, s0 + WORD_SLOTS + 1))
+        word = np.empty(WORD_SLOTS)
+        # a bulb's word repeats, so rotating by the clock phase puts the preamble first
+        word[(s0 + np.arange(WORD_SLOTS)) % WORD_SLOTS] = [
+            np.median(v_ok[a:b]) if b > a else np.nan for a, b in zip(edges[:-1], edges[1:])]
+        if np.isnan(word).any():
+            out.append((s0, None))
+            continue
+        out.append((s0, decode(word > (word[:3].mean() + word[3]) / 2)))
+    return out
+
+
+@dataclass
+class DecodedTrack:
+    track: Track
+    bulb_id: int
+    t0_ms: float
+    t1_ms: float
+    n_words: int
+
+
+def assign_ids(tracks: list[Track], clock: Clock, num_bulbs: int, min_contrast: float = 4.0) -> list[DecodedTrack]:
+    out = []
+    for tr in tracks:
+        if track_levels(tr.intensity)[2] < min_contrast:
+            continue
+        valid = [(s, i) for s, i in decode_track(tr, clock) if i is not None]
+        ids = {i for _, i in valid}
+        if len(ids) != 1 or (bulb := ids.pop()) >= num_bulbs:
+            continue
+        t0 = clock.t0_ms + valid[0][0] * clock.period_ms - 3 * SLOT_MS
+        t1 = clock.t0_ms + (valid[-1][0] + WORD_SLOTS) * clock.period_ms + 3 * SLOT_MS
+        out.append(DecodedTrack(tr, bulb, t0, t1, len(valid)))
+    return out
