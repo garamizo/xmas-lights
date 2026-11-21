@@ -9,9 +9,10 @@ dependencies = [
     "opencv-python",
     "matplotlib",
     "torch",
-    "torchvision",
-    "ipykernel",
 ]
+
+[project.optional-dependencies]
+notebook = ["ipykernel"]
 
 [tool.setuptools]
 package-dir = {"" = "src"}

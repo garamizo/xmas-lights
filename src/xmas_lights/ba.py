@@ -90,7 +90,7 @@ def se3_to_mat_batch(x):
     theta2 = theta ** 2
 
     wx, wy, wz = w[:, 0], w[:, 1], w[:, 2]
-    zeros = torch.zeros(N)
+    zeros = torch.zeros(N, dtype=x.dtype)
 
     W = torch.stack([
         zeros, -wz,    wy,
@@ -99,7 +99,7 @@ def se3_to_mat_batch(x):
     ], dim=1).reshape(N, 3, 3)
 
     W2 = W @ W
-    I = torch.eye(3)[None, :, :]
+    I = torch.eye(3, dtype=x.dtype)[None, :, :]
 
     eps = 1e-12
 
@@ -116,7 +116,7 @@ def se3_to_mat_batch(x):
 
     R = I + A * W + B * W2
 
-    T = torch.zeros((N, 4, 4))
+    T = torch.zeros((N, 4, 4), dtype=x.dtype)
     T[:, :3, :3] = R
     T[:, :3, 3] = t
     T[:, 3, 3] = 1.0

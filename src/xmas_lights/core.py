@@ -20,15 +20,9 @@ def read_video(path: Path) -> List[np.ndarray]:
     return frames
 
 
-def select_frames(frames: List[np.ndarray]) -> Tuple[List[np.ndarray], np.ndarray]:
-    '''
-    Docstring for select_frames
-    
-    :param frames: Description
-    :type frames: List[np.ndarray]
-    :return: Description
-    :rtype: List[ndarray]
-    '''
+def select_frames(frames: List[np.ndarray]) -> Tuple[List[np.ndarray], np.ndarray, np.ndarray]:
+    """Return the frames of the last full blink cycle, their normalized brightness,
+    and the normalized brightness of the whole video."""
     num_frames = len(frames)
     bright = [cv2.cvtColor(im, cv2.COLOR_RGB2GRAY).mean() for im in frames]
     vlims = np.percentile(bright[-num_frames*2//3:], [5, 95])
@@ -60,6 +54,7 @@ def filter_frames(frames: List[np.ndarray], num_flashes: int) -> Tuple[List[np.n
     frames_np = np.array(frames)
     # len_batch * (num_flashes+1) == num_frames
     len_batch = int(np.round(len(frames) / (num_flashes + 1)))
+    assert len_batch >= 5, "Too few frames per flash; record at a higher frame rate"
     frames_filt = []
     for i in range(num_flashes+1):
         rng = range(i*len_batch + 2, (i+1)*len_batch - 2)
@@ -78,13 +73,7 @@ def filter_frames(frames: List[np.ndarray], num_flashes: int) -> Tuple[List[np.n
 
 
 def digits_from_frame(frame, fg, num_hues):
-    """
-    Docstring for digits_from_frame
-    
-    :param frame: Description
-    :param fg: Description
-    :param num_hues: Description
-    """
+    """Map each foreground pixel's hue to a digit in 0..num_hues-1."""
     im = frame * fg[:,:,None]
     hsv = cv2.cvtColor(im, cv2.COLOR_RGB2HSV) #[180,255,255]
     hue = hsv[:,:,0].astype(float) * 2  # to 0-360
@@ -153,74 +142,53 @@ def filt_sequence_inliers(pts, ids=None):
 
 
 def init_camera_pose(pts_xy: List[np.ndarray], cameraMatrix: np.ndarray):
-    """
-    Docstring for init_camera_pose
-    Returns edges dict with
-        i:
-        j:
-        T_ij:
-        intersect_count:
-    
-    :param pts_xy: Description
-    :type pts_xy: List[np.ndarray]
-    :param cameraMatrix: Description
-    :type cameraMatrix: np.ndarray
-    """
+    """Pose of every view relative to view 0, as edges {i: 0, j, T_ij, intersect_count}."""
     num_views = len(pts_xy)
 
     edges = []   # pose-graph edges
-    # assume first view camera is origin, compute pose of other views in respect to first
-    for i in range(num_views):
-        for j in range(num_views):#range(i+1, num_views):
-            # ids, idxi, idxj = np.intersect1d(caps[i]['ids'], caps[j]['ids'], 
-            #                                 return_indices=True)
-            ptsi, ptsj = pts_xy[i], pts_xy[j]
-            ids_rows = ~(np.any(np.isnan(ptsi), 1) | np.any(np.isnan(ptsj), 1))
-            ptsi, ptsj = ptsi[ids_rows], ptsj[ids_rows]
+    # view 0 is the origin; a view paired with itself crashes findEssentialMat
+    i = 0
+    for j in range(1, num_views):
+        ptsi, ptsj = pts_xy[i], pts_xy[j]
+        ids_rows = ~(np.any(np.isnan(ptsi), 1) | np.any(np.isnan(ptsj), 1))
+        ptsi, ptsj = ptsi[ids_rows], ptsj[ids_rows]
 
-            # assert np.all(caps[i]['ids'][idxi] == caps[j]['ids'][idxj]), "oops"
+        E, mask = cv2.findEssentialMat(ptsi, ptsj, cameraMatrix=cameraMatrix, 
+                            method=cv2.RANSAC, prob=0.995, threshold=3.0)
+        ptsi, ptsj = ptsi[mask.ravel() == 1], ptsj[mask.ravel() == 1]
+        assert (E is not None) & (E.shape[0] == 3), "No Essential solution"
+        _, R, t, _ = cv2.recoverPose(E, ptsi, ptsj, cameraMatrix=cameraMatrix)
 
-            E, mask = cv2.findEssentialMat(ptsi, ptsj, cameraMatrix=cameraMatrix, 
-                                method=cv2.RANSAC, prob=0.995, threshold=3.0)
-            ptsi, ptsj = ptsi[mask.ravel() == 1], ptsj[mask.ravel() == 1]
-            assert (E is not None) & (E.shape[0] == 3), "No Essential solution"
-            _, R, t, _ = cv2.recoverPose(E, ptsi, ptsj, cameraMatrix=cameraMatrix)
+        # Normalize scale assuming target has std=1
+        P1 = cameraMatrix @ np.hstack((np.eye(3), np.zeros((3, 1))))
+        P2 = cameraMatrix @ np.hstack((R, t))
 
-            # Normalize scale assuming target has std=1
-            P1 = cameraMatrix @ np.hstack((np.eye(3), np.zeros((3, 1))))
-            P2 = cameraMatrix @ np.hstack((R, t))
+        # Triangulate
+        X_h = cv2.triangulatePoints(P1, P2, ptsi.T, ptsj.T)
+        X = (X_h[:3] / X_h[3]).T
+        scale = np.std(X - X.mean(axis=0))
 
-            # Triangulate
-            X_h = cv2.triangulatePoints(P1, P2, ptsi.T, ptsj.T)
-            X = (X_h[:3] / X_h[3]).T
-            scale = np.std(X - X.mean(axis=0))
-
-            # get tf0j
-            edges.append({"i": i, 
-                          "j": j, 
-                          "T_ij": np.r_[np.c_[R, t/scale], [[0, 0, 0, 1]]], 
-                          "intersect_count": int(sum(mask.flatten())),
-                          })
+        # get tf0j
+        edges.append({"i": i, 
+                      "j": j, 
+                      "T_ij": np.r_[np.c_[R, t/scale], [[0, 0, 0, 1]]], 
+                      "intersect_count": int(sum(mask.flatten())),
+                      })
 
     return edges
 
 
-def solve_pose_graph(edges, method="direct"):
-    
-    if method == "direct":
-        nodes = np.unique([e["i"] for e in edges] + [e["j"] for e in edges])
-        num_views = len(nodes)
-        tfs = np.ones((num_views, 4, 4)) * np.nan
-        tfs[0] = np.eye(4)
-        for e in edges:
-            if e['i'] == 0:
-                tfs[e['j']] = e['T_ij']
+def solve_pose_graph(edges):
+    nodes = np.unique([e["i"] for e in edges] + [e["j"] for e in edges])
+    tfs = np.ones((len(nodes), 4, 4)) * np.nan
+    tfs[0] = np.eye(4)
+    for e in edges:
+        if e['i'] == 0:
+            tfs[e['j']] = e['T_ij']
 
-        assert ~np.isnan(tfs).any(), "Graph could not be completed"
-        return tfs
-    else:
-        raise ValueError(f"Methods available: {", ".join(['direct'])}")
-           
+    assert ~np.isnan(tfs).any(), "Graph could not be completed"
+    return tfs
+
 
 def init_world_positions(pts_xy: List[np.ndarray], tfs: List[np.ndarray], cameraMatrix: np.ndarray):
     pts_dict = []#np.ones((num_views, num_views, num_bulbs, 3)) * np.nan
@@ -228,8 +196,7 @@ def init_world_positions(pts_xy: List[np.ndarray], tfs: List[np.ndarray], camera
     num_bulbs = pts_xy[0].shape[0]
 
     for i in range(num_views):
-        for j in range(num_views):#range(i+1, num_views):
-
+        for j in range(i+1, num_views):
             ptsi, ptsj = pts_xy[i], pts_xy[j]
             ids_rows = ~(np.any(np.isnan(ptsi), 1) | np.any(np.isnan(ptsj), 1))
             ptsi, ptsj = ptsi[ids_rows], ptsj[ids_rows]
