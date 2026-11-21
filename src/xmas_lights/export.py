@@ -120,8 +120,11 @@ def to_int8(points: np.ndarray) -> np.ndarray:
     if not np.isfinite(points).all():
         raise CalibrationError("non-finite bulb coordinate; cannot write the header")
     r = np.rint(points)
-    if r.min() < -128 or r.max() > 127:
-        raise CalibrationError(f"bulb coordinate out of int8 range [{r.min():.0f}, {r.max():.0f}]")
+    bad = ((r < -128) | (r > 127)).any(axis=1)
+    if bad.any():
+        raise CalibrationError(
+            f"bulbs {_ids(bad)} fall outside the int8 range [-128, 127] (range [{r.min():.0f}, {r.max():.0f}]): "
+            "likely a reflection or a wrong up axis; check report.png; walk all the way around")
     return r.astype(np.int8)
 
 
@@ -259,7 +262,8 @@ def save_outputs(out_dir: Path, r: dict) -> None:
         "height": r["height"], "diameter": r["diameter"],
     }
     try:
-        (out_dir / "coordinates_snippet.h").write_text(snippet(r["cart"], r["height"], r["diameter"]))
+        if r["cart"].dtype == np.int8:  # float points: out of int8 range, no snippet can be formed
+            (out_dir / "coordinates_snippet.h").write_text(snippet(r["cart"], r["height"], r["diameter"]))
         (out_dir / "results.json").write_text(json.dumps(results, indent=1))
         np.savez(out_dir / "results.npz", points_world=r["points_world"], points_tree=r["points_tree"],
                  cart=r["cart"], centers_tree=r["centers_tree"], pose_frames=np.array(frames),

@@ -159,8 +159,8 @@ def test_gates():
 
 
 def test_to_int8_range():
-    with pytest.raises(CalibrationError):
-        to_int8(np.array([[0, 0, 128.4]]))
+    with pytest.raises(CalibrationError, match="bulbs 1 fall outside.*reflection"):
+        to_int8(np.array([[0, 0, 1], [0, 0, 128.4]]))
     with pytest.raises(CalibrationError):
         to_int8(np.array([[0, np.nan, 1]]))
     out = to_int8(np.array([[-128, 0.4, 126.6]]))

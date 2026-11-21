@@ -4,6 +4,7 @@ import shutil
 import sys
 from pathlib import Path
 
+import cv2
 import numpy as np
 
 from xmas_lights import CalibrationError
@@ -19,7 +20,8 @@ DEFAULT_BULBS = 400
 
 def _read(path: Path) -> str:
     try:
-        return path.read_text()
+        with open(path, newline="") as f:  # keep CRLF/LF byte-for-byte
+            return f.read()
     except OSError as e:
         raise CalibrationError(f"cannot read {path}: {e}") from e
 
@@ -31,6 +33,10 @@ def bulb_count(header: Path | None) -> int:
     n = parse_num_leds(text)
     header_spans(text)  # refuse a header we could not edit before spending a whole run
     table = header.parent.parent / "calibrate_xmas_tree_binary" / "code_table.h"
+    if not table.is_file():
+        raise CalibrationError(
+            f"firmware table not found at {table}; --header must point into the repo's "
+            "Arduino/xmas_light_alexa/ so the table in Arduino/calibrate_xmas_tree_binary/ is found")
     n_table = parse_num_leds(_read(table))
     if n != n_table:
         raise CalibrationError(
@@ -44,6 +50,14 @@ def bulb_count(header: Path | None) -> int:
 def run(video: Path, header: Path | None, force: bool) -> int:
     n = bulb_count(header)
     out = video.parent / f"{video.stem}_calib"
+    # checked before the output dir is wiped
+    if header is not None and header.resolve().is_relative_to(out.resolve()):
+        raise CalibrationError(f"header {header} is inside the output dir {out}, which is deleted on each run")
+    cap = cv2.VideoCapture(str(video))
+    opened = cap.isOpened()
+    cap.release()
+    if not opened:
+        raise CalibrationError(f"cannot open video {video}")
     try:
         shutil.rmtree(out, ignore_errors=True)
         out.mkdir()
@@ -62,13 +76,18 @@ def run(video: Path, header: Path | None, force: bool) -> int:
     points_tree, T = normalize(points_world, R)
     centers_tree = camera_centers(cams) @ T[:3, :3].T + T[:3, 3]
     filled_pts, filled, flagged = gap_fill(points_tree)
-    cart = to_int8(filled_pts)
+    try:
+        cart, overflow = to_int8(filled_pts), None
+    except CalibrationError as e:  # still write results and report (float points) for diagnosis
+        cart, overflow = filled_pts, e
     height, diameter = tree_dims(cart, ~filled)
     gates = evaluate_gates(fits, points_tree, coverage_deg(centers_tree))
     save_outputs(out, dict(
         cart=cart, height=height, diameter=diameter, points_world=points_world, points_tree=points_tree,
         fits=fits, filled=filled, flagged=flagged, centers_tree=centers_tree, poses=cams.poses, gates=gates,
         camera_params={"model": cams.camera.model.name, "params": list(map(float, cams.camera.params))}))
+    if overflow is not None:
+        raise overflow
 
     passed = all(ok for _, ok, _ in gates)
     if header is not None and (passed or force):
@@ -80,7 +99,7 @@ def run(video: Path, header: Path | None, force: bool) -> int:
           f"{(status == 'ambiguous').sum()} / total {n}")
     print(f"median reprojection error {np.median(rms) if rms else float('nan'):.2f} px at 1080p")
     for _, ok, msg in gates:
-        print(f"  {'✓' if ok else '✗'} {msg}")
+        print(f"  {'PASS' if ok else 'FAIL'} {msg}")
     if not passed:
         print("quality gates failed" + (", bypassed by --force" if force else "; header left untouched"))
     print(f"outputs: {out}" + (f"; header: {header}" if header is not None and code == 0 else ""))

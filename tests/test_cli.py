@@ -92,13 +92,14 @@ def test_cli_full_orbit_writes_header(full_orbit, tmp_path, monkeypatch):
     assert np.quantile(err, 0.95) <= 3, np.sort(err)[-10:]
 
 
-def test_cli_half_orbit_exit_2(half_orbit, tmp_path, monkeypatch):
+def test_cli_half_orbit_exit_2(half_orbit, tmp_path, monkeypatch, capsys):
     scene, vdir = half_orbit
     stub_sfm(monkeypatch, scene)
     h = make_tree(tmp_path, 100)
     old = h.read_bytes()
     video = vdir / "v.mp4"
     assert cli.main([str(video), "--header", str(h)]) == 2
+    assert "  FAIL camera azimuth coverage" in capsys.readouterr().out  # ASCII: stdout may not be UTF-8
     assert h.read_bytes() == old
     out = vdir / "v_calib"
     for name in ("coordinates_snippet.h", "report.png", "results.json", "results.npz"):
@@ -130,6 +131,63 @@ def test_cli_malformed_header_before_video(tmp_path, capsys):
     assert cli.main([str(tmp_path / "missing.mp4"), "--header", str(h), "--force"]) == 1
     err = capsys.readouterr().err
     assert "cartesian" in err and "missing.mp4" not in err
+
+
+def test_cli_table_missing_says_where(tmp_path, capsys):
+    h = tmp_path / "coordinates.h"
+    h.write_text(HEADER.read_text())
+    assert cli.main([str(tmp_path / "missing.mp4"), "--header", str(h)]) == 1
+    err = capsys.readouterr().err
+    assert "code_table.h" in err and "--header must point into" in err
+
+
+def test_cli_header_inside_output_dir_refused(tmp_path, capsys):
+    out = tmp_path / "take_calib"
+    h = make_tree(out, 100)
+    assert cli.main([str(tmp_path / "take.mp4"), "--header", str(h)]) == 1
+    assert "inside the output dir" in capsys.readouterr().err
+    assert h.exists()
+
+
+def test_cli_unopenable_video_keeps_previous_output(tmp_path, capsys):
+    out = tmp_path / "take_calib"
+    out.mkdir()
+    (out / "results.json").write_text("{}")
+    assert cli.main([str(tmp_path / "take.mvo")]) == 1
+    assert "cannot open video" in capsys.readouterr().err
+    assert (out / "results.json").exists()
+
+
+def test_crlf_header_preserved(tmp_path):
+    h = tmp_path / "coordinates.h"
+    old = HEADER.read_bytes().replace(b"\n", b"\r\n")
+    h.write_bytes(old)
+    export.write_header_atomic(h, update_header(cli._read(h), np.zeros((400, 3), np.int8), 100, 70))
+    new = h.read_bytes()
+    assert new[: new.index(b"const float height")] == old[: old.index(b"const float height")]
+    assert new[new.index(b"class AngularPattern") :] == old[old.index(b"class AngularPattern") :]
+
+
+def test_cli_int8_overflow_writes_diagnostics(full_orbit, tmp_path, monkeypatch, capsys):
+    scene, vdir = full_orbit
+    stub_sfm(monkeypatch, scene)
+    real = cli.triangulate
+
+    def far_bulb(*a):
+        pts, fits = real(*a)
+        i = next(i for i, f in enumerate(fits) if f.status == "ok")
+        pts[i, :2] += 10  # tree height ~2 -> ~700 tree units sideways
+        return pts, fits
+    monkeypatch.setattr(cli, "triangulate", far_bulb)
+    h = make_tree(tmp_path, 100)
+    old = h.read_bytes()
+    video = vdir / "v.mp4"
+    assert cli.main([str(video), "--header", str(h), "--force"]) == 1
+    assert "reflection" in capsys.readouterr().err
+    assert h.read_bytes() == old
+    out = vdir / "v_calib"
+    for name in ("report.png", "results.json", "results.npz"):
+        assert (out / name).exists(), name
 
 
 def test_update_header_internal_error(monkeypatch):
