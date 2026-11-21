@@ -1,0 +1,142 @@
+import cv2
+import numpy as np
+import pytest
+
+from synth import make_scene, project, render_video
+from xmas_lights import CalibrationError
+from xmas_lights.blinkcode import SLOT_MS, WORD_SLOTS
+from xmas_lights.track_decode import _associate, detect_blobs, read_frames, scan_video
+
+
+@pytest.fixture(scope="module")
+def big_video(tmp_path_factory):
+    path = tmp_path_factory.mktemp("big") / "big.mp4"
+    out = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"mp4v"), 30, (1920, 1440))
+    for i in range(60):
+        out.write(np.full((1440, 1920, 3), i * 4, np.uint8))
+    out.release()
+    return path
+
+
+def test_read_frames_downscales_and_timestamps(big_video):
+    frames = list(read_frames(big_video))
+    assert len(frames) == 60
+    for i, (idx, t, bgr) in enumerate(frames):
+        assert idx == i
+        assert bgr.shape == (1080, 1440, 3)
+        assert abs(t - i * 1000 / 30) < 1
+
+
+def test_read_frames_rejects_bad_timestamps(big_video, monkeypatch):
+    class StuckClock(cv2.VideoCapture):
+        def get(self, prop):
+            return 40.0 if prop == cv2.CAP_PROP_POS_MSEC else super().get(prop)
+
+    monkeypatch.setattr(cv2, "VideoCapture", StuckClock)
+    with pytest.raises(CalibrationError, match="constant frame rate"):
+        list(read_frames(big_video))
+
+
+def test_read_frames_missing_file(tmp_path):
+    with pytest.raises(CalibrationError):
+        list(read_frames(tmp_path / "nope.mp4"))
+
+
+def test_detect_blobs_finds_dots():
+    rng = np.random.default_rng(0)
+    img = rng.normal(50, 5, (1080, 1920))
+    truth = np.stack([rng.uniform(50, 1870, 20), rng.uniform(50, 1030, 20)], 1)
+    truth = truth[np.argsort(truth[:, 0])]
+    ys, xs = np.mgrid[:1080, :1920]
+    for x, y in truth:
+        img += 150 * np.exp(-((xs - x) ** 2 + (ys - y) ** 2) / (2 * 2.0 ** 2))
+    gray = np.clip(img, 0, 255).astype(np.uint8)
+    found = detect_blobs(gray)
+    assert found.shape == (20, 2)
+    d = np.linalg.norm(found[:, None] - truth[None], axis=2)
+    assert d.min(1).max() < 1 and d.min(0).max() < 1
+    assert detect_blobs(np.full((1080, 1920), 80, np.uint8)).shape == (0, 2)
+
+
+def test_associate_ends_ambiguous_tracks():
+    pred = np.array([[0.0, 0], [10, 0], [50, 0]])
+    gates = np.array([6.0, 6, 6])
+    # detection 0 sits in the gates of tracks 0 and 1; track 2 holds two near-equal detections
+    dets = np.array([[5.0, 0], [50, 3], [50, -3.2], [100, 0]])
+    pairs, ended = _associate(pred, gates, dets)
+    assert pairs == [] and ended == {0, 1, 2}
+    # a clearly better detection in one gate is not ambiguous
+    pairs, ended = _associate(pred[2:], gates[2:], np.array([[50, 1.0], [50, -5]]))
+    assert pairs == [(0, 0)] and ended == set()
+
+
+def match_tracks(scene, tracks):
+    """Label each track with the bulb nearest its first detection (within 2 px), or -1."""
+    labels = []
+    for tr in tracks:
+        k = tr.frames[tr.detected][0]
+        xy, vis = project(scene, k)
+        d = np.linalg.norm(xy - tr.xy[tr.detected][0], axis=1)
+        d[~vis] = np.inf
+        labels.append(int(np.argmin(d)) if d.min() < 2 else -1)
+    return labels
+
+
+@pytest.fixture(scope="module")
+def short_scan(tmp_path_factory):
+    tmp = tmp_path_factory.mktemp("short")
+    scene = make_scene(n_bulbs=40, seconds=10, orbit_deg=40)
+    render_video(scene, tmp / "v.mp4", distractor=True)
+    return scene, scan_video(tmp / "v.mp4", tmp / "kf", n_keyframes=20)
+
+
+def test_synth_scene_has_three_complete_words():
+    scene = make_scene(n_bulbs=40, seconds=10, orbit_deg=40)
+    first = scene.word_offset_ms % (SLOT_MS * WORD_SLOTS)
+    assert first + 3 * SLOT_MS * WORD_SLOTS <= scene.t_ms[-1]
+
+
+def test_scan_tracks_bulbs_through_off_slots(short_scan):
+    scene, scan = short_scan
+    n = len(scene.t_ms)
+    assert len(scan.frame_t_ms) == n and scan.image_size == scene.size
+    always = np.all([project(scene, k)[1] for k in range(n)], axis=0)
+    assert always.sum() >= 10
+    labels = np.array(match_tracks(scene, scan.tracks))
+    good = 0
+    for b in np.flatnonzero(always):
+        for tr, lab in zip(scan.tracks, labels):
+            if lab != b or len(tr.frames) < 0.8 * n:
+                continue
+            truth = np.array([project(scene, k)[0][b] for k in tr.frames[tr.detected]])
+            assert np.linalg.norm(tr.xy[tr.detected] - truth, axis=1).max() < 2
+            good += 1
+            break
+    assert good >= 0.9 * always.sum()
+
+
+def test_track_samples_are_consistent(short_scan):
+    _, scan = short_scan
+    for tr in scan.tracks:
+        assert len(tr.frames) == len(tr.t_ms) == len(tr.xy) == len(tr.detected) == len(tr.intensity)
+        assert np.all(np.diff(tr.frames) == 1)
+        assert tr.detected[0] and tr.detected[-1]
+    # coasting through OFF slots: some samples are not detections, and their intensity is low
+    det = np.concatenate([tr.detected for tr in scan.tracks])
+    inten = np.concatenate([tr.intensity for tr in scan.tracks])
+    assert (~det).sum() > 0.2 * det.size
+    assert np.nanmedian(inten[~det]) < np.nanmedian(inten[det]) - 100
+
+
+def test_scan_keyframes_not_phase_locked(tmp_path):
+    scene = make_scene(seconds=60)
+    render_video(scene, tmp_path / "v.mp4")
+    scan = scan_video(tmp_path / "v.mp4", tmp_path / "kf", n_keyframes=250)
+    assert 240 <= len(scan.keyframes) <= 250
+    idx = [k for k, _, _ in scan.keyframes]
+    assert idx == sorted(idx)
+    phases = {int((t - scene.word_offset_ms) // SLOT_MS) % WORD_SLOTS for _, t, _ in scan.keyframes}
+    assert phases == set(range(WORD_SLOTS))
+    for k, t, name in scan.keyframes:
+        assert name == f"f{k:06d}.jpg" and (tmp_path / "kf" / name).is_file()
+        assert t == scan.frame_t_ms[k]

@@ -1,0 +1,136 @@
+"""Synthetic tree videos with known geometry and blink timing, for tests."""
+from dataclasses import dataclass
+
+import cv2
+import numpy as np
+
+from xmas_lights.blinkcode import SLOT_MS, WORD_SLOTS, encode
+
+DISTRACTOR = np.array([-1.0, -1.8, 0.6])  # a constant lamp beside the tree
+MIRROR_X = -2.0  # vertical mirror plane x = MIRROR_X; reflects bulbs 0..9
+
+
+@dataclass
+class Scene:
+    points: np.ndarray  # (N, 3)
+    K: np.ndarray  # (3, 3)
+    size: tuple[int, int]  # (w, h)
+    poses: list[np.ndarray]  # cam_from_world (3, 4) per frame
+    t_ms: np.ndarray
+    word_offset_ms: float
+
+
+def look_at(c, target):
+    z = (target - c) / np.linalg.norm(target - c)
+    x = np.cross(z, [0, 0, 1.0])
+    x /= np.linalg.norm(x)
+    R = np.stack([x, np.cross(z, x), z])  # image y = world -z: upright
+    return np.hstack([R, (-R @ c)[:, None]])
+
+
+def make_scene(n_bulbs=100, seconds=30.0, fps=30.0, orbit_deg=360.0, size=(960, 540), seed=0) -> Scene:
+    rng = np.random.default_rng(seed)
+    u = (np.arange(n_bulbs) + 0.5) / n_bulbs
+    z = 2 * (1 - np.sqrt(1 - u))  # uniform density over the cone surface
+    phi = 2 * np.pi * 6 * u + rng.normal(0, 0.1, n_bulbs)  # 6 turns, strand order upwards
+    r = 0.7 * (1 - z / 2)
+    points = np.stack([r * np.cos(phi), r * np.sin(phi), z], 1)
+    w, h = size
+    f = 0.85 * h
+    K = np.array([[f, 0, w / 2], [0, f, h / 2], [0, 0, 1]])
+    t_ms = np.arange(int(round(seconds * fps))) * 1000 / fps
+    freq, phase = rng.uniform(0.1, 0.5, 3), rng.uniform(0, 2 * np.pi, 3)
+    poses = []
+    for t in t_ms / 1000:
+        a = np.radians(orbit_deg) * (t / seconds - 0.5)
+        wobble = 0.05 * np.sin(2 * np.pi * freq * t + phase)
+        poses.append(look_at(np.array([3 * np.cos(a), 3 * np.sin(a), 1.0]), np.array([0, 0, 1.0]) + wobble))
+    return Scene(points, K, size, poses, t_ms, float(rng.uniform(0, SLOT_MS * WORD_SLOTS)))
+
+
+def project(scene: Scene, k: int, X: np.ndarray | None = None):
+    """Pixel xy (M, 2) of world points X (default: the bulbs) in frame k, and bulb visibility.
+
+    A bulb is visible when it faces the camera (the cone hides its back side) and lies in the image.
+    """
+    P = scene.poses[k]
+    X = scene.points if X is None else X
+    p = (scene.K @ (P[:, :3] @ X.T + P[:, 3:])).T
+    xy = p[:, :2] / p[:, 2:]
+    c = -P[:, :3].T @ P[:, 3]
+    normal = np.stack([X[:, 0], X[:, 1], 0.5 * np.hypot(X[:, 0], X[:, 1])], 1)  # cone slope 0.35 ~ r/2
+    w, h = scene.size
+    inside = (p[:, 2] > 0) & (xy[:, 0] >= 0) & (xy[:, 0] < w) & (xy[:, 1] >= 0) & (xy[:, 1] < h)
+    return xy, inside & (np.sum(normal * (c - X), 1) > 0)
+
+
+def bulb_on(scene: Scene, t: float) -> np.ndarray:
+    slot = int(np.floor((t - scene.word_offset_ms) / SLOT_MS)) % WORD_SLOTS
+    return np.array([encode(i)[slot] for i in range(len(scene.points))])
+
+
+def _planes(room: bool, rng):
+    """(corners (4, 3) counter-clockwise from the textured side, texture) for each background patch."""
+    if not room:
+        corners = [np.array([[-6, 20, -6], [-6, -20, -6], [-6, -20, 10], [-6, 20, 10]], float)]
+    else:
+        corners = []
+        for a in range(4):  # walls at distance 5, 2x2 tiles each, so partly visible walls still draw
+            R = np.array([[np.cos(a * np.pi / 2), -np.sin(a * np.pi / 2), 0],
+                          [np.sin(a * np.pi / 2), np.cos(a * np.pi / 2), 0], [0, 0, 1]])
+            for y0 in (5, 0):
+                for z0 in (0, 2):
+                    corners.append(np.array([[-5, y0, z0], [-5, y0 - 5, z0], [-5, y0 - 5, z0 + 2], [-5, y0, z0 + 2]]) @ R.T)
+        for x0 in (-5, 0):
+            for y0 in (-5, 0):
+                corners.append(np.array([[x0, y0, 0], [x0 + 5, y0, 0], [x0 + 5, y0 + 5, 0], [x0, y0 + 5, 0]], float))
+    # contrast stays below the detector margin, as in a dim room
+    tex = [cv2.resize(rng.integers(20, 60, (64, 128), dtype=np.uint8), (512, 256), interpolation=cv2.INTER_CUBIC)
+           for _ in corners]
+    return list(zip(corners, tex))
+
+
+def _add_dot(img, x, y, amp, sigma):
+    r = int(4 * sigma) + 1
+    x0, y0 = int(round(x)), int(round(y))
+    ys, xs = np.mgrid[max(y0 - r, 0):min(y0 + r + 1, img.shape[0]), max(x0 - r, 0):min(x0 + r + 1, img.shape[1])]
+    img[ys, xs] += amp * np.exp(-((xs - x) ** 2 + (ys - y) ** 2) / (2 * sigma ** 2))
+
+
+def render_video(scene: Scene, path, distractor=True, mirror=False, room=False) -> None:
+    w, h = scene.size
+    sigma = 1.5 * h / 540
+    planes = _planes(room, np.random.default_rng(1))
+    fps = 1000 / (scene.t_ms[1] - scene.t_ms[0])
+    out = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"mp4v"), fps, (w, h))
+    assert out.isOpened(), path
+    mirrored = scene.points[:10] * [-1, 1, 1] + [2 * MIRROR_X, 0, 0]
+    for k, t in enumerate(scene.t_ms):
+        P = scene.poses[k]
+        img = np.zeros((h, w), np.uint8)
+        for corners, tex in planes:
+            pc = P[:, :3] @ corners.T + P[:, 3:]
+            if (pc[2] <= 0.1).any():
+                continue
+            p = scene.K @ pc
+            th, tw = tex.shape
+            H = cv2.getPerspectiveTransform(np.float32([[0, th], [tw, th], [tw, 0], [0, 0]]),
+                                            np.float32((p[:2] / p[2]).T))
+            cv2.warpPerspective(tex, H, (w, h), dst=img, borderMode=cv2.BORDER_TRANSPARENT)
+        img = img.astype(np.float32)
+        on = bulb_on(scene, t)
+        xy, vis = project(scene, k)
+        for (x, y), v, o in zip(xy, vis, on):
+            if v and o:
+                _add_dot(img, x, y, 230, sigma)
+        if mirror:
+            mxy, _ = project(scene, k, mirrored)
+            for (x, y), o in zip(mxy, on[:10]):
+                if o and 0 <= x < w and 0 <= y < h:
+                    _add_dot(img, x, y, 140, sigma)
+        if distractor:
+            (x, y), = project(scene, k, DISTRACTOR[None])[0]
+            if 0 <= x < w and 0 <= y < h:
+                _add_dot(img, x, y, 230, sigma)
+        out.write(cv2.cvtColor(np.clip(img, 0, 255).astype(np.uint8), cv2.COLOR_GRAY2BGR))
+    out.release()
