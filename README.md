@@ -2,13 +2,37 @@
 
 ## Usage
 
+1. Flash `Arduino/calibrate_xmas_tree_binary` (green on, 100 ms slots, 24-slot word per bulb).
+2. Record one walk-around video of the lit tree (guide below).
+3. Run `xmas-calibrate video.mp4 --header Arduino/xmas_light_alexa/coordinates.h`
+4. Get device info at Sinric Pro website
+5. Update credentials file `Arduino/xmas_light_alexa/credentials.h`
+6. Flash `Arduino/xmas_light_alexa`
+
+`xmas-calibrate VIDEO [--header PATH] [--force]` writes `<video-stem>_calib/` next to the video:
+`report.png`, `results.json`, `results.npz`, `coordinates_snippet.h`, `keyframes/`. Check
+`report.png`. The header is only replaced when every quality gate passes (>= 90 % of bulbs
+reconstructed, median reprojection error < 2 px at 1080p-equivalent, >= 270 deg angular
+coverage, strand continuity). The header's bulb count must match the firmware's `NUM_LEDS`.
+
+Exit codes: 0 ok; 2 quality gate failed (header untouched, snippet still written); 1 error.
+
+If you change the blink code, regenerate the firmware table:
+`python -m xmas_lights.blinkcode Arduino/calibrate_xmas_tree_binary/code_table.h 400`
+
+### Recording guide
+
+Lit room. Flash the binary calibration sketch. Hold the phone upright at 1.5-2.5 m and keep
+the whole tree in frame. Walk slowly, about 60-90 s per lap, one full lap, ideally a second
+lap at a different height. If the phone allows: 60 fps, video stabilization off, exposure and
+focus locked. Avoid mirrors or glass doors facing the tree.
+
+### Legacy calibration (static videos)
+
 1. Program tree controller with `Arduino/calibrate_xmas_tree_colorCode`
-2. Record 5+ video of tree from different POVs
+2. Record 5+ videos of the tree from different static POVs
 3. Run `notebooks/bundle_adjust_tree.ipynb`
 4. Copy `const int8_t cartesian` into `Arduino/xmas_light_alexa/coordinates.h`
-5. Get device info at Sinric Pro website
-6. Update credentials file `Arduino/xmas_light_alexa/credentials.h`
-7. Program tree controller with `Arduino/xmas_light_alexa`
 
 ## Installation
 
@@ -33,8 +57,10 @@ Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope CurrentUser  # give per
 Update pip and build tools
 ```
 pip install --upgrade pip setuptools wheel
-pip install -e '.[notebook]'
+pip install -e '.[notebook,dev]'
 ```
+Tests: `.env/bin/pytest -q` (the real-SfM test is marked `slow`, ~13 min; `-m "not slow"` skips it).
+
 Verify installation
 ```
 python -c "import xmas_lights; print(xmas_lights.__version__)"

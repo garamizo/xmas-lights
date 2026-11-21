@@ -6,14 +6,21 @@ of every bulb, so the firmware can draw space-dependent patterns.
 ## Layout
 
 - `Arduino/` — ESP32 (FastLED, WS2811) sketches.
-  - `calibrate_xmas_tree_colorCode/` — calibration blinker: each bulb shows its index as
+  - `calibrate_xmas_tree_binary/` — moving-camera calibration blinker: green ON, `SLOT_MS`
+    100, 24-slot Manchester word per bulb. `code_table.h` is generated:
+    `python -m xmas_lights.blinkcode Arduino/calibrate_xmas_tree_binary/code_table.h 400`.
+  - `calibrate_xmas_tree_colorCode/` — legacy static-camera blinker: calibration blinker: each bulb shows its index as
     base-3 digits (hue red/green/blue), `ENCODER_DELAY_MS` (500 ms) per digit, preceded by
     one all-off frame. 400 bulbs (8 strips x 50) -> 6 digits; one cycle = 7 x 500 ms.
   - `xmas_light_alexa/` — production firmware (Sinric Pro / Alexa). Reads bulb positions
     from `coordinates.h` (`const int8_t cartesian[NUM_LEDS][3]`). `credentials.h` is
     gitignored.
   - `pulsing/`, `test_blink/` — small hardware test sketches.
-- `src/xmas_lights/` — current Python calibration library (installed editable).
+- `src/xmas_lights/` — Python calibration library (installed editable). Moving-camera
+  pipeline: `cli.py` (`xmas-calibrate`), `track_decode.py` (video pass: blob tracks,
+  keyframes), `blinkcode.py` (code + table generator), `sfm_triangulate.py` (pycolmap SfM,
+  per-bulb triangulation), `export.py` (orientation, gates, header writing). Legacy
+  static-camera modules:
   - `core.py` — video decode: `read_video`, `select_frames` (finds the last full cycle via
     global brightness transitions), `filter_frames` (averages the frames of each digit),
     `digits_from_frame` (hue -> digit), `xy_from_image` (per-ID blob centroid),
@@ -26,15 +33,16 @@ of every bulb, so the firmware can draw space-dependent patterns.
   `cartesian` array to paste into `coordinates.h`.
 - Older (2020–2023) scripts, MATLAB and notebooks are only in git history (before 84aa39f).
 
-## Calibration pipeline (current)
+## Calibration pipeline
 
-1. Flash `calibrate_xmas_tree_colorCode`.
-2. Record several videos, each from a **static** viewpoint (tripod-like), into
-   `data/Xmas Tree 2025/*.mp4` (`data/` is gitignored, not in the repo).
-3. Run the notebook: per video, decode one cycle pixel-wise (assumes no camera motion
-   within the cycle) -> 2D point per bulb ID -> pairwise poses relative to view 0 ->
-   triangulate -> bundle adjustment -> outlier pass -> PCA reorientation (z up, height 1)
-   -> int8 coordinates.
+1. Flash `calibrate_xmas_tree_binary`.
+2. Record one handheld walk-around video (guide in README).
+3. `xmas-calibrate VIDEO [--header PATH] [--force]`: track blobs and decode IDs -> keyframes
+   -> pycolmap SfM -> triangulate bulbs -> orient/normalize, gap fill, quality gates ->
+   `<video-stem>_calib/` (report, results, snippet) and the header. Exit 0 ok, 2 gate
+   failed (header untouched), 1 error.
+
+Legacy: static videos + `notebooks/bundle_adjust_tree.ipynb` (`core.py`, `ba.py`).
 
 ## Conventions and gotchas
 
@@ -42,12 +50,13 @@ of every bulb, so the firmware can draw space-dependent patterns.
 - Observations are `(num_views, num_bulbs, 2)` arrays with NaN for unseen bulbs.
 - Camera intrinsics start from a guess (`f = 0.673 * h`, principal point at image center)
   and only `f` is refined in BA.
-- No test suite. Verify changes by running the notebook on real recordings.
+- Tests: `.env/bin/pytest -q` (real-SfM test is `slow`, ~13 min; `-m "not slow"` to skip).
+- Never subclass cv2 native types (heap corruption).
 
 ## Setup
 
 ```
 python3 -m venv .env && . .env/bin/activate
 pip install --upgrade pip setuptools wheel
-pip install -e '.[notebook]'
+pip install -e '.[notebook,dev]'
 ```
