@@ -4,11 +4,11 @@ from pathlib import Path
 import numpy as np
 import pycolmap
 import pytest
-from synth import make_scene, render_video
+from synth import make_scene, project, render_video
 
-from xmas_lights import CalibrationError, cli
-from xmas_lights.blinkcode import code_table_h
-from xmas_lights.export import normalize
+from xmas_lights import CalibrationError, cli, export
+from xmas_lights.blinkcode import SLOT_MS, WORD_SLOTS, code_table_h
+from xmas_lights.export import normalize, update_header
 from xmas_lights.sfm_triangulate import Cameras
 
 HEADER = Path(__file__).parents[1] / "Arduino" / "xmas_light_alexa" / "coordinates.h"
@@ -114,6 +114,24 @@ def test_cli_count_mismatch_not_forced(tmp_path, capsys):
     assert "401" in err and "100" in err
 
 
+def test_cli_too_many_bulbs(tmp_path):
+    h = make_tree(tmp_path, 513, n_table=1)
+    (h.parent.parent / "calibrate_xmas_tree_binary" / "code_table.h").write_text("#define NUM_LEDS 513\n")
+    assert cli.main([str(tmp_path / "missing.mp4"), "--header", str(h), "--force"]) == 1
+
+
+def test_update_header_internal_error(monkeypatch):
+    calls = []
+    real = export._outside
+
+    def corrupt(text, spans):
+        calls.append(1)
+        return real(text, spans) + (["changed"] if len(calls) > 1 else [])
+    monkeypatch.setattr(export, "_outside", corrupt)
+    with pytest.raises(CalibrationError, match="internal error"):
+        update_header(HEADER.read_text(), np.zeros((400, 3), np.int8), 100, 70)
+
+
 def test_cli_sfm_failure_message(full_orbit, tmp_path, monkeypatch, capsys):
     _, vdir = full_orbit
 
@@ -132,7 +150,11 @@ def test_cli_real_sfm_handoff(tmp_path_factory):
     # gates run over the default 400 IDs, so the reconstructed gate fails without --header
     assert cli.main([str(video)]) in (0, 2)
     ok = ok_mask(video)[:50]
-    assert ok.mean() >= 0.8
+    # denominator: bulbs in frame for one full word, as the back of the cone hides some for the whole 120 deg walk
+    vis = np.array([project(scene, k)[1] for k in range(len(scene.t_ms))])
+    n = int(np.ceil(WORD_SLOTS * SLOT_MS * 30 / 1000))
+    seen = (np.apply_along_axis(np.convolve, 0, vis, np.ones(n), "valid") == n).any(0)
+    assert ok[seen].mean() >= 0.8, (ok.sum(), seen.sum())
     pts = np.load(vdir / "v_calib" / "results.npz")["points_tree"][:50][ok]
     # similarity-align the truth onto the tree-unit points, so errors are in tree units
     a, b = scene.points[ok] - scene.points[ok].mean(0), pts - pts.mean(0)
