@@ -20,7 +20,9 @@ def make_tree(tmp, n_leds, n_table=None):
     h.write_text(HEADER.read_text().replace("#define NUM_LEDS    400", f"#define NUM_LEDS    {n_leds}"))
     table = tmp / "Arduino" / "calibrate_xmas_tree_binary" / "code_table.h"
     table.parent.mkdir(parents=True)
-    table.write_text(code_table_h(n_table or n_leds))
+    n_table = n_table or n_leds
+    # the generator refuses > 512 bulbs, so such a table is a bare define
+    table.write_text(code_table_h(n_table) if n_table <= 512 else f"#define NUM_LEDS {n_table}\n")
     return h
 
 
@@ -114,10 +116,20 @@ def test_cli_count_mismatch_not_forced(tmp_path, capsys):
     assert "401" in err and "100" in err
 
 
-def test_cli_too_many_bulbs(tmp_path):
-    h = make_tree(tmp_path, 513, n_table=1)
-    (h.parent.parent / "calibrate_xmas_tree_binary" / "code_table.h").write_text("#define NUM_LEDS 513\n")
+def test_cli_too_many_bulbs(tmp_path, capsys):
+    h = make_tree(tmp_path, 513)
     assert cli.main([str(tmp_path / "missing.mp4"), "--header", str(h), "--force"]) == 1
+    assert "512" in capsys.readouterr().err
+
+
+def test_cli_malformed_header_before_video(tmp_path, capsys):
+    h = make_tree(tmp_path, 100)
+    text = h.read_text()
+    arr = text[text.index("const int8_t cartesian") : text.index("};") + 2]
+    h.write_text(text.replace(arr, arr + "\n" + arr))
+    assert cli.main([str(tmp_path / "missing.mp4"), "--header", str(h), "--force"]) == 1
+    err = capsys.readouterr().err
+    assert "cartesian" in err and "missing.mp4" not in err
 
 
 def test_update_header_internal_error(monkeypatch):

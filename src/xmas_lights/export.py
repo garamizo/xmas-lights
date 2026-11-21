@@ -143,7 +143,7 @@ def _rows(cart: np.ndarray) -> str:
     return "\n" + ",\n".join("    {%d, %d, %d}" % tuple(map(int, r)) for r in cart) + "\n"
 
 
-def _spans(text: str) -> list[tuple[int, int, str]]:
+def header_spans(text: str) -> list[tuple[int, int, str]]:
     out = []
     for name, pat in _SPANS.items():
         m = list(pat.finditer(text))
@@ -162,11 +162,11 @@ def update_header(text: str, cart: np.ndarray, height: float, diameter: float) -
     n = parse_num_leds(text)
     if len(cart) != n:
         raise CalibrationError(f"header NUM_LEDS is {n} but {len(cart)} bulbs were calibrated")
-    spans = _spans(text)
+    spans = header_spans(text)
     new = {"height": f"{height:g}", "diameter": f"{diameter:g}", "cartesian": _rows(cart)}
     parts = _outside(text, spans)
     out = parts[0] + "".join(new[name] + parts[k + 1] for k, (_, _, name) in enumerate(spans))
-    if _outside(out, _spans(out)) != parts:
+    if _outside(out, header_spans(out)) != parts:
         raise CalibrationError("internal error: header text outside the replaced spans changed; not writing")
     return out
 

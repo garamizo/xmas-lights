@@ -9,7 +9,7 @@ import numpy as np
 from xmas_lights import CalibrationError
 from xmas_lights.blinkcode import MAX_BULBS
 from xmas_lights.export import (
-    coverage_deg, evaluate_gates, gap_fill, normalize, orient, parse_num_leds, save_outputs, to_int8,
+    coverage_deg, evaluate_gates, gap_fill, header_spans, normalize, orient, parse_num_leds, save_outputs, to_int8,
     tree_dims, update_header, write_header_atomic)
 from xmas_lights.sfm_triangulate import camera_centers, camera_ups, observations, run_sfm, triangulate
 from xmas_lights.track_decode import assign_ids, fit_clock, scan_video
@@ -27,7 +27,9 @@ def _read(path: Path) -> str:
 def bulb_count(header: Path | None) -> int:
     if header is None:
         return DEFAULT_BULBS
-    n = parse_num_leds(_read(header))
+    text = _read(header)
+    n = parse_num_leds(text)
+    header_spans(text)  # refuse a header we could not edit before spending a whole run
     table = header.parent.parent / "calibrate_xmas_tree_binary" / "code_table.h"
     n_table = parse_num_leds(_read(table))
     if n != n_table:
