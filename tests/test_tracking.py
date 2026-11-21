@@ -5,7 +5,7 @@ import pytest
 from synth import make_scene, project, render_video
 from xmas_lights import CalibrationError
 from xmas_lights.blinkcode import SLOT_MS, WORD_SLOTS
-from xmas_lights.track_decode import _associate, detect_blobs, read_frames, scan_video
+from xmas_lights.track_decode import _associate, _detect_blobs, detect_blobs, read_frames, scan_video
 
 
 @pytest.fixture(scope="module")
@@ -64,6 +64,14 @@ def test_detect_blobs_finds_dots():
     d = np.linalg.norm(found[:, None] - truth[None], axis=2)
     assert d.min(1).max() < 1 and d.min(0).max() < 1
     assert detect_blobs(np.full((1080, 1920), 80, np.uint8)).shape == (0, 2)
+
+
+def test_detect_blobs_flags_merged():
+    ys, xs = np.mgrid[:1080, :1920]
+    dot = lambda x, y: 230 * np.exp(-((xs - x) ** 2 + (ys - y) ** 2) / (2 * 2.0 ** 2))
+    gray = np.clip(dot(500, 300) + dot(900, 500) + dot(905, 500) + dot(1300, 700), 0, 255).astype(np.uint8)
+    xy, merged = _detect_blobs(gray)
+    assert len(xy) == 3 and merged.tolist() == [False, True, False]  # sorted by label: row-major order
 
 
 def test_associate_ends_ambiguous_tracks():

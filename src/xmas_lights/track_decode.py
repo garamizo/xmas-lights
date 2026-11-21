@@ -19,6 +19,7 @@ GATE_PX, GATE_GROWTH_PX = 6, 2  # gate radius, plus this per coasted frame
 MIN_NEIGHBORS = 1  # a track counts as its own neighbour: LK corners (background) suffer parallax
 SAMPLE_HALF = 2  # 5x5 window
 MAX_COAST_MS = 3 * SLOT_MS
+MERGE_AREA, MERGE_AXIS = 2.0, 1.6  # two bulbs in one blob: sampled intensity mixes their words
 
 
 def read_frames(path: str | Path, max_height: int = 1080) -> Iterator[tuple[int, float, np.ndarray]]:
@@ -50,6 +51,11 @@ def _background(gray):
 
 
 def detect_blobs(gray: np.ndarray) -> np.ndarray:
+    return _detect_blobs(gray)[0]
+
+
+def _detect_blobs(gray):
+    """Blob centroids (K, 2) and merged flags (K,): area > MERGE_AREA x frame median, or axis ratio > MERGE_AXIS."""
     h, w = gray.shape
     a = np.hypot(w, h) / np.hypot(1920, 1080)
     top = gray - _background(gray)  # top-hat; opening <= gray, so no underflow
@@ -59,7 +65,18 @@ def detect_blobs(gray: np.ndarray) -> np.ndarray:
     ys, xs = np.nonzero(lab)
     lab, wt = lab[ys, xs], top[ys, xs].astype(float)  # background-subtracted centroid
     sw = np.bincount(lab, wt, n)[keep]
-    return np.stack([np.bincount(lab, wt * xs, n)[keep] / sw, np.bincount(lab, wt * ys, n)[keep] / sw], 1)
+    xy = np.stack([np.bincount(lab, wt * xs, n)[keep] / sw, np.bincount(lab, wt * ys, n)[keep] / sw], 1)
+    # unweighted second moments of the blob pixels give its axis ratio
+    m = np.bincount(lab, minlength=n)[keep].astype(float)
+    mx, my = np.bincount(lab, xs, n)[keep] / m, np.bincount(lab, ys, n)[keep] / m
+    cxx = np.bincount(lab, xs * xs.astype(float), n)[keep] / m - mx * mx
+    cyy = np.bincount(lab, ys * ys.astype(float), n)[keep] / m - my * my
+    cxy = np.bincount(lab, xs * ys.astype(float), n)[keep] / m - mx * my
+    root = np.sqrt(((cxx - cyy) / 2) ** 2 + cxy ** 2)
+    lmax, lmin = (cxx + cyy) / 2 + root, (cxx + cyy) / 2 - root
+    ratio = np.sqrt(lmax / np.maximum(lmin, 1e-9))
+    merged = (m > MERGE_AREA * np.median(m)) | (ratio > MERGE_AXIS) if len(m) else np.zeros(0, bool)
+    return xy, merged
 
 
 @dataclass
@@ -210,7 +227,7 @@ def scan_video(path, keyframe_dir: Path, n_keyframes: int = 250, seed: int = 0) 
         if best is None or sharp > best[0]:
             best = (sharp, k, t, bgr.copy())
 
-        dets = detect_blobs(gray)
+        dets, merged = _detect_blobs(gray)
         pred, corners = _predict(live, prev_gray, gray, s, corners)
         gates = np.array([(GATE_PX + GATE_GROWTH_PX * tr.coasted()) * s for tr in live])
         pairs, ended = _associate(pred, gates, dets)
@@ -240,6 +257,9 @@ def scan_video(path, keyframe_dir: Path, n_keyframes: int = 250, seed: int = 0) 
             v = _sample(gray, tr.xy[-1], half)
             # a coasted window holding another track's detection would sample that bulb instead
             if not tr.det[-1] and len(dets) and np.abs(dets - tr.xy[-1]).max(1).min() <= half + 0.5:
+                v = np.nan
+            # a merged blob is still used for position, but its intensity is an erasure
+            if tr.det[-1] and merged.any() and (dets[merged] == tr.xy[-1]).all(1).any():
                 v = np.nan
             tr.inten.append(v)
         prev_gray = gray

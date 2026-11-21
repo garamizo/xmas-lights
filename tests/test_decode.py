@@ -134,15 +134,23 @@ def test_assign_ids_rules():
     assert assign_ids([a], CLOCK, num_bulbs=7) == []
 
 
-def track_bulb(scene, d):
-    """Majority truth bulb (nearest visible projection) of the detections in a decoded span."""
+def track_bulb(scene, d, tie_px=None):
+    """Majority truth bulb (nearest visible projection) of the detections in a decoded span.
+
+    With tie_px, return None (ambiguous) when the two bulbs nearest the track on average lie within
+    tie_px (1080p-equivalent) of each other in distance: two bulbs merged into one blob."""
     tr = d.track
     det = tr.detected & (tr.t_ms >= d.t0_ms) & (tr.t_ms <= d.t1_ms)  # the ID covers only this span
-    labs = []
+    dist = []
     for k, xy in zip(tr.frames[det], tr.xy[det]):
         p, vis = project(scene, k)
-        labs.append(int(np.argmin(np.where(vis, np.linalg.norm(p - xy, axis=1), np.inf))))
-    vals, counts = np.unique(labs, return_counts=True)
+        dist.append(np.where(vis, np.linalg.norm(p - xy, axis=1), np.inf))
+    dist = np.array(dist)
+    if tie_px is not None:
+        two = np.sort(dist.mean(0))[:2]
+        if two[1] - two[0] < tie_px * scene.size[1] / 1080:
+            return None
+    vals, counts = np.unique(dist.argmin(1), return_counts=True)
     return int(vals[np.argmax(counts)])
 
 
@@ -196,6 +204,7 @@ def test_decode_dense_scene_floor(dense_scan):
     clock = fit_clock(scan.tracks)
     assert_frames_classified(clock, scene.t_ms, SLOT_MS, scene.word_offset_ms)
     out = assign_ids(scan.tracks, clock, num_bulbs=len(scene.points))
-    wrong = [d.bulb_id for d in out if track_bulb(scene, d) != d.bulb_id]
+    labels = [track_bulb(scene, d, tie_px=1) for d in out]
+    wrong = [d.bulb_id for d, b in zip(out, labels) if b is not None and b != d.bulb_id]
     assert wrong == []
     assert len({d.bulb_id for d in out}) >= 0.75 * len(scene.points)
