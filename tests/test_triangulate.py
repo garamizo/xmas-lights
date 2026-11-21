@@ -88,6 +88,25 @@ def test_triangulate_missing_and_ambiguous():
     assert fits[1].status == "ambiguous" and np.isnan(xyz[1]).all()
 
 
+def test_reflection_with_coincidental_inlier_is_ambiguous():
+    rng = np.random.default_rng(5)
+    cams = arc_cameras()
+    frames = sorted(cams.poses)
+    X = np.array([0.2, 0.1, 0.4])
+    refl = views(cams, X + [0.5, 0, 0], rng, track=1, outliers=0, frames=frames[15:])
+    refl[5] = views(cams, X, rng, track=1, outliers=0, frames=[refl[5][0]])[0]  # lands on the real bulb once
+    xyz, (fit,) = triangulate({0: views(cams, X, rng, track=0, outliers=0, frames=frames[:15]) + refl}, cams, 1)
+    assert fit.status == "ambiguous" and np.isnan(xyz[0]).all()
+
+
+def test_observations_skip_merged_detections():
+    n = 4
+    track = Track(frames=np.arange(n), t_ms=100.0 * np.arange(n), xy=np.zeros((n, 2)),
+                  detected=np.ones(n, bool), intensity=np.array([1.0, np.nan, 1.0, 1.0]))
+    obs = observations([DecodedTrack(track, 0, 0.0, 900.0, 1)], range(n))
+    assert [o[0] for o in obs[0]] == [0, 2, 3]
+
+
 def test_observations_respects_span_and_detection():
     n = 10
     track = Track(frames=np.arange(n), t_ms=100.0 * np.arange(n), xy=np.arange(2 * n, dtype=float).reshape(n, 2),

@@ -76,7 +76,8 @@ def observations(decoded: list[DecodedTrack], frame_indices: Iterable[int]) -> d
     obs = {}
     for k, d in enumerate(decoded):
         t = d.track
-        sel = np.isin(t.frames, keep) & t.detected & (t.t_ms >= d.t0_ms) & (t.t_ms <= d.t1_ms)
+        # NaN intensity on a detection = merged blob: its centroid sits between two bulbs
+        sel = np.isin(t.frames, keep) & t.detected & np.isfinite(t.intensity) & (t.t_ms >= d.t0_ms) & (t.t_ms <= d.t1_ms)
         obs.setdefault(d.bulb_id, []).extend(
             (int(f), k, float(x), float(y)) for f, (x, y) in zip(t.frames[sel], t.xy[sel]))
     return obs
@@ -170,9 +171,12 @@ def triangulate(obs: dict[int, list[tuple[int, int, float, float]]], cams: Camer
         fit.rms_px = float(np.sqrt(np.mean(err ** 2)) / px)
         if not (np.isfinite(err).all() and angle >= MIN_ANGLE_DEG and std < MAX_STD * scale):
             continue
-        # other tracks only: random outliers within the winner's own tracks too often line up into a 3-view "point"
-        track = np.array([v[1] for v in o])
-        rest = idx[~np.isin(track, track[inl])]
+        # other tracks only: random outliers within the winner's own tracks too often line up into a 3-view "point";
+        # a track is the winner's own when most of its views are inliers (a reflection may have a coincidental one)
+        _, tid = np.unique([v[1] for v in o], return_inverse=True)
+        win = np.isin(idx, inl)
+        own = (np.bincount(tid, win) / np.bincount(tid))[tid] > 0.5
+        rest = idx[~own & ~win]
         second = _ransac(cam, P, uv, dirs, xy, rest, INLIER_PX * px, rng) if len(rest) >= MIN_VIEWS else None
         if second is not None and len(second[1]) >= MIN_VIEWS and np.linalg.norm(second[0] - X) > SEPARATE_STD * std:
             fit.status = "ambiguous"
