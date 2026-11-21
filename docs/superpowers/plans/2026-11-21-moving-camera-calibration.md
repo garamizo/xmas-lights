@@ -187,7 +187,7 @@
     - Score = mean over frames in preamble slots of `|on_frac - template|` turned into agreement `1 - mean_abs_err`, where `on_frac` is the per-frame ON fraction of high-contrast tracks and the template is slot 0–2 → 1, slot 3 → 0 (data slots ignored).
     - Raise `CalibrationError("clock not found: ...")` if fewer than 3 complete words are covered, or the best score does not beat the best **distinct** peak by a margin. The distinct peak is the best phase at least 2 slots (cyclic) from the winner, and the margin is `best - runner_up ≥ 0.2`.
   - `decode_track(track: Track, clock: Clock) -> list[tuple[int, int | None]]`:
-    - Returns `(word_index, id_or_None)` for each word fully inside the track's time span.
+    - Returns `(window_start_slot, id_or_None)` for every 24-slot window fully inside the track's span, stepped by 24 slots from the track's first complete slot (windows need not align to a word start). Each window is rotated by its known clock phase (`window_start_slot % 24`) so the preamble comes first, then decoded; a bulb's words repeat, so any 24 consecutive slots hold the whole word.
     - Slot value = median of the samples in the middle 50 % of the slot (`0.25 ≤ slot_frac < 0.75`).
     - Threshold = midpoint of that word's preamble ON (slots 0–2) and OFF (slot 3) levels.
     - A slot without samples is an erasure, which makes the word None.
@@ -201,7 +201,8 @@
   - `test_fit_clock_vfr_60fps`: same at 60 fps, with frame times jittered by ±4 ms and 2 % of frames dropped (trace-level VFR).
   - `test_fit_clock_rejects_no_preamble`: tracks with random blinking → `CalibrationError` containing "clock not found".
   - `test_decode_track_exposure_drift`: ON/OFF levels ramp ×0.5 over the track. All complete words decode correctly.
-  - `test_decode_track_skips_partial_words`: a track that starts 1.3 words in and ends mid-word returns only the complete words.
+  - `test_decode_track_skips_partial_words`: a track spanning 1.3 words (starting mid-word) decodes exactly one 24-slot window correctly; a track spanning only 20 slots returns no windows.
+  - `test_decode_dense_scene_floor`: `make_scene(n_bulbs=100, seconds=60, orbit_deg=360)` through `scan_video`, `fit_clock` and `assign_ids`: ≥ 75 % of bulbs get at least one accepted track and 0 accepted tracks carry a wrong ID (regression floor for fragmentation; the 90 % gate is judged on real footage).
   - `test_decode_track_parity_and_erasure`: one flipped data slot → that word is None; removing the samples of one slot → None.
   - `test_assign_ids_rules`: a constant-light track is rejected. A valid-looking word at 5 % of normal amplitude (contrast < 4) is rejected. A track whose two words decode to 7 and 9 is rejected. Two tracks both decoding 7 are both kept.
   - `test_end_to_end_synthetic_video`: run `scan_video`, `fit_clock` and `assign_ids` on the 10 s fixture of `test_scan_tracks_bulbs_through_off_slots` with a distractor. Expect ≥ 95 % of IDs visible for ≥ 2 full words decoded, 0 tracks with a wrong ID (checked against the nearest truth projection), and no distractor track accepted.
