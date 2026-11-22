@@ -9,7 +9,7 @@ import pycolmap
 from scipy.optimize import least_squares
 from scipy.spatial.distance import pdist
 
-from xmas_lights import CalibrationError
+from xmas_lights import CalibrationError, progress
 from xmas_lights.track_decode import DecodedTrack
 
 ADVICE = "not enough texture or the camera moved too fast"
@@ -30,13 +30,24 @@ def run_sfm(keyframes: list[tuple[int, float, str]], image_dir: Path, work_dir: 
     pairs = work_dir / "pairs.txt"
     pairs.write_text("".join(f"{a} {b}\n" for a, b in combinations(names[::5], 2)))
     pycolmap.logging.minloglevel = 2  # warnings and errors only
+    placed = 0
+
+    def on_next_image():
+        nonlocal placed
+        placed += 1
+        if placed % 25 == 0:
+            progress(f"SfM mapping: {placed} keyframes placed (of {len(names)})")
+
     try:
+        progress(f"SfM: features in {len(names)} keyframes")
         pycolmap.extract_features(
             db, image_dir, image_names=names, camera_mode=pycolmap.CameraMode.SINGLE,
             reader_options=pycolmap.ImageReaderOptions(camera_model="SIMPLE_RADIAL"))
+        progress("SfM: matching keyframes")
         pycolmap.match_sequential(db, pairing_options=pycolmap.SequentialPairingOptions(overlap=10))
         pycolmap.match_image_pairs(db, pairing_options=pycolmap.ImportedPairingOptions(match_list_path=pairs))
-        models = pycolmap.incremental_mapping(db, image_dir, work_dir / "sparse")
+        progress("SfM: mapping camera poses (the slowest step)")
+        models = pycolmap.incremental_mapping(db, image_dir, work_dir / "sparse", next_image_callback=on_next_image)
     except Exception as e:  # pycolmap raises plain RuntimeError/ValueError
         raise CalibrationError(f"SfM failed ({e}): {ADVICE}") from e
     if not models:

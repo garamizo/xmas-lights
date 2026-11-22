@@ -8,7 +8,7 @@ import numpy as np
 from scipy.optimize import linear_sum_assignment, minimize_scalar
 from scipy.spatial import cKDTree
 
-from xmas_lights import CalibrationError
+from xmas_lights import CalibrationError, progress
 from xmas_lights.blinkcode import SLOT_MS, WORD_SLOTS, decode
 
 # pixel values are for 1080p and scale with the shorter image side (areas with its square)
@@ -210,7 +210,8 @@ def _duration_ms(path):
 def scan_video(path, keyframe_dir: Path, n_keyframes: int = 250, seed: int = 0) -> Scan:
     keyframe_dir = Path(keyframe_dir)
     keyframe_dir.mkdir(parents=True, exist_ok=True)
-    win = _duration_ms(path) / n_keyframes
+    duration = _duration_ms(path)
+    win = duration / n_keyframes
     bounds = win * (np.arange(1, n_keyframes) + np.random.default_rng(seed).uniform(-0.3, 0.3, n_keyframes - 1))
     keyframes, best = [], None  # best = (sharpness, index, t, bgr) of the open window
 
@@ -223,12 +224,16 @@ def scan_video(path, keyframe_dir: Path, n_keyframes: int = 250, seed: int = 0) 
 
     live, done, frame_t, prev_gray, corners, w_idx, t0 = [], [], [], None, None, 0, None
     n_det = n_merged = 0
+    next_pct = 10
     for k, t, bgr in read_frames(path):
         gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
         h, w = gray.shape
         s = min(h, w) / 1080
         frame_t.append(t)
         t0 = t if t0 is None else t0
+        if 100 * (t - t0) >= next_pct * duration:
+            progress(f"video scan {next_pct}% ({k + 1} frames, {len(keyframes)} keyframes)")
+            next_pct += 10
 
         while w_idx < len(bounds) and t - t0 >= bounds[w_idx]:
             if best is not None:

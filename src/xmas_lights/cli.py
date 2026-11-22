@@ -7,7 +7,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from xmas_lights import CalibrationError
+from xmas_lights import CalibrationError, progress
 from xmas_lights.blinkcode import MAX_BULBS
 from xmas_lights.export import (
     coverage_deg, evaluate_gates, gap_fill, header_spans, normalize, orient, parse_num_leds, save_outputs, to_int8,
@@ -64,12 +64,16 @@ def run(video: Path, header: Path | None, force: bool) -> int:
     except OSError as e:
         raise CalibrationError(f"cannot create output dir {out}: {e}") from e
 
+    progress(f"scanning {video}: blob tracks and keyframes")
     scan = scan_video(video, out / "keyframes")
+    progress(f"decoding {len(scan.tracks)} tracks")
     clock = fit_clock(scan.tracks)
     decoded = assign_ids(scan.tracks, clock, n)
     cams = run_sfm(scan.keyframes, out / "keyframes", out / "sfm")
     obs = observations(decoded, cams.poses)  # unfiltered: track numbers index into `decoded`
+    progress(f"triangulating bulbs from {len(cams.poses)} camera poses")
     points_world, fits = triangulate(obs, cams, n)
+    progress("orienting, gap fill, quality gates")
     R, warning = orient(points_world, camera_centers(cams), camera_ups(cams))
     if warning:
         print(f"warning: {warning}")
