@@ -47,8 +47,9 @@ If you change the blink code, regenerate the firmware table:
 
 `just synth` renders a walk-around video of a blinking tree with known geometry
 (`data/synth/tree.mp4`). Override any of `out=`, `bulbs=`, `seconds=`, `orbit=` (degrees), e.g.
-`just synth bulbs=200 seconds=60`. It renders brightness only (grayscale), which is what the decoder
-reads. Calibrate it with the CLI above, since `just calibrate` would overwrite the real header.
+`just synth seconds=60 orbit=270`. It renders brightness only (grayscale), which is what the decoder
+reads. Calibrate it with the CLI above, since `just calibrate` would overwrite the real header. Without
+`--header` the CLI assumes 400 bulbs, so other `bulbs=` counts always fail the reconstructed gate.
 
 ### Recording guide
 
@@ -72,7 +73,8 @@ each track carries a bulb index. The tree color does not matter: the decoder rea
 ### B) Camera poses (Structure-from-Motion)
 
 Sharp keyframes from the walk-around go through pycolmap SfM, which recovers the camera pose of
-each keyframe and a shared focal length from the features of the lit room.
+each keyframe and shared intrinsics (focal length, one radial distortion term) from the features of
+the lit room.
 
 ### C) Bulb positions (triangulation)
 
@@ -143,5 +145,5 @@ Different parameter constant and coordinates are used depending on the pattern t
 
 **Software Challenges:**
 - Arduino has low math processing capabilities. Use Teensy or ESP32 for higher update rates.
-- Avoid calculation of bulb coordinates on Arduino. The calibration notebook pre-calculates them and prints C++ code for `coordinates.h`.
+- Avoid calculation of bulb coordinates on Arduino. `just calibrate` pre-calculates them and writes them into `coordinates.h`.
 

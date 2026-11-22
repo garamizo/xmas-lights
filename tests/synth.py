@@ -140,12 +140,15 @@ if __name__ == "__main__":  # `just synth [out=..] [bulbs=..] [seconds=..] [orbi
     import sys
     from pathlib import Path
 
-    opts = {"out": "data/synth/tree.mp4", "bulbs": "400", "seconds": "40", "orbit": "360"}
+    opts = {"out": "data/synth/tree.mp4", "bulbs": 400, "seconds": 40.0, "orbit": 360.0}
     for arg in sys.argv[1:]:
         key, sep, value = arg.partition("=")
         if not sep or key not in opts:
             sys.exit(f"synth: expected key=value with key in {', '.join(opts)}, got {arg!r}")
-        opts[key] = value
+        try:
+            opts[key] = type(opts[key])(value)
+        except ValueError:
+            sys.exit(f"synth: {key} must be {type(opts[key]).__name__}, got {value!r}")
     Path(opts["out"]).parent.mkdir(parents=True, exist_ok=True)
-    scene = make_scene(n_bulbs=int(opts["bulbs"]), seconds=float(opts["seconds"]), orbit_deg=float(opts["orbit"]))
+    scene = make_scene(n_bulbs=opts["bulbs"], seconds=opts["seconds"], orbit_deg=opts["orbit"])
     render_video(scene, opts["out"], room=True)

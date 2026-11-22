@@ -1,4 +1,5 @@
 """Single streaming video pass: frames, bulb blob tracks with intensity samples, and keyframes."""
+import logging
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -8,8 +9,10 @@ import numpy as np
 from scipy.optimize import linear_sum_assignment, minimize_scalar
 from scipy.spatial import cKDTree
 
-from xmas_lights import CalibrationError, progress
+from xmas_lights import CalibrationError
 from xmas_lights.blinkcode import SLOT_MS, WORD_SLOTS, decode
+
+log = logging.getLogger(__name__)
 
 # pixel values are for 1080p and scale with the shorter image side (areas with its square)
 TOPHAT_PX = 41
@@ -207,6 +210,17 @@ def _duration_ms(path):
     return n / fps * 1000
 
 
+def _with_progress(frames, duration_ms):
+    """Pass frames through, logging every 10% of the duration (from container metadata, so approximate)."""
+    next_pct, t0 = 10, None
+    for k, t, bgr in frames:
+        t0 = t if t0 is None else t0
+        if next_pct < 100 and 100 * (t - t0) >= next_pct * duration_ms:
+            log.info("video scan %d%% (%d frames)", next_pct, k + 1)
+            next_pct += 10
+        yield k, t, bgr
+
+
 def scan_video(path, keyframe_dir: Path, n_keyframes: int = 250, seed: int = 0) -> Scan:
     keyframe_dir = Path(keyframe_dir)
     keyframe_dir.mkdir(parents=True, exist_ok=True)
@@ -224,16 +238,12 @@ def scan_video(path, keyframe_dir: Path, n_keyframes: int = 250, seed: int = 0) 
 
     live, done, frame_t, prev_gray, corners, w_idx, t0 = [], [], [], None, None, 0, None
     n_det = n_merged = 0
-    next_pct = 10
-    for k, t, bgr in read_frames(path):
+    for k, t, bgr in _with_progress(read_frames(path), duration):
         gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
         h, w = gray.shape
         s = min(h, w) / 1080
         frame_t.append(t)
         t0 = t if t0 is None else t0
-        if 100 * (t - t0) >= next_pct * duration:
-            progress(f"video scan {next_pct}% ({k + 1} frames, {len(keyframes)} keyframes)")
-            next_pct += 10
 
         while w_idx < len(bounds) and t - t0 >= bounds[w_idx]:
             if best is not None:

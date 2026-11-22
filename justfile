@@ -22,7 +22,7 @@ setup-arduino:
     arduino-cli core install esp32:esp32 --additional-urls {{esp32_index}}
     arduino-cli lib install FastLED SinricPro
 
-# Synthetic walk-around video of a blinking tree; key=value args, defaults out=data/synth/tree.mp4 bulbs=400 seconds=40 orbit=360
+# Synthetic walk-around video of a blinking tree; optional key=value args out, bulbs, seconds, orbit (defaults in tests/synth.py)
 synth *args:
     .env/bin/python tests/synth.py "$@"
 

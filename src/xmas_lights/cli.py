@@ -1,5 +1,6 @@
 """`xmas-calibrate VIDEO [--header PATH] [--force]`: bulb coordinates from a walk-around video (spec §10)."""
 import argparse
+import logging
 import shutil
 import sys
 from pathlib import Path
@@ -7,7 +8,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from xmas_lights import CalibrationError, progress
+from xmas_lights import CalibrationError
 from xmas_lights.blinkcode import MAX_BULBS
 from xmas_lights.export import (
     coverage_deg, evaluate_gates, gap_fill, header_spans, normalize, orient, parse_num_leds, save_outputs, to_int8,
@@ -16,6 +17,7 @@ from xmas_lights.sfm_triangulate import camera_centers, camera_ups, observations
 from xmas_lights.track_decode import assign_ids, fit_clock, scan_video
 
 DEFAULT_BULBS = 400
+log = logging.getLogger(__name__)
 
 
 def _read(path: Path) -> str:
@@ -64,19 +66,19 @@ def run(video: Path, header: Path | None, force: bool) -> int:
     except OSError as e:
         raise CalibrationError(f"cannot create output dir {out}: {e}") from e
 
-    progress(f"scanning {video}: blob tracks and keyframes")
+    log.info("scanning %s: blob tracks and keyframes", video)
     scan = scan_video(video, out / "keyframes")
-    progress(f"decoding {len(scan.tracks)} tracks")
+    log.info("decoding %d tracks", len(scan.tracks))
     clock = fit_clock(scan.tracks)
     decoded = assign_ids(scan.tracks, clock, n)
     cams = run_sfm(scan.keyframes, out / "keyframes", out / "sfm")
     obs = observations(decoded, cams.poses)  # unfiltered: track numbers index into `decoded`
-    progress(f"triangulating bulbs from {len(cams.poses)} camera poses")
+    log.info("triangulating bulbs from %d camera poses", len(cams.poses))
     points_world, fits = triangulate(obs, cams, n)
-    progress("orienting, gap fill, quality gates")
+    log.info("orienting, gap fill, quality gates")
     R, warning = orient(points_world, camera_centers(cams), camera_ups(cams))
     if warning:
-        print(f"warning: {warning}")
+        log.warning(warning)
     points_tree, T = normalize(points_world, R)
     centers_tree = camera_centers(cams) @ T[:3, :3].T + T[:3, 3]
     filled_pts, filled, flagged = gap_fill(points_tree)
@@ -118,6 +120,13 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--header", type=Path, help="coordinates.h to update (default: 400 bulbs, no header)")
     p.add_argument("--force", action="store_true", help="write the header even if quality gates fail")
     a = p.parse_args(argv)
+    # progress and warnings on stderr, results on stdout; library callers stay quiet unless they configure logging
+    pkg = logging.getLogger("xmas_lights")
+    if not pkg.handlers:  # main() may run several times in one process (tests)
+        handler = logging.StreamHandler()
+        handler.setFormatter(logging.Formatter("[%(asctime)s] %(message)s", "%H:%M:%S"))
+        pkg.addHandler(handler)
+    pkg.setLevel(logging.INFO)
     try:
         return run(a.video, a.header, a.force)
     except CalibrationError as e:

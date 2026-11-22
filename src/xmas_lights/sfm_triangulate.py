@@ -1,7 +1,8 @@
 """Camera poses from keyframes with pycolmap SfM, and per-bulb triangulation against them."""
+import logging
 from collections.abc import Iterable
 from dataclasses import dataclass
-from itertools import combinations
+from itertools import combinations, count
 from pathlib import Path
 
 import numpy as np
@@ -9,9 +10,10 @@ import pycolmap
 from scipy.optimize import least_squares
 from scipy.spatial.distance import pdist
 
-from xmas_lights import CalibrationError, progress
+from xmas_lights import CalibrationError
 from xmas_lights.track_decode import DecodedTrack
 
+log = logging.getLogger(__name__)
 ADVICE = "not enough texture or the camera moved too fast"
 
 
@@ -30,23 +32,21 @@ def run_sfm(keyframes: list[tuple[int, float, str]], image_dir: Path, work_dir: 
     pairs = work_dir / "pairs.txt"
     pairs.write_text("".join(f"{a} {b}\n" for a, b in combinations(names[::5], 2)))
     pycolmap.logging.minloglevel = 2  # warnings and errors only
-    placed = 0
+    registrations = count(1)
 
-    def on_next_image():
-        nonlocal placed
-        placed += 1
-        if placed % 25 == 0:
-            progress(f"SfM mapping: {placed} keyframes placed (of {len(names)})")
+    def on_next_image():  # also counts images of sub-models that are later dropped, and not the initial pair
+        if (n := next(registrations)) % 25 == 0:
+            log.info("SfM mapping: %d image registrations so far", n)
 
     try:
-        progress(f"SfM: features in {len(names)} keyframes")
+        log.info("SfM: features in %d keyframes", len(names))
         pycolmap.extract_features(
             db, image_dir, image_names=names, camera_mode=pycolmap.CameraMode.SINGLE,
             reader_options=pycolmap.ImageReaderOptions(camera_model="SIMPLE_RADIAL"))
-        progress("SfM: matching keyframes")
+        log.info("SfM: matching keyframes")
         pycolmap.match_sequential(db, pairing_options=pycolmap.SequentialPairingOptions(overlap=10))
         pycolmap.match_image_pairs(db, pairing_options=pycolmap.ImportedPairingOptions(match_list_path=pairs))
-        progress("SfM: mapping camera poses (the slowest step)")
+        log.info("SfM: mapping camera poses (the slowest step)")
         models = pycolmap.incremental_mapping(db, image_dir, work_dir / "sparse", next_image_callback=on_next_image)
     except Exception as e:  # pycolmap raises plain RuntimeError/ValueError
         raise CalibrationError(f"SfM failed ({e}): {ADVICE}") from e
@@ -59,9 +59,10 @@ def run_sfm(keyframes: list[tuple[int, float, str]], image_dir: Path, work_dir: 
     if pct < 70:
         raise CalibrationError(f"SfM registered only {pct:.0f}% of keyframes: {ADVICE}")
     if len(models) > 1:
-        print(f"SfM split into {len(models)} models; {len(keyframes) - len(poses)} keyframes left out")
+        log.warning("SfM split into %d models; %d keyframes left out", len(models), len(keyframes) - len(poses))
     if rec.compute_mean_reprojection_error() > 2:
-        print("SfM reprojection error is high; turn off video stabilization on the camera")
+        log.warning("SfM reprojection error is high; turn off video stabilization on the camera")
+    log.info("SfM: %d of %d keyframes posed", len(poses), len(keyframes))
     return Cameras(next(iter(rec.cameras.values())), poses, len(keyframes))
 
 
