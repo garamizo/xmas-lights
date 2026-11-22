@@ -1,13 +1,14 @@
-# "$@" in recipes keeps argument quoting (`just test -m "not slow"`)
+# "$@" / $1 in recipes keep argument quoting; paths are relative to the repo root
 set positional-arguments
 
 # ESP32 NodeMCU-32S on its USB serial port; override with `just port=/dev/ttyUSB1 flash`
 fqbn := "esp32:esp32:nodemcu-32s"
 port := "/dev/ttyUSB0"
+esp32_index := "https://espressif.github.io/arduino-esp32/package_esp32_index.json"
 header := "Arduino/xmas_light_alexa/coordinates.h"
 
 default:
-    @just --list
+    @{{just_executable()}} --list
 
 # Python venv with the calibration library (editable) and dev/notebook extras
 setup:
@@ -17,22 +18,22 @@ setup:
 
 # ESP32 core and libraries for `just flash` (needs arduino-cli on PATH)
 setup-arduino:
-    arduino-cli core update-index --additional-urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
-    arduino-cli core install esp32:esp32 --additional-urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
+    arduino-cli core update-index --additional-urls {{esp32_index}}
+    arduino-cli core install esp32:esp32 --additional-urls {{esp32_index}}
     arduino-cli lib install FastLED SinricPro
 
 # Render a synthetic walk-around video of a blinking tree (known geometry, see tests/synth.py)
 synth out="data/synth/tree.mp4" bulbs="400" seconds="40" orbit="360":
-    mkdir -p "$(dirname '{{out}}')"
-    PYTHONPATH=tests .env/bin/python -c 'from synth import make_scene, render_video; render_video(make_scene(n_bulbs={{bulbs}}, seconds={{seconds}}, orbit_deg={{orbit}}), "{{out}}", room=True)'
+    .env/bin/python tests/synth.py "$@"
 
-# Calibrate a video: writes <video-stem>_calib/ (report, results) and updates the firmware header
+# Calibrate a video: writes <video-stem>_calib/ (report, results) and, when the quality gates
+# pass (or with --force), overwrites the tracked header, synthetic videos included
 calibrate video *flags:
-    .env/bin/xmas-calibrate '{{video}}' --header {{header}} {{flags}}
+    .env/bin/xmas-calibrate --header {{header}} "$@"
 
-# Compile and upload a sketch from Arduino/ (default: production firmware)
+# Compile and upload a sketch from Arduino/ (default: production firmware, needs credentials.h)
 flash sketch="xmas_light_alexa":
-    arduino-cli compile --upload -b {{fqbn}} -p {{port}} Arduino/{{sketch}}
+    arduino-cli compile --upload -b {{fqbn}} -p {{port}} "Arduino/$1"
 
 # All tests (the real-SfM one is slow, ~13 min); pass pytest args, e.g. `just test -m "not slow"`
 test *args:

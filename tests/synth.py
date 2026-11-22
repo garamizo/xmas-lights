@@ -134,3 +134,12 @@ def render_video(scene: Scene, path, distractor=True, mirror=False, room=False) 
                 _add_dot(img, x, y, 230, sigma)
         out.write(cv2.cvtColor(np.clip(img, 0, 255).astype(np.uint8), cv2.COLOR_GRAY2BGR))
     out.release()
+
+
+if __name__ == "__main__":  # `just synth`: OUT BULBS SECONDS ORBIT_DEG
+    import sys
+    from pathlib import Path
+
+    out, bulbs, seconds, orbit = sys.argv[1:]
+    Path(out).parent.mkdir(parents=True, exist_ok=True)
+    render_video(make_scene(n_bulbs=int(bulbs), seconds=float(seconds), orbit_deg=float(orbit)), out, room=True)
