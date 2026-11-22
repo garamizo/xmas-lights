@@ -136,10 +136,16 @@ def render_video(scene: Scene, path, distractor=True, mirror=False, room=False) 
     out.release()
 
 
-if __name__ == "__main__":  # `just synth`: OUT BULBS SECONDS ORBIT_DEG
+if __name__ == "__main__":  # `just synth [out=..] [bulbs=..] [seconds=..] [orbit=..]`
     import sys
     from pathlib import Path
 
-    out, bulbs, seconds, orbit = sys.argv[1:]
-    Path(out).parent.mkdir(parents=True, exist_ok=True)
-    render_video(make_scene(n_bulbs=int(bulbs), seconds=float(seconds), orbit_deg=float(orbit)), out, room=True)
+    opts = {"out": "data/synth/tree.mp4", "bulbs": "400", "seconds": "40", "orbit": "360"}
+    for arg in sys.argv[1:]:
+        key, sep, value = arg.partition("=")
+        if not sep or key not in opts:
+            sys.exit(f"synth: expected key=value with key in {', '.join(opts)}, got {arg!r}")
+        opts[key] = value
+    Path(opts["out"]).parent.mkdir(parents=True, exist_ok=True)
+    scene = make_scene(n_bulbs=int(opts["bulbs"]), seconds=float(opts["seconds"]), orbit_deg=float(opts["orbit"]))
+    render_video(scene, opts["out"], room=True)

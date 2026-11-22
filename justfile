@@ -22,12 +22,11 @@ setup-arduino:
     arduino-cli core install esp32:esp32 --additional-urls {{esp32_index}}
     arduino-cli lib install FastLED SinricPro
 
-# Render a synthetic walk-around video of a blinking tree (known geometry, see tests/synth.py)
-synth out="data/synth/tree.mp4" bulbs="400" seconds="40" orbit="360":
+# Synthetic walk-around video of a blinking tree; key=value args, defaults out=data/synth/tree.mp4 bulbs=400 seconds=40 orbit=360
+synth *args:
     .env/bin/python tests/synth.py "$@"
 
-# Calibrate a video: writes <video-stem>_calib/ (report, results) and, when the quality gates
-# pass (or with --force), overwrites the tracked header, synthetic videos included
+# Calibrate a video into <video-stem>_calib/; if the gates pass (or --force) it OVERWRITES the tracked header, synthetic videos too
 calibrate video *flags:
     .env/bin/xmas-calibrate --header {{header}} "$@"
 

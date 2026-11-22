@@ -2,7 +2,7 @@
 
 ## Usage
 
-Shortcuts: `just` lists recipes (`setup`, `setup-arduino`, `synth`, `calibrate VIDEO`, `flash [SKETCH]`, `test`).
+Shortcuts: `just` lists recipes (`setup`, `setup-arduino`, `synth [bulbs=N ...]`, `calibrate VIDEO`, `flash [SKETCH]`, `test`).
 
 1. Flash `Arduino/calibrate_xmas_tree_binary` (green on, 100 ms slots, 24-slot word per bulb).
 2. Record one walk-around video of the lit tree (guide below).
