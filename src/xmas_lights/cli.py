@@ -78,7 +78,7 @@ def run(video: Path, header: Path | None, force: bool) -> int:
     log.info("orienting, gap fill, quality gates")
     R, warning = orient(points_world, camera_centers(cams), camera_ups(cams))
     if warning:
-        log.warning(warning)
+        log.warning("warning: %s", warning)
     points_tree, T = normalize(points_world, R)
     centers_tree = camera_centers(cams) @ T[:3, :3].T + T[:3, 3]
     filled_pts, filled, flagged = gap_fill(points_tree)

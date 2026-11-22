@@ -59,9 +59,9 @@ def run_sfm(keyframes: list[tuple[int, float, str]], image_dir: Path, work_dir: 
     if pct < 70:
         raise CalibrationError(f"SfM registered only {pct:.0f}% of keyframes: {ADVICE}")
     if len(models) > 1:
-        log.warning("SfM split into %d models; %d keyframes left out", len(models), len(keyframes) - len(poses))
+        log.warning("warning: SfM split into %d models; %d keyframes left out", len(models), len(keyframes) - len(poses))
     if rec.compute_mean_reprojection_error() > 2:
-        log.warning("SfM reprojection error is high; turn off video stabilization on the camera")
+        log.warning("warning: SfM reprojection error is high; turn off video stabilization on the camera")
     log.info("SfM: %d of %d keyframes posed", len(poses), len(keyframes))
     return Cameras(next(iter(rec.cameras.values())), poses, len(keyframes))
 
