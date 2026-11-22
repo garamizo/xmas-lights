@@ -1,26 +1,54 @@
 # xmas-lights
 
+Animates a Christmas tree with colorful geometric patterns. A camera calibration recovers the 3D
+position of every bulb, so the patterns can depend on space.
+
+## Installation
+
+Needs Linux, Python 3, [just](https://github.com/casey/just) and, for flashing,
+[arduino-cli](https://arduino.github.io/arduino-cli/).
+
+```
+git clone https://github.com/garamizo/xmas-lights.git
+cd xmas-lights
+just setup              # .env venv with the calibration library (editable) and dev/notebook extras
+just setup-arduino      # ESP32 core, FastLED and SinricPro for `just flash`
+just test -m "not slow" # quick check; plain `just test` adds the real-SfM test (~13 min)
+```
+
+`just` alone lists every recipe. Recipes run from the repository root, so give paths relative to
+it (or absolute).
+
 ## Usage
 
-Shortcuts: `just` lists recipes (`setup`, `setup-arduino`, `synth [bulbs=N ...]`, `calibrate VIDEO`, `flash [SKETCH]`, `test`).
-
-1. Flash `Arduino/calibrate_xmas_tree_binary` (green on, 100 ms slots, 24-slot word per bulb).
+1. `just flash calibrate_xmas_tree_binary` (green on, 100 ms slots, 24-slot word per bulb).
 2. Record one walk-around video of the lit tree (guide below).
-3. Run `xmas-calibrate video.mp4 --header Arduino/xmas_light_alexa/coordinates.h`
-4. Get device info at Sinric Pro website
-5. Update credentials file `Arduino/xmas_light_alexa/credentials.h`
-6. Flash `Arduino/xmas_light_alexa`
+3. `just calibrate video.mp4` (add `--force` to write the header despite failed gates).
+4. Get device info at the Sinric Pro website.
+5. Update the credentials file `Arduino/xmas_light_alexa/credentials.h` (gitignored).
+6. `just flash` (the production firmware, `Arduino/xmas_light_alexa`).
 
-`xmas-calibrate VIDEO [--header PATH] [--force]` writes `<video-stem>_calib/` next to the video:
-`report.png`, `results.json`, `results.npz`, `coordinates_snippet.h`, `keyframes/`, `sfm/`. Check
-`report.png`. The header is only replaced when every quality gate passes, or with `--force` (>= 90 % of bulbs
-reconstructed, median reprojection error < 2 px at 1080p-equivalent, >= 270 deg angular
-coverage, strand continuity). The header's bulb count must match the firmware's `NUM_LEDS`.
+Set the board's serial port with `just port=/dev/ttyUSB1 flash` (default `/dev/ttyUSB0`).
 
+`just calibrate` writes `<video-stem>_calib/` next to the video: `report.png`, `results.json`,
+`results.npz`, `coordinates_snippet.h`, `keyframes/`, `sfm/`. Check `report.png`. It replaces
+`Arduino/xmas_light_alexa/coordinates.h` only when every quality gate passes, or with `--force`
+(>= 90 % of bulbs reconstructed, median reprojection error < 2 px at 1080p-equivalent, >= 270 deg
+angular coverage, strand continuity). The header's bulb count must match the firmware's `NUM_LEDS`.
 Exit codes: 0 ok; 2 quality gate failed (header untouched, snippet still written); 1 error.
 
+To try the calibration without touching the header, call the CLI directly without `--header`:
+`.env/bin/xmas-calibrate video.mp4`.
+
 If you change the blink code, regenerate the firmware table:
-`python -m xmas_lights.blinkcode Arduino/calibrate_xmas_tree_binary/code_table.h 400`
+`.env/bin/python -m xmas_lights.blinkcode Arduino/calibrate_xmas_tree_binary/code_table.h 400`
+
+### Synthetic video
+
+`just synth` renders a walk-around video of a blinking tree with known geometry
+(`data/synth/tree.mp4`). Override any of `out=`, `bulbs=`, `seconds=`, `orbit=` (degrees), e.g.
+`just synth bulbs=200 seconds=60`. It renders brightness only (grayscale), which is what the decoder
+reads. Calibrate it with the CLI above, since `just calibrate` would overwrite the real header.
 
 ### Recording guide
 
@@ -29,71 +57,43 @@ the whole tree in frame. Walk slowly, about 60-90 s per lap, one full lap, ideal
 lap at a different height. If the phone allows: 60 fps, video stabilization off, exposure and
 focus locked. Avoid mirrors or glass doors facing the tree.
 
+## How the calibration works
+
+Code: `src/xmas_lights/` (`track_decode.py`, `blinkcode.py`, `sfm_triangulate.py`, `export.py`, `cli.py`).
+
+### A) Identifying bulbs (correspondence)
+
+Every bulb repeats a 24-slot word of 100 ms slots, green or off: a 4-slot preamble, then its 9-bit
+index and a parity bit, Manchester coded (1 = on-off, 0 = off-on), so each bit has one lit slot
+and the brightness stays balanced. The video pass detects bright blobs in each frame, tracks
+them while the camera moves, samples their brightness at the slot rate and decodes the word, so
+each track carries a bulb index. The tree color does not matter: the decoder reads brightness.
+
+### B) Camera poses (Structure-from-Motion)
+
+Sharp keyframes from the walk-around go through pycolmap SfM, which recovers the camera pose of
+each keyframe and a shared focal length from the features of the lit room.
+
+### C) Bulb positions (triangulation)
+
+Each decoded bulb is triangulated from its image positions in the keyframes with known poses,
+with outlier rejection. Bulbs seen too little are left out and gap-filled along the strand.
+
+### D) Reorienting the tree
+
+The blink pattern equations use the 3D position (x, y, z) of the bulbs, with z pointing up and
+the origin at the base of the tree. Up is the normal of the plane the camera orbited in, signed by
+the cameras' up direction; the lowest bulbs sit at z = 0, the median bulb position at x = y = 0, and the
+height is scaled to 100 units so values fit in `int8_t`.
+
 ### Legacy calibration (static videos)
 
-1. Program tree controller with `Arduino/calibrate_xmas_tree_colorCode`
-2. Record 5+ videos of the tree from different static POVs
-3. Run `notebooks/bundle_adjust_tree.ipynb`
-4. Copy `const int8_t cartesian` into `Arduino/xmas_light_alexa/coordinates.h`
-
-## Installation
-
-Clone the repository
-```
-git clone https://github.com/garamizo/xmas-lights.git
-cd xmas-lights
-```
-Create and activate environment
-```
-python3 -m venv .env
-```
-On Ubuntu
-```
-. .env/bin/activate
-```
-On Windows
-```
-Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope CurrentUser  # give permission
-.env\Scripts\Activate.ps1
-```
-Update pip and build tools
-```
-pip install --upgrade pip setuptools wheel
-pip install -e '.[notebook,dev]'
-```
-Tests: `.env/bin/pytest -q` (the real-SfM test is marked `slow`, ~13 min; `-m "not slow"` skips it).
-
-Verify installation
-```
-python -c "import xmas_lights; print(xmas_lights.__version__)"
-```
-
-Animates a Christmas tree with colorful geometric patterns.
-
-## Calibration of Tree Bulb Positions
-
-The 3D positions of the bulbs are calculated via a calibration step to blink the tree in a space-dependent pattern. This calibration involves recording multiple videos of the tree in different points of view. By blinking the bulbs in a known pattern, the position of each bulb can be triangulated.
-
-Each bulb have a unique blinking pattern, allowing correspondence of the bulb among all the videos (A). Then the position of the bulbs, pose of the video-recording cameras, and the camera optical properties are calculated together via Bundle Adjustment (B, C). Finally, a reference frame is redefined at the base of the tree (D) for use by the tree blinking equations.
-
-### A) Identifying Bulbs on Images (Correspondence)
-
-Each bulb blinks in a unique pattern so that their corresponding image frame locations can be identified on any video. The pattern is a sequence of 6 colors, which could be red, green, or blue, and that when represented as a ternary number (red=0, green=1, blue=2), uniquely form numbers between 0 to `NUM_BULBS`-1.
-
-See `src/xmas_lights/core.py` (`filter_frames`, `digits_from_frame`, `xy_from_image`) for source code.
-
-### B) Calculating 3D Position of Bulbs (Bundle Adjustment Initialization)
-
-1. Estimate the pose of each view relative to view 0 (`cv2.findEssentialMat`, `cv2.recoverPose`)
-2. Triangulate the bulbs from every pair of views and take the median (`cv2.triangulatePoints`)
-
-### C) Refining 3D Position of Bulbs (Bundle Adjustment)
-
-The results of step B can be improved by estimating the 3D position of bulbs, camera poses, and camera optical parameters simultaneously in a nonlinear optimization problem. The minized function is the reprojection error of the bulbs into the image frames. The step B initialization is necessary as an initial guess to the optimization problem.
-
-### D) Reorienting Tree
-
-The blink pattern equations use the 3D position (x, y, z) of the bulbs, with z pointing up and the origin at the base of the tree. The notebook takes the largest principal axis (PCA) of the bulbs as z, flips it so the tree is wider at the bottom, puts the lowest bulbs at z = 0, and scales the height to 100 units so values fit in `int8_t`.
+The first version used several videos from static points of view.
+`Arduino/calibrate_xmas_tree_colorCode` shows each bulb's index as 6 base-3 color digits
+(red = 0, green = 1, blue = 2), 500 ms per digit; `notebooks/bundle_adjust_tree.ipynb`
+(`core.py`, `ba.py`) decodes them, estimates view poses from essential matrices, triangulates,
+refines everything with bundle adjustment, and prints the `cartesian` array to copy into
+`Arduino/xmas_light_alexa/coordinates.h`.
 
 ## Blinking Pattern
 
