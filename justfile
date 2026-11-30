@@ -1,9 +1,8 @@
 # "$@" / $1 in recipes keep argument quoting; paths are relative to the repo root
 set positional-arguments
 
-# ESP32 NodeMCU-32S on its USB serial port; override with `just port=/dev/ttyUSB1 flash`
+# ESP32 NodeMCU-32S; upload recipes take its serial port as the first argument (no default)
 fqbn := "esp32:esp32:nodemcu-32s"
-port := "/dev/ttyUSB0"
 esp32_index := "https://espressif.github.io/arduino-esp32/package_esp32_index.json"
 header := "Arduino/xmas_light_alexa/coordinates.h"
 
@@ -30,28 +29,35 @@ synth *args:
 calibrate video *flags:
     .env/bin/xmas-calibrate --header {{header}} "$@"
 
-# Compile and upload a sketch from Arduino/ (default: production firmware, needs credentials.h)
-flash sketch="xmas_light_alexa":
-    arduino-cli compile --upload -b {{fqbn}} -p {{port}} "Arduino/$1"
+# Compile and upload an arduino-cli sketch from Arduino/: `just flash <port> [sketch]` (default: production firmware, needs credentials.h)
+flash port sketch="xmas_light_alexa":
+    arduino-cli compile --upload -b {{fqbn}} -p "$1" "Arduino/$2"
 
-# Build and upload a PlatformIO sketch: `just pio <sketch> [-D flags]`; alone it lists sketches and flags
+# Build and upload a PlatformIO sketch: `just pio <port> <sketch> [-D flags]`; alone it lists ports, sketches and flags
 pio *args:
     #!/usr/bin/env bash
     set -euo pipefail
     usage() {
-      echo "usage: just [port=/dev/ttyUSBn] pio <sketch> [flags]   (port now {{port}})"
+      echo "usage: just pio <port> <sketch> [flags]"
+      echo "ports:"
+      shopt -s nullglob; ports=(/dev/ttyUSB* /dev/ttyACM*)
+      if (( ${#ports[@]} )); then printf '  %s\n' "${ports[@]}"; else echo "  none found (board plugged in?)"; fi
       echo "sketches:"
       for f in Arduino/*/platformio.ini; do f=${f%/platformio.ini}; echo "  ${f#Arduino/}"; done
       echo "flags:"
       echo "  -DLED_PIN=N    data GPIO (default 13)"
       echo "  -DLED_COUNT=N  bulb count, test_strips only (default 400; calibration uses code_table.h)"
     }
-    sketch="${1-}"; shift || true
-    if [[ -z "$sketch" ]]; then usage; exit 0; fi
-    if [[ ! -f "Arduino/$sketch/platformio.ini" ]]; then
-      { echo "error: no PlatformIO sketch '$sketch'"; usage; } >&2; exit 1
+    if [[ $# -eq 0 ]]; then usage; exit 0; fi
+    port="$1"; sketch="${2-}"; shift; shift || true
+    if [[ ! -c "$port" ]]; then
+      { echo "error: no serial port '$port' (board unplugged? the port comes first)"; usage; } >&2; exit 1
     fi
-    PLATFORMIO_BUILD_FLAGS="$*" pio run -d "Arduino/$sketch" -t upload --upload-port {{port}}
+    if [[ ! -f "Arduino/$sketch/platformio.ini" ]]; then
+      msg="no PlatformIO sketch '$sketch'"; [[ -n "$sketch" ]] || msg="missing sketch"
+      { echo "error: $msg"; usage; } >&2; exit 1
+    fi
+    PLATFORMIO_BUILD_FLAGS="$*" pio run -d "Arduino/$sketch" -t upload --upload-port "$port"
 
 # All tests (the real-SfM one is slow, ~13 min); pass pytest args, e.g. `just test -m "not slow"`
 test *args:

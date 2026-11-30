@@ -23,19 +23,19 @@ it (or absolute).
 
 ## Usage
 
-0. Check the hardware with `just pio test_strips` (see "Strip test" below).
-1. `just pio calibrate_xmas_tree_binary` (green on, 100 ms slots, 24-slot word per bulb). A
+0. Check the hardware with `just pio /dev/ttyUSB0 test_strips` (see "Strip test" below).
+1. `just pio /dev/ttyUSB0 calibrate_xmas_tree_binary` (green on, 100 ms slots, 24-slot word per bulb). A
    PlatformIO project (`platformio.ini` in the sketch folder); build flags go after the sketch
-   name, e.g. `just pio calibrate_xmas_tree_binary -DLED_PIN=5` (default pin 13). `just pio` alone
-   lists the PlatformIO sketches and flags.
+   name, e.g. `just pio /dev/ttyUSB0 calibrate_xmas_tree_binary -DLED_PIN=5` (default pin 13).
+   `just pio` alone lists the serial ports, the PlatformIO sketches and the flags.
 2. Record one walk-around video of the lit tree (guide below).
 3. `just calibrate video.mp4` (add `--force` to write the header despite failed gates).
 4. Get device info at the Sinric Pro website.
 5. Update the credentials file `Arduino/xmas_light_alexa/credentials.h` (gitignored).
-6. `just flash` (the production firmware, `Arduino/xmas_light_alexa`).
+6. `just flash /dev/ttyUSB0` (the production firmware, `Arduino/xmas_light_alexa`).
 
-Set the board's serial port with `just port=/dev/ttyUSB1 flash` (default `/dev/ttyUSB0`; same for
-`just pio`).
+The board's serial port is always the first argument of `just pio` and `just flash`; there is no
+default. Find it with `ls /dev/ttyUSB* /dev/ttyACM*` or `pio device list` (often `/dev/ttyUSB0`).
 
 `just calibrate` writes `<video-stem>_calib/` next to the video: `report.png`, `results.json`,
 `results.npz`, `coordinates_snippet.h`, `keyframes/`, `sfm/`. Check `report.png`. It replaces
@@ -56,7 +56,7 @@ If you change the blink code, regenerate the firmware table:
 next block; every pass through the blocks uses the next color (red, green, blue, white). Watch the
 serial log with `pio device monitor -d Arduino/test_strips` (`block 3: bulbs 150-199, red`).
 
-- Data pin: nothing lights on a wrong pin. Try another with `just pio test_strips -DLED_PIN=5`
+- Data pin: nothing lights on a wrong pin. Try another with `just pio /dev/ttyUSB0 test_strips -DLED_PIN=5`
   (default 13); a pin that cannot drive LEDs (e.g. input-only GPIO 34-39) fails the build.
 - Bulb count: the firmware only walks the bulbs it is built for (default 400, 8 blocks), so
   check it on the tree: block 0 starts at the first bulb, the last block ends at the last
