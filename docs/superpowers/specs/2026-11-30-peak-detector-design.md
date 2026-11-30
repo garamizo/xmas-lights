@@ -1,0 +1,171 @@
+# Peak + colour bulb detector
+
+Date: 2026-11-30. Branch `feat/peak-detector`.
+
+## Intent
+
+Make the moving-camera calibration survive bad videos and ambient light. On
+`tree_calib_bright36_full.mp4` (lit room, `LED_BRIGHTNESS` 36, auto exposure) the current
+detector finds ~3,000 blobs per frame for ~200 visible bulbs: lit needles, wall seen
+through branches, the carpet. Tracks fragment (858k tracks, median length 1 frame) and
+`fit_clock` fails with "clock not found". Two flaws, both in `_detect_blobs`
+(`src/xmas_lights/track_decode.py`):
+
+1. Anything 60 gray levels above the local top-hat background is a blob, so bulb-lit
+   needles and bright background count.
+2. A bulb whose glow fuses with nearby needles into a region larger than `MAX_AREA`
+   (800 px) is dropped; on frame 600, 47 of 83 bright bulb cores were lost this way.
+
+A spike (scratch, not in the repo) replaced the detector with brightness peaks plus a
+glow-colour test. On that video: ~124 detections per frame, nearly every lit bulb marked,
+all-OFF frames (preamble slot 3) cut from 192 false peaks to 18, and the clock is found.
+
+## Goals
+
+- Replace the connected-component detector with a peak + colour detector.
+- Find dim bulbs too (far side, behind branches, low `LED_BRIGHTNESS`): recall matters more
+  than a little extra clutter, because gap fill only patches a few missing bulbs, and the
+  tracker's blink checks (contrast, clock, decode) reject non-blinking clutter.
+- Keep a merged flag: a detection whose brightness sample mixes two bulbs is still tracked
+  but its intensity is an erasure (existing contract, see Interfaces).
+- Every existing pipeline test keeps exercising the real detector.
+
+## Non-goals
+
+- Tracking changes. The spikes also tried tentative tracks, a 10 px gate and offline
+  tracklet stitching; they are out of scope (separate decision after a good re-recorded
+  video exists).
+- Firmware, CLI flags, a selectable old/new detector.
+- Recovering `tree_calib_bright36_full.mp4` end to end: with this change alone the spike
+  decoded only 28 of 400 IDs (tracking limits). The detector is judged on detection
+  quality, not on that video calibrating.
+
+## Anti-goals
+
+- Wrong bulb IDs. A missing bulb is better than a wrong one; the merged flag exists for this.
+- A slower scan: `feat/fast-tracker` just made it ~10x faster; the detector must not undo it.
+
+## Approaches
+
+1. **Replace the detector in place (chosen).** `_detect_blobs` takes the BGR frame,
+   finds peaks, suppresses non-maxima, applies the colour test, flags merged peaks.
+2. Keep the old detector behind a switch: rejected; an option nobody needs, and the old
+   detector fails exactly the case being fixed.
+3. Peaks without colour: rejected; leaves ~190 false peaks in every all-OFF frame (once per
+   2.4 s word), all bright background.
+
+## Design
+
+### Interfaces
+
+- `_detect_blobs(bgr: np.ndarray) -> tuple[np.ndarray, np.ndarray]`: centroids `(K, 2)` as
+  `(x, y)` floats, and `merged` `(K,)` bool. Takes the BGR frame (was gray).
+- `detect_blobs(bgr) -> np.ndarray`: the centroids only, as now.
+- `scan_video` passes `bgr` to `_detect_blobs`; it still computes `gray` for LK flow and
+  intensity sampling (`_sample`), unchanged.
+- Merged contract, unchanged: in `scan_video` a merged detection keeps its position for
+  tracking but its intensity sample is NaN; `sfm_triangulate.observations` skips detected
+  samples with NaN intensity; `Scan.merged_fraction` and the CLI line "merged blobs
+  (intensity not used)" keep their meaning.
+- Pixel constants are for 1080p and scale with `a = min(h, w) / 1080` (existing convention),
+  areas with `a²`. The detector must give the same result for a frame and its transpose
+  (portrait), as now.
+
+### Algorithm (per frame)
+
+1. `gray = BGR2GRAY(bgr)`; `g = GaussianBlur(gray, sigma = max(0.5, a))`. The blur only
+   locates maxima; a split saturated plateau otherwise yields several maxima per bulb.
+2. Top-hat: `top = g - _background(g)` (existing 41 px opening).
+3. Candidates: local maxima `g == dilate(g, (2r+1)²)` with `r = round(PEAK_R_PX · a)`,
+   `top >= PEAK_MARGIN`, `g >= floor` (below). Plateau pixels collapse to one centroid per
+   connected component.
+4. Non-maximum suppression: brightest first, drop any candidate within `NMS_PX · a` of a
+   kept one. Spike values: `PEAK_R_PX` 8, `NMS_PX` 16. Without NMS one bulb gave 2-3 peaks
+   (core, lit cap tip, split plateau) and the tracker ended both tracks as ambiguous.
+5. Colour: mean BGR over a ring of radius 3-7 px (scaled) around the peak; keep the peak if
+   `mean(G) - mean(R) >= COLOUR_MIN`. Spike: `COLOUR_MIN` 20 dropped 97% of all-OFF peaks
+   and ~1 bulb per normal frame; 40 decoded slightly more IDs. The ring, not the peak pixel:
+   bulb cores saturate to white, the glow around them is cyan-green, wall/lamp/ceiling light
+   are neutral or warm. The constant is tied to the calibration sketch's `CODE_COLOR
+   CRGB(0, 255, 0)`; say so in a comment there and here.
+6. Merged flag (rule below).
+
+Output order: any; callers do not depend on it.
+
+### Brightness floor (open, measured)
+
+The spike's floor was `max(60, 0.7 × max over the last 30 frames of the p99 of candidate
+peak values)`. It never adapted: bulb cores saturate, so it sat at 178 for the whole video,
+dropped dim bulbs (frame 1050), and fails the existing 16x brightness-spread test.
+
+The builder picks the floor rule by measurement against the acceptance criteria below.
+Prefer a stateless per-frame rule (simpler, testable on single images); a floor held over
+recent frames is allowed only if a stateless one fails all-OFF frames (when every bulb is
+OFF, a per-frame relative floor drops and admits background; the colour test may already
+cover that). Candidates to compare: a low fixed floor plus colour; a floor relative to the
+frame's bright peaks; a local-prominence test (peak vs its ring) in place of an absolute floor.
+
+### Merged flag (open between two rules, measured)
+
+Peaks have no area or shape, so the current rules (`MERGE_AREA`, `MERGE_AXIS`, `MERGE_K`)
+go. Two bulbs that overlap in the image give one peak or two peaks closer than `NMS_PX`.
+Candidate rules:
+
+- (a) NMS swallowed a second candidate of comparable brightness (e.g. within a factor of
+  the kept peak's top-hat value) inside `NMS_PX`. Risk: a bulb's own lit cap tip is such a
+  candidate and would flag single bulbs.
+- (b) The bright core around the peak (pixels above half its top-hat value, connected to
+  it) is much larger than the median core of its `MERGE_K` nearest peaks, or elongated:
+  the current area/axis rules applied to the core instead of the whole thresholded blob.
+
+Pick by: zero wrong IDs on the dense synthetic scene (`test_decode_dense_scene_floor`,
+which the spike failed with 2 wrong IDs without a merged flag); merged fraction < 2% on
+the 16x brightness-spread test; the merged fraction on the real video reported.
+
+### Synthetic renderer (`tests/synth.py`)
+
+`render_video` writes gray frames today, which the colour test would reject. Render bulbs
+in the sketch's green: dot added to G at full amplitude and to R and B at a fraction (a
+saturated core turns white on a real camera; the ring stays green-dominant). The
+distractor (a non-blinking light that must not decode) and the mirror reflections stay
+bulb-coloured, so they still exercise the clock and decoder rather than being dropped by
+colour. Room planes stay neutral gray, so `room=True` scenes now also test colour
+rejection. Keep everything else (geometry, timing, amplitudes) unchanged.
+
+### Tests
+
+Rewrite the detector unit tests in `tests/test_tracking.py` for the new rules:
+
+- finds green dots on noise to < 1 px; a uniform frame gives none;
+- same result in portrait (transpose);
+- 16x brightness spread with bloom: all 200 found, merged < 2%;
+- two touching bulbs flagged merged, isolated ones not;
+- neutral (white/gray) bright dots rejected, green ones kept;
+- one bulb with a dimmer lit cap tip next to it gives one peak, not merged.
+
+All other tests unchanged and passing: `.env/bin/pytest -q` including the `slow` real-SfM test.
+
+### Real-video acceptance (manual, recorded in the PR)
+
+On `tree_calib_bright36_full.mp4`, with overlays of frames 150, 600, 1050 (normal) and 818
+(all OFF):
+
+- normal frames: nearly every lit bulb marked, including dim ones visible by eye;
+- all-OFF frame: about 20 peaks or fewer;
+- `fit_clock` finds the clock (spike: period ~99.98 ms);
+- detections per frame and scan time reported vs `master`.
+
+## Constraints
+
+- Detection cost: blur, opening, dilation and a ring mean per frame are vectorized; NMS is
+  over hundreds of peaks (k-d tree, not a dense distance matrix).
+- Never subclass cv2 native types (repo rule).
+- Merged erasure semantics and `Scan` fields unchanged, so `sfm_triangulate` and the CLI
+  need no edits.
+
+## Left to the builder
+
+- Exact floor rule, `PEAK_MARGIN`, `COLOUR_MIN` (20-40), ring radii, merged rule, within
+  the acceptance criteria above.
+- R/B fraction for synthetic bulbs.
+- Whether `detect_blobs` keeps a gray-input convenience for tests (not required).
