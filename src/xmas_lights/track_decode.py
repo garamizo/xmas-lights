@@ -37,15 +37,6 @@ GATE_PX, GATE_GROWTH_PX = 6, 2  # gate radius, plus this per coasted frame
 MIN_NEIGHBORS = 1  # a track counts as its own neighbour: LK corners (background) suffer parallax
 SAMPLE_HALF = 2  # 5x5 window
 MAX_COAST_MS = 3 * SLOT_MS
-# merged: a detection whose core (pixels connected to it with gray top-hat >= half its own) is an outlier
-# among its MERGE_K nearest detections: axis ratio > MERGE_AXIS x or area > MERGE_AREA x their median,
-# likely several bulbs in one blob, whose sampled intensity mixes their words. Real single cores are
-# elongated and uneven (diffuser caps, blur), so only outliers count: the thresholds sit at the 95th
-# percentile on a real video. Two bulbs closer than ~2.5 sigma are not flagged; decoding's single-ID
-# check and triangulation's ambiguity check are the guards there.
-MERGE_AREA, MERGE_AXIS = 3.0, 1.8
-MERGE_K = 8
-SATURATED = 250  # G at the peak: a saturated core grows with brightness, so its area says nothing
 
 
 def read_frames(path: str | Path, max_side: int = 1080) -> Iterator[tuple[int, float, np.ndarray]]:
@@ -150,14 +141,14 @@ def _suppress(xy, key, radius, g):
     return np.array(out).reshape(-1, 2)
 
 
-def _core_shapes(top, xy, a):
-    """Each peak's core (pixels connected to it with top-hat >= half its own): area, axis ratio, and the
-    top-hat-weighted centroid of the core within CENTROID_PX of the peak (sub-pixel position; the radius
-    keeps a brighter neighbour that the core runs into from pulling it)."""
+def _refine(top, xy, a):
+    """Sub-pixel positions: the top-hat-weighted centroid of each peak's core (pixels connected to it with
+    top-hat >= half its own) within CENTROID_PX of the estimate, re-centred three times so the window does
+    not pull it to the peak pixel. Pixels brighter than the peak belong to a brighter neighbour: no weight."""
     h, w = top.shape
     half = max(1, round(NMS_PX * a))
     rc = max(2.0, CENTROID_PX * a)
-    area, ratio, fine = np.zeros(len(xy)), np.ones(len(xy)), np.array(xy, float).reshape(-1, 2)
+    fine = np.array(xy, float).reshape(-1, 2)
     for i, (x, y) in enumerate(np.rint(xy).astype(int)):
         y0, x0 = max(y - half, 0), max(x - half, 0)
         win = top[y0:min(y + half + 1, h), x0:min(x + half + 1, w)]
@@ -167,26 +158,20 @@ def _core_shapes(top, xy, a):
         if c == 0:
             continue
         ys, xs = np.nonzero(lab == c)
-        area[i] = len(xs)
-        cxx, cyy, cxy = xs.var(), ys.var(), np.mean((xs - xs.mean()) * (ys - ys.mean()))
-        root = np.sqrt(((cxx - cyy) / 2) ** 2 + cxy ** 2)
-        lmax, lmin = (cxx + cyy) / 2 + root, (cxx + cyy) / 2 - root
-        ratio[i] = np.sqrt(lmax / max(lmin, 1e-9))
         v = win[ys, xs].astype(float)
-        # brightness above the core threshold; pixels brighter than this peak belong to a brighter neighbour
         wt_all = np.where(v <= int(top[y, x]), v - thr + 1, 0)
-        for _ in range(3):  # re-centred on the estimate, so the window does not pull it to the peak pixel
+        for _ in range(3):
             near = np.hypot(xs + x0 - fine[i, 0], ys + y0 - fine[i, 1]) <= rc
             wt = wt_all[near]
             fine[i] = (wt @ (xs[near] + x0)) / wt.sum(), (wt @ (ys[near] + y0)) / wt.sum()
-    return area, ratio, fine
+    return fine
 
 
 def _detect_blobs(bgr):
-    """Bulb centroids (K, 2) and merged flags (K,) from a BGR frame.
-
-    Merged: the core is more than MERGE_AREA x the median core of the MERGE_K nearest detections, or
-    elongated (axis ratio > MERGE_AXIS) — two overlapping bulbs, whose sampled intensity mixes words."""
+    """Bulb centroids (K, 2) and merged flags (K,) from a BGR frame. Merged is always False for now: real
+    single-bulb cores are elongated and uneven, so no single-frame shape rule told overlapping bulbs apart
+    without flagging good ones; decoding's single-ID check and triangulation's ambiguity check guard
+    against mixed words instead."""
     h, w = bgr.shape[:2]
     a = min(h, w) / 1080
     # the bulbs' own channel: a dim bulb beside a brighter neutral light is still a maximum in G, not in gray
@@ -209,17 +194,8 @@ def _detect_blobs(bgr):
         ok &= bright >= FLOOR_FRAC * np.percentile(bright[ok], FLOOR_PCTL)
     # the greenest peak wins: a neutral light beside a bulb borrows some of its glow, but less
     xy = _suppress(xy[ok], np.stack([np.round(green[ok], 6), val[ok]], 1), NMS_PX * a, g) if ok.any() else np.zeros((0, 2))
-    # core shapes on gray: G carries the green halo, which rounds the core of two overlapping bulbs
-    area, ratio, xy = _core_shapes(gb - _background(gb), xy, a)
-    merged = np.zeros(len(xy), bool)
-    if len(xy) > 1:
-        k = min(MERGE_K, len(xy) - 1)
-        near = cKDTree(xy).query(xy, k + 1)[1][:, 1:]  # column 0 is the detection itself
-        ij = np.rint(xy).astype(int)
-        unsaturated = bgr[ij[:, 1], ij[:, 0], 1] < SATURATED
-        merged = (ratio > MERGE_AXIS * np.median(ratio[near], axis=1)) | (
-            unsaturated & (area > MERGE_AREA * np.median(area[near], axis=1)))
-    return xy, merged
+    xy = _refine(gb - _background(gb), xy, a)
+    return xy, np.zeros(len(xy), bool)
 
 
 @dataclass

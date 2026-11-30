@@ -156,21 +156,6 @@ def test_detect_blobs_bright_lamp_does_not_raise_floor():
     assert len(found) == len(bulbs) and d_truth.max() < 1, (len(found), len(bulbs))
 
 
-def test_detect_blobs_flags_merged():
-    """Merged = a core far outside its neighbours' shape (several bulbs in one blob). Real single cores are
-    elongated and uneven, so a close pair (4 px, one local maximum) is deliberately not flagged."""
-    rng = np.random.default_rng(6)
-    singles = [(x, y, 230, 2) for x, y in zip(rng.uniform(100, 1800, 12), rng.uniform(100, 980, 12))
-               if np.hypot(x - 960, y - 540) > 80 and np.hypot(x - 960, y - 840) > 80]
-    clump = [(956, 540, 230, 2), (960, 540, 230, 2), (964, 540, 230, 2)]  # three bulbs in a line
-    pair = [(958, 840, 230, 2), (962, 840, 230, 2)]
-    xy, merged = _detect_blobs(_frame(singles + clump + pair))
-    assert len(xy) == len(singles) + 2
-    at = lambda x, y: np.argmin(np.linalg.norm(xy - [x, y], axis=1))
-    assert merged[at(960, 540)] and not merged[at(960, 840)]
-    assert merged.sum() == 1
-
-
 def test_detect_blobs_colour():
     green = [(800, 400, 230, 2), (1212, 600, 180, 2), (1506, 600, 180, 2)]  # above the frame-relative floor
     neutral = [(400, 400, 230, 2), (1200, 600, 230, 2), (1500, 600, 230, 2)]
