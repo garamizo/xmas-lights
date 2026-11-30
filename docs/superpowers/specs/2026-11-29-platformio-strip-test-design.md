@@ -71,4 +71,3 @@ Small change: short design.
 ## Left to the builder
 
 - FastLED version pin and the exact pioarduino URL (copy inkboard's).
-- How the just recipe forwards flags in `sh` (`set positional-arguments` is on).
