@@ -6,7 +6,10 @@
 #ifndef LED_PIN
 #define LED_PIN 13  // Ribeiros; override with -DLED_PIN=N
 #endif
-#define BRIGHTNESS  255  // range: 0-255
+#ifndef LED_BRIGHTNESS
+#define LED_BRIGHTNESS 255  // 1-255; override with -DLED_BRIGHTNESS=N if bulbs bloom on camera
+#endif
+static_assert(LED_BRIGHTNESS >= 1 && LED_BRIGHTNESS <= 255, "LED_BRIGHTNESS must be 1-255");
 
 // Green, not white: the all-ON preamble lights every bulb at once, and one
 // channel draws about a third of the current of white.
@@ -16,7 +19,7 @@ CRGB leds[NUM_LEDS];
 
 void setup() {
   FastLED.addLeds<WS2811, LED_PIN, RGB>(leds, NUM_LEDS).setCorrection( TypicalLEDStrip );
-  FastLED.setBrightness(BRIGHTNESS);
+  FastLED.setBrightness(LED_BRIGHTNESS);
 }
 
 void loop()

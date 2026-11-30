@@ -78,7 +78,10 @@ reads. Calibrate it with the CLI above, since `just calibrate` would overwrite t
 Lit room. Flash the binary calibration sketch. Hold the phone upright at 1.5-2.5 m and keep
 the whole tree in frame. Walk slowly, about 60-90 s per lap, one full lap, ideally a second
 lap at a different height. If the phone allows: 60 fps, video stabilization off, exposure and
-focus locked. Avoid mirrors or glass doors facing the tree.
+focus locked. Avoid mirrors or glass doors facing the tree. If lit bulbs bloom into each other
+or light up nearby ornaments, flash at lower brightness, e.g.
+`just pio /dev/ttyUSB0 calibrate_xmas_tree_binary -DLED_BRIGHTNESS=96` (1-255, default 255);
+too dim and far bulbs drop below the detector's contrast margin.
 
 ## How the calibration works
 

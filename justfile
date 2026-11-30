@@ -45,8 +45,9 @@ pio *args:
       echo "sketches:"
       for f in Arduino/*/platformio.ini; do f=${f%/platformio.ini}; echo "  ${f#Arduino/}"; done
       echo "flags:"
-      echo "  -DLED_PIN=N    data GPIO (default 13)"
-      echo "  -DLED_COUNT=N  bulb count, test_strips only (default 400; calibration uses code_table.h)"
+      echo "  -DLED_PIN=N         data GPIO (default 13)"
+      echo "  -DLED_COUNT=N       bulb count, test_strips only (default 400; calibration uses code_table.h)"
+      echo "  -DLED_BRIGHTNESS=N  1-255, calibrate_xmas_tree_binary only (default 255)"
     }
     if [[ $# -eq 0 ]]; then usage; exit 0; fi
     port="$1"; sketch="${2-}"; shift; shift || true
