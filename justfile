@@ -34,9 +34,24 @@ calibrate video *flags:
 flash sketch="xmas_light_alexa":
     arduino-cli compile --upload -b {{fqbn}} -p {{port}} "Arduino/$1"
 
-# Build and upload a PlatformIO sketch from Arduino/; extra args are build flags, e.g. `just pio test_strips -DLED_PIN=5`
-pio sketch *flags:
-    dir="Arduino/$1"; shift; PLATFORMIO_BUILD_FLAGS="$*" pio run -d "$dir" -t upload --upload-port {{port}}
+# Build and upload a PlatformIO sketch: `just pio <sketch> [-D flags]`; alone it lists sketches and flags
+pio *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    usage() {
+      echo "usage: just [port=/dev/ttyUSBn] pio <sketch> [flags]   (port now {{port}})"
+      echo "sketches:"
+      for f in Arduino/*/platformio.ini; do f=${f%/platformio.ini}; echo "  ${f#Arduino/}"; done
+      echo "flags:"
+      echo "  -DLED_PIN=N    data GPIO (default 13)"
+      echo "  -DLED_COUNT=N  bulb count, test_strips only (default 400; calibration uses code_table.h)"
+    }
+    sketch="${1-}"; shift || true
+    if [[ -z "$sketch" ]]; then usage; exit 0; fi
+    if [[ ! -f "Arduino/$sketch/platformio.ini" ]]; then
+      { echo "error: no PlatformIO sketch '$sketch'"; usage; } >&2; exit 1
+    fi
+    PLATFORMIO_BUILD_FLAGS="$*" pio run -d "Arduino/$sketch" -t upload --upload-port {{port}}
 
 # All tests (the real-SfM one is slow, ~13 min); pass pytest args, e.g. `just test -m "not slow"`
 test *args:

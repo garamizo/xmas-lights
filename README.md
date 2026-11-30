@@ -26,7 +26,8 @@ it (or absolute).
 0. Check the hardware with `just pio test_strips` (see "Strip test" below).
 1. `just pio calibrate_xmas_tree_binary` (green on, 100 ms slots, 24-slot word per bulb). A
    PlatformIO project (`platformio.ini` in the sketch folder); build flags go after the sketch
-   name, e.g. `just pio calibrate_xmas_tree_binary -DLED_PIN=5` (default pin 13).
+   name, e.g. `just pio calibrate_xmas_tree_binary -DLED_PIN=5` (default pin 13). `just pio` alone
+   lists the PlatformIO sketches and flags.
 2. Record one walk-around video of the lit tree (guide below).
 3. `just calibrate video.mp4` (add `--force` to write the header despite failed gates).
 4. Get device info at the Sinric Pro website.
