@@ -79,48 +79,63 @@ all-OFF frames (preamble slot 3) cut from 192 false peaks to 18, and the clock i
 3. Candidates: local maxima `g == dilate(g, (2r+1)²)` with `r = round(PEAK_R_PX · a)`,
    `top >= PEAK_MARGIN`, `g >= floor` (below). Plateau pixels collapse to one centroid per
    connected component.
-4. Non-maximum suppression: brightest first, drop any candidate within `NMS_PX · a` of a
-   kept one. Spike values: `PEAK_R_PX` 8, `NMS_PX` 16. Without NMS one bulb gave 2-3 peaks
-   (core, lit cap tip, split plateau) and the tracker ended both tracks as ambiguous.
-5. Colour: mean BGR over a ring of radius 3-7 px (scaled) around the peak; keep the peak if
-   `mean(G) - mean(R) >= COLOUR_MIN`. Spike: `COLOUR_MIN` 20 dropped 97% of all-OFF peaks
-   and ~1 bulb per normal frame; 40 decoded slightly more IDs. The ring, not the peak pixel:
-   bulb cores saturate to white, the glow around them is cyan-green, wall/lamp/ceiling light
-   are neutral or warm. The constant is tied to the calibration sketch's `CODE_COLOR
-   CRGB(0, 255, 0)`; say so in a comment there and here.
+4. Colour, before suppression: mean BGR over a ring of radius 3-7 px (scaled) around each
+   candidate; a candidate is eligible if `mean(G) - mean(R) >= COLOUR_MIN`. Ineligible
+   candidates are dropped here, so a brighter neutral peak (wall, lamp) next to a bulb can
+   never suppress it in step 5 and then vanish itself (Codex review: grayscale 230 vs 135,
+   12 px apart, lost both when colour ran after NMS, as in the spike).
+   Spike: `COLOUR_MIN` 20 dropped 97% of all-OFF peaks and ~1 bulb per normal frame; 40
+   decoded slightly more IDs. The ring, not the peak pixel: bulb cores saturate to white,
+   the glow around them is cyan-green, wall/lamp/ceiling light are neutral or warm. The
+   constant is tied to the calibration sketch's `CODE_COLOR CRGB(0, 255, 0)`; say so in a
+   comment there and here.
+5. Non-maximum suppression over eligible candidates: brightest first, drop any candidate
+   within `NMS_PX · a` of a kept one. Spike values: `PEAK_R_PX` 8, `NMS_PX` 16. Without NMS
+   one bulb gave 2-3 peaks (core, lit cap tip, split plateau) and the tracker ended both
+   tracks as ambiguous. Ties: candidates of equal value within `NMS_PX` of each other form
+   one cluster that yields one detection at their mean position, so the result does not
+   depend on scan order and stays the same under transpose (a "keep the first" tie-break
+   would keep a different peak in portrait).
 6. Merged flag (rule below).
 
 Output order: any; callers do not depend on it.
 
-### Brightness floor (open, measured)
+### Brightness floor (stateless, measured)
 
 The spike's floor was `max(60, 0.7 × max over the last 30 frames of the p99 of candidate
 peak values)`. It never adapted: bulb cores saturate, so it sat at 178 for the whole video,
-dropped dim bulbs (frame 1050), and fails the existing 16x brightness-spread test.
+dropped dim bulbs (frame 1050), and fails the existing 16x brightness-spread test. It also
+kept hidden state across calls, so one frame's result depended on earlier frames and a
+bright video's floor could leak into the next scan.
 
-The builder picks the floor rule by measurement against the acceptance criteria below.
-Prefer a stateless per-frame rule (simpler, testable on single images); a floor held over
-recent frames is allowed only if a stateless one fails all-OFF frames (when every bulb is
-OFF, a per-frame relative floor drops and admits background; the colour test may already
-cover that). Candidates to compare: a low fixed floor plus colour; a floor relative to the
-frame's bright peaks; a local-prominence test (peak vs its ring) in place of an absolute floor.
+The floor is a stateless per-frame rule: `_detect_blobs(bgr)` depends on its input only.
+The builder picks the rule by measurement against the acceptance criteria below,
+including all-OFF frames (every bulb OFF; a frame-relative floor drops there, and the
+colour test must then carry the rejection). Candidates to compare: a low fixed floor
+plus colour; a floor relative to the frame's bright peaks; a local-prominence test (peak
+vs its ring) in place of an absolute floor. If no stateless rule meets the criteria, stop
+and come back with the measurements rather than adding state.
 
-### Merged flag (open between two rules, measured)
+### Merged flag (core-shape rule required, measured)
 
 Peaks have no area or shape, so the current rules (`MERGE_AREA`, `MERGE_AXIS`, `MERGE_K`)
-go. Two bulbs that overlap in the image give one peak or two peaks closer than `NMS_PX`.
-Candidate rules:
+go. Two overlapping bulbs often give a single local maximum (Codex review: equal bulbs
+3 px apart, or 230 vs 180 5 px apart, give one candidate), so a rule that only looks
+for a second suppressed candidate misses exactly the overlaps that mix two blink words.
 
-- (a) NMS swallowed a second candidate of comparable brightness (e.g. within a factor of
-  the kept peak's top-hat value) inside `NMS_PX`. Risk: a bulb's own lit cap tip is such a
-  candidate and would flag single bulbs.
-- (b) The bright core around the peak (pixels above half its top-hat value, connected to
-  it) is much larger than the median core of its `MERGE_K` nearest peaks, or elongated:
-  the current area/axis rules applied to the core instead of the whole thresholded blob.
+Required rule: the bright core around the kept peak (pixels above half its top-hat value,
+connected to it) is much larger than the median core of its `MERGE_K` nearest peaks, or
+elongated: the current area/axis rules applied to the core instead of the whole
+thresholded blob. It covers single-maximum overlaps, including unequal brightness.
+Optional addition, kept only if measurements show it helps without flagging single
+bulbs: NMS suppressed a second eligible candidate of comparable top-hat value inside
+`NMS_PX` (risk: a bulb's own lit cap tip).
 
-Pick by: zero wrong IDs on the dense synthetic scene (`test_decode_dense_scene_floor`,
-which the spike failed with 2 wrong IDs without a merged flag); merged fraction < 2% on
-the 16x brightness-spread test; the merged fraction on the real video reported.
+Judged by the controlled overlap test below (known identities), merged fraction < 2% on
+the 16x brightness-spread test, `test_decode_dense_scene_floor` still passing, and the
+merged fraction on the real video reported. The dense-scene test alone does not prove
+safety: its oracle (`track_bulb(..., tie_px=1)`, `tests/test_decode.py:137`) returns
+None for spatially ambiguous tracks, and those are excluded from its wrong-ID count.
 
 ### Synthetic renderer (`tests/synth.py`)
 
@@ -132,16 +147,30 @@ bulb-coloured, so they still exercise the clock and decoder rather than being dr
 colour. Room planes stay neutral gray, so `room=True` scenes now also test colour
 rejection. Keep everything else (geometry, timing, amplitudes) unchanged.
 
+One test builds its own video outside `render_video`:
+`test_reappearing_bulb_outside_coast_gate_stays_one_track` (`tests/test_tracking.py:171`)
+writes a gray dot via `GRAY2BGR`. Its bulb must be drawn green the same way; its motion,
+timing and assertions stay as they are.
+
 ### Tests
 
 Rewrite the detector unit tests in `tests/test_tracking.py` for the new rules:
 
 - finds green dots on noise to < 1 px; a uniform frame gives none;
-- same result in portrait (transpose);
+- same result in portrait (transpose), including two equal-brightness peaks within
+  `NMS_PX` of each other (tie policy);
 - 16x brightness spread with bloom: all 200 found, merged < 2%;
-- two touching bulbs flagged merged, isolated ones not;
+- two overlapping bulbs flagged merged, isolated ones not, both for equal brightness and
+  for unequal brightness where only one local maximum exists;
 - neutral (white/gray) bright dots rejected, green ones kept;
+- a bright neutral peak ~12 px from a dimmer green bulb: the bulb is still found;
 - one bulb with a dimmer lit cap tip next to it gives one peak, not merged.
+
+New controlled overlap test (known identities): two bulbs with different codes whose
+image paths cross or touch for part of a synthetic video (rendered with the updated
+`render_video` helpers). Assert that the overlapping frames' detections are erased
+(NaN intensity) or the track ends, and that every ID `assign_ids` accepts matches the
+true bulb of its detections.
 
 All other tests unchanged and passing: `.env/bin/pytest -q` including the `slow` real-SfM test.
 
@@ -165,7 +194,8 @@ On `tree_calib_bright36_full.mp4`, with overlays of frames 150, 600, 1050 (norma
 
 ## Left to the builder
 
-- Exact floor rule, `PEAK_MARGIN`, `COLOUR_MIN` (20-40), ring radii, merged rule, within
+- Exact stateless floor rule, `PEAK_MARGIN`, `COLOUR_MIN` (20-40), ring radii, core-shape
+  thresholds and whether the optional second-candidate merge rule is kept, within
   the acceptance criteria above.
 - R/B fraction for synthetic bulbs.
 - Whether `detect_blobs` keeps a gray-input convenience for tests (not required).
