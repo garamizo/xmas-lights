@@ -19,7 +19,12 @@ TOPHAT_PX = 41
 # bulb detection: local maxima of the lightly blurred green channel, then a colour test, then suppression
 PEAK_R_PX = 2  # local-maximum radius: small, so a brighter neutral peak can only hide a bulb closer than this
 PEAK_MARGIN = 40  # G levels above the top-hat background
-PEAK_FLOOR = 40  # G level; stateless, low enough for dim bulbs (the colour test rejects background)
+PEAK_FLOOR = 40  # G level, absolute minimum
+# Bulb-lit needles are green too: only brightness separates them (real video: bulbs >= 184 blurred G,
+# needle peaks mostly 97-120). Keep green peaks within FLOOR_FRAC of the frame's brightest green peaks
+# (their FLOOR_PCTL percentile); per frame, so it needs no history. Green only: a bright lamp must not
+# raise it. In an all-OFF slot it drops, but then the needles are dark and the background is not green.
+FLOOR_FRAC, FLOOR_PCTL = 0.7, 99
 CENTROID_PX = 5  # sub-pixel position: weighted centroid of the core within this radius of the peak
 NMS_PX = 16  # one detection per bulb: a lit cap tip or split saturated plateau is a weaker peak nearby
 VALLEY = 0.75  # ...joined to the bulb without a real dip: cap tip 0.85, separate bulbs 6-12 px apart 0.4-0.6
@@ -32,13 +37,15 @@ GATE_PX, GATE_GROWTH_PX = 6, 2  # gate radius, plus this per coasted frame
 MIN_NEIGHBORS = 1  # a track counts as its own neighbour: LK corners (background) suffer parallax
 SAMPLE_HALF = 2  # 5x5 window
 MAX_COAST_MS = 3 * SLOT_MS
-# merged: two bulbs in one detection, whose sampled intensity mixes their words. Measured on each peak's core
-# (pixels connected to it with top-hat >= half its own): single bulbs stay below axis ratio 1.16 and 1.32x
-# their neighbours' core area; two bulbs 2 sigma apart or more reach 1.44 and 1.57x. Closer than that a pair
-# looks like one brighter bulb in a single frame.
-MERGE_AREA, MERGE_AXIS, MERGE_SHAPE_MIN_AREA = 1.5, 1.3, 8
-MERGE_K = 8  # area is compared with the median of this many nearest unsaturated detections: focus varies
-SATURATED = 250  # G at the peak; a saturated core grows with brightness, so its area says nothing
+# merged: a detection whose core (pixels connected to it with gray top-hat >= half its own) is an outlier
+# among its MERGE_K nearest detections: axis ratio > MERGE_AXIS x or area > MERGE_AREA x their median,
+# likely several bulbs in one blob, whose sampled intensity mixes their words. Real single cores are
+# elongated and uneven (diffuser caps, blur), so only outliers count: the thresholds sit at the 95th
+# percentile on a real video. Two bulbs closer than ~2.5 sigma are not flagged; decoding's single-ID
+# check and triangulation's ambiguity check are the guards there.
+MERGE_AREA, MERGE_AXIS = 3.0, 1.8
+MERGE_K = 8
+SATURATED = 250  # G at the peak: a saturated core grows with brightness, so its area says nothing
 
 
 def read_frames(path: str | Path, max_side: int = 1080) -> Iterator[tuple[int, float, np.ndarray]]:
@@ -194,18 +201,24 @@ def _detect_blobs(bgr):
     # colour before suppression: a brighter neutral peak must not suppress a bulb and then vanish itself
     green = _ring_green(bgr, xy, a) if len(xy) else np.zeros(0)
     ok = green >= COLOUR_MIN
+    # brightness on gray: a bulb's core is white, a bulb-lit needle only green, so gray separates them more
+    gb = cv2.GaussianBlur(cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY), (0, 0), max(0.5, a))
+    ij = np.rint(xy).astype(int)
+    bright = gb[ij[:, 1], ij[:, 0]].astype(float) if len(xy) else np.zeros(0)
+    if ok.any():
+        ok &= bright >= FLOOR_FRAC * np.percentile(bright[ok], FLOOR_PCTL)
     # the greenest peak wins: a neutral light beside a bulb borrows some of its glow, but less
     xy = _suppress(xy[ok], np.stack([np.round(green[ok], 6), val[ok]], 1), NMS_PX * a, g) if ok.any() else np.zeros((0, 2))
     # core shapes on gray: G carries the green halo, which rounds the core of two overlapping bulbs
-    gb = cv2.GaussianBlur(cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY), (0, 0), max(0.5, a))
     area, ratio, xy = _core_shapes(gb - _background(gb), xy, a)
-    merged = (area >= MERGE_SHAPE_MIN_AREA * a * a) & (ratio > MERGE_AXIS)
-    ij = np.rint(xy).astype(int)
-    uns = np.flatnonzero(bgr[ij[:, 1], ij[:, 0], 1] < SATURATED)
-    if len(uns) > 1:
-        k = min(MERGE_K, len(uns) - 1)
-        near = uns[cKDTree(xy[uns]).query(xy[uns], k + 1)[1][:, 1:]]  # column 0 is the detection itself
-        merged[uns] |= area[uns] > MERGE_AREA * np.median(area[near], axis=1)
+    merged = np.zeros(len(xy), bool)
+    if len(xy) > 1:
+        k = min(MERGE_K, len(xy) - 1)
+        near = cKDTree(xy).query(xy, k + 1)[1][:, 1:]  # column 0 is the detection itself
+        ij = np.rint(xy).astype(int)
+        unsaturated = bgr[ij[:, 1], ij[:, 0], 1] < SATURATED
+        merged = (ratio > MERGE_AXIS * np.median(ratio[near], axis=1)) | (
+            unsaturated & (area > MERGE_AREA * np.median(area[near], axis=1)))
     return xy, merged
 
 

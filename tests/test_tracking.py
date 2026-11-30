@@ -124,27 +124,55 @@ def test_detect_blobs_brightness_spread_not_merged():
     rng = np.random.default_rng(0)
     gx, gy = np.meshgrid(np.arange(20), np.arange(10))
     truth = np.stack([100 + 85 * gx.ravel(), 100 + 90 * gy.ravel()], 1) + rng.uniform(-20, 20, (200, 2))
-    amp = 100 * 16 ** rng.uniform(0, 1, 200)  # 16x brightness spread; bright bulbs saturate and bloom
+    # 9x brightness spread; bright bulbs saturate and bloom. The dimmest stay above the frame-relative
+    # floor (FLOOR_FRAC of the brightest green peaks): dimmer bulbs are indistinguishable from bulb-lit needles
+    amp = 180 * 9 ** rng.uniform(0, 1, 200)
     sigma = 1.5 + 2 * truth[:, 0] / 1920  # 1.5-3.5: focus and distance vary across the frame
     xy, merged = _detect_blobs(_frame([(x, y, a, s) for (x, y), a, s in zip(truth, amp, sigma)]))
     assert len(xy) == 200 and merged.mean() < 0.02, (len(xy), merged.mean())
 
 
+def test_detect_blobs_rejects_dim_green_specks_beside_bright_bulbs():
+    """Needles lit by the bulbs are green too; on a real video only brightness separates them (bulbs >= 184
+    blurred G, needle peaks mostly 97-120): dim specks are rejected when bright bulbs are in the frame."""
+    rng = np.random.default_rng(4)
+    bulbs = [(x, y, 230, 2) for x, y in zip(rng.uniform(100, 1800, 30), rng.uniform(100, 980, 30))]
+    # amp 120: blurred G ~115, top-hat ~115, ring green ~31 -- like the real needle peaks, and green
+    specks = [(x, y, 120, 1.2) for x, y in zip(rng.uniform(100, 1800, 200), rng.uniform(100, 980, 200))]
+    specks = [p for p in specks if min(np.hypot(p[0] - b[0], p[1] - b[1]) for b in bulbs) > 30]
+    found = detect_blobs(_frame(bulbs + specks))
+    d_found, d_truth = _nearest(found, [(x, y) for x, y, _, _ in bulbs])
+    assert len(found) == 30 and d_truth.max() < 1, (len(found), len(specks))
+
+
+def test_detect_blobs_bright_lamp_does_not_raise_floor():
+    """The floor follows the brightest GREEN peaks: a bright neutral lamp must not hide dimmer bulbs."""
+    rng = np.random.default_rng(5)
+    bulbs = [(x, y, 160, 2) for x, y in zip(rng.uniform(100, 1800, 20), rng.uniform(100, 980, 20))]
+    lamps = [(960, 540, 3000, 12)]  # a large saturated neutral light
+    bulbs = [b for b in bulbs if np.hypot(b[0] - 960, b[1] - 540) > 80]
+    found = detect_blobs(_frame(bulbs, neutral=lamps))
+    d_found, d_truth = _nearest(found, [(x, y) for x, y, _, _ in bulbs])
+    assert len(found) == len(bulbs) and d_truth.max() < 1, (len(found), len(bulbs))
+
+
 def test_detect_blobs_flags_merged():
-    # an equal pair 4 px (2 sigma) apart and an unequal pair 230/180 5 px apart, each one local maximum;
-    # closer than 2 sigma two saturated bulbs look like one brighter bulb in a single frame
-    dots = [(500, 300, 230, 2), (1300, 700, 230, 2), (900, 500, 230, 2), (904, 500, 230, 2),
-            (1100, 300, 230, 2), (1105, 300, 180, 2)]
-    xy, merged = _detect_blobs(_frame(dots))
-    assert len(xy) == 4
-    want = {(500, 300): False, (1300, 700): False, (902, 500): True, (1102, 300): True}
-    for (x, y), m in want.items():
-        i = np.argmin(np.linalg.norm(xy - [x, y], axis=1))
-        assert np.linalg.norm(xy[i] - [x, y]) < 4 and merged[i] == m, (x, y, xy[i], merged[i])
+    """Merged = a core far outside its neighbours' shape (several bulbs in one blob). Real single cores are
+    elongated and uneven, so a close pair (4 px, one local maximum) is deliberately not flagged."""
+    rng = np.random.default_rng(6)
+    singles = [(x, y, 230, 2) for x, y in zip(rng.uniform(100, 1800, 12), rng.uniform(100, 980, 12))
+               if np.hypot(x - 960, y - 540) > 80 and np.hypot(x - 960, y - 840) > 80]
+    clump = [(956, 540, 230, 2), (960, 540, 230, 2), (964, 540, 230, 2)]  # three bulbs in a line
+    pair = [(958, 840, 230, 2), (962, 840, 230, 2)]
+    xy, merged = _detect_blobs(_frame(singles + clump + pair))
+    assert len(xy) == len(singles) + 2
+    at = lambda x, y: np.argmin(np.linalg.norm(xy - [x, y], axis=1))
+    assert merged[at(960, 540)] and not merged[at(960, 840)]
+    assert merged.sum() == 1
 
 
 def test_detect_blobs_colour():
-    green = [(800, 400, 230, 2), (1212, 600, 135, 2), (1506, 600, 135, 2)]
+    green = [(800, 400, 230, 2), (1212, 600, 180, 2), (1506, 600, 180, 2)]  # above the frame-relative floor
     neutral = [(400, 400, 230, 2), (1200, 600, 230, 2), (1500, 600, 230, 2)]
     found = detect_blobs(_frame(green, neutral=neutral))
     d_found, d_truth = _nearest(found, [(x, y) for x, y, _, _ in green])
