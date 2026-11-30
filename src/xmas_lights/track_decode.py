@@ -160,7 +160,7 @@ def _local_motion(pos, anchors, disp, radius):
         i, j = i[keep], j[keep]
         if len(rows):
             # NaN-padded rows of neighbour displacements, one row per position; i is sorted
-            pad = np.full((len(pos), n.max(), 2), np.nan)
+            pad = np.full((len(pos), n.max(), 2), np.nan, disp.dtype)  # LK flow is float32: median in its dtype
             pad[i, np.arange(len(i)) - np.searchsorted(i, i)] = disp[j]
             out[rows] = np.nanmedian(pad[rows], axis=1)
     return out
@@ -314,7 +314,9 @@ def scan_video(path, keyframe_dir: Path, n_keyframes: int = 250, seed: int = 0) 
         erased = np.zeros(len(live), bool)
         # a merged blob is still used for position, but its intensity is an erasure
         on = det_of >= 0
-        erased[on] = merged[det_of[on]]
+        # by centroid, as before: distinct blobs (a ring around a dot) can share one
+        if merged.any() and on.any():
+            erased[on] = cKDTree(dets[merged]).query(dets[det_of[on]])[0] == 0  # 0 only for equal coordinates
         # a coasted window holding another track's detection would sample that bulb instead
         if len(dets) and (~on).any():
             erased[~on] = cKDTree(dets).query(xy[~on], p=np.inf)[0] <= half + 0.5

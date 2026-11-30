@@ -1,14 +1,13 @@
 import cv2
 import numpy as np
 import pytest
+from scipy.optimize import linear_sum_assignment
 
 from synth import make_scene, project, render_video
 from xmas_lights import CalibrationError
 from xmas_lights.blinkcode import SLOT_MS, WORD_SLOTS
-from scipy.optimize import linear_sum_assignment
-
-from xmas_lights.track_decode import (_associate, _detect_blobs, _local_motion, _sample, detect_blobs, read_frames,
-                                     scan_video)
+from xmas_lights.track_decode import (MIN_NEIGHBORS, _associate, _detect_blobs, _local_motion, _sample, detect_blobs,
+                                     read_frames, scan_video)
 
 
 @pytest.fixture(scope="module")
@@ -137,11 +136,11 @@ def test_kdtree_paths_match_dense_reference():
     for _ in range(30):
         pos = rng.uniform(0, 60, (rng.integers(0, 80), 2)).round(1)  # rounding makes exact-radius ties
         anchors = rng.uniform(0, 60, (rng.integers(0, 80), 2)).round(1)
-        disp = rng.normal(0, 2, (len(anchors), 2))
+        disp = rng.normal(0, 2, (len(anchors), 2)).astype(rng.choice([np.float32, np.float64]))  # LK flow is float32
         want = np.full((len(pos), 2), np.nan)
         if len(pos) and len(anchors):
             near = np.linalg.norm(pos[:, None] - anchors[None], axis=2) < 5
-            for i in np.flatnonzero(near.sum(1) >= 1):
+            for i in np.flatnonzero(near.sum(1) >= MIN_NEIGHBORS):
                 want[i] = np.median(disp[near[i]], axis=0)
         assert np.array_equal(_local_motion(pos, anchors, disp, 5.0), want, equal_nan=True)
 
