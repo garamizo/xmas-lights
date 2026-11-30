@@ -41,7 +41,7 @@
 - Test: `tests/test_tracking.py`
 
 **Interfaces:**
-- Produces: `bulb_bgr(light: np.ndarray, background: np.ndarray | None = None) -> np.ndarray` in `tests/synth.py`. `light` is a float (H, W) map of bulb light (the sum of `_add_dot` Gaussians); `background` an optional float (H, W) neutral gray image. Returns a uint8 BGR (H, W, 3) frame: G = background + light + green halo, R = B = background + `CORE_RB` × light, where the halo is a wider blur of `light` added to G only (`HALO_SIGMA_X` × the dot sigma, `HALO_GAIN`), and everything clipped to 0..255. Constants `CORE_RB` (start 0.4: a saturated core turns whitish), `HALO_SIGMA_X` (start 3), `HALO_GAIN` (start 0.5) live in `synth.py`.
+- Produces: `bulb_bgr(light: np.ndarray, background: np.ndarray | None = None) -> np.ndarray` in `tests/synth.py`. `light` is a float (H, W) map of bulb light (the sum of `_add_dot` Gaussians); `background` an optional float (H, W) neutral gray image. Returns a uint8 BGR (H, W, 3) frame: G = background + light + green halo, R = B = background + `CORE_RB` × light, everything clipped to 0..255. The halo is green-only glow around each bulb whose ring strength must not collapse for narrow dots: a real bulb's glow is several pixels wide whatever its core size, so derive the halo with a fixed pixel width (scaled with the frame's short side, about 4 px at 1080p) and a gain relative to the local peak of `light`, not as a plain blur of `light` (a plain blur of a sigma-1.2 dot leaves ring G−R ≈ 3, Codex review). Constants `CORE_RB` (start 0.4: a saturated core turns whitish) and the halo constants live in `synth.py`; the implementer may revise the renderer freely as long as the validation test below passes.
 - Later tasks build every test image with `bulb_bgr`.
 
 - [ ] **Step 1: Set up the worktree environment**
@@ -52,7 +52,7 @@ Expected: all pass (baseline on the unchanged code; note the count).
 
 - [ ] **Step 2: Write the failing test `test_bulb_bgr_ring_is_green`** in `tests/test_tracking.py`
 
-One dot rendered with `_add_dot(light, 480, 270, 230, 1.5)` on a 540x960 frame through `bulb_bgr(light, background=np.full((540, 960), 40.0))`. Assert: the centre pixel's G ≥ 200; over the ring of radius 1.5-3.5 px around the centre (the spec's 3-7 px at 540p), mean(G) − mean(R) ≥ 40; a pixel 40 px away equals (40, 40, 40).
+Parametrized over every bulb shape later tests use: (frame 540x960, amp 230, sigma 1.5), (1080x1920, amp 150, sigma 1.2), (1080x1920, amp 150, sigma 2), (1080x1920, amp 100, sigma 1.5), (1080x1920, amp 1600 clipped, sigma 3.5), (1080x1920, amp 2000 clipped, sigma 4). One dot at the frame centre via `_add_dot`, rendered through `bulb_bgr(light, background=np.full(shape, 40.0))`. Assert: over the ring of radius 3-7 px scaled by `min(h, w) / 1080`, mean(G) − mean(R) ≥ 40 (twice the detector's starting `COLOUR_MIN`); a pixel 40 px away equals (40, 40, 40). For the 540p shape also: the centre pixel's G ≥ 200.
 
 - [ ] **Step 3: Run it to verify it fails**
 
@@ -87,7 +87,7 @@ git commit -m "test: synthetic bulbs render green with a glow halo, like the cal
 **Interfaces:**
 - Consumes: `bulb_bgr` (Task 1).
 - Produces: `_detect_blobs(bgr: np.ndarray) -> tuple[np.ndarray, np.ndarray]` — `(K, 2)` float `(x, y)` centroids and `(K,)` bool merged; `detect_blobs(bgr: np.ndarray) -> np.ndarray` — centroids only. `scan_video` calls `_detect_blobs(bgr)`.
-- Constants (1080p values, scaled by `a`): `PEAK_R_PX = 8`, `NMS_PX = 16`, `PEAK_MARGIN = 40` (top-hat), `PEAK_FLOOR` (stateless brightness floor on the blurred gray, start 100), `RING_PX = (3, 7)`, `COLOUR_MIN = 20` (mean G − mean R over the ring). Keep `TOPHAT_PX`, `MERGE_AREA`, `MERGE_AXIS`, `MERGE_SHAPE_MIN_AREA`, `MERGE_K` (now applied to each peak's core). Remove `MARGIN`, `MIN_AREA`, `MAX_AREA` after grepping that nothing else uses them.
+- Constants (1080p values, scaled by `a`): `PEAK_R_PX = 3` (candidate local-max radius: kept small so a brighter neutral peak can only hide a bulb closer than 3 px, which is indistinguishable anyway; spacing between bulbs is NMS's job, after colour), `NMS_PX = 16`, `PEAK_MARGIN = 40` (top-hat), `PEAK_FLOOR` (stateless brightness floor on the blurred gray, start 40; the brightness-spread test's amp-100 sigma-1.5 dots blur to ≈ 55, so it bounds the floor from above), `RING_PX = (3, 7)`, `COLOUR_MIN = 20` (mean G − mean R over the ring). Keep `TOPHAT_PX`, `MERGE_AREA`, `MERGE_AXIS`, `MERGE_SHAPE_MIN_AREA`, `MERGE_K` (now applied to each peak's core). Remove `MARGIN`, `MIN_AREA`, `MAX_AREA` after grepping that nothing else uses them.
 
 Algorithm, in this order (the order is the spec's fix for a neutral peak suppressing a bulb):
 
@@ -110,7 +110,7 @@ Use a `cKDTree` for NMS and nearest peaks; no dense distance matrices.
   - `test_detect_blobs_same_in_portrait`: 30 dots (sigma 1.2) plus two equal-amplitude dots at (500, 510) and (510, 500); detections of the frame and of its transpose agree to 1e-6 after swapping x/y, and the equal pair yields exactly one detection.
   - `test_detect_blobs_brightness_spread_not_merged`: the existing 200-dot grid with 16x amplitude spread and sigma 1.5-3.5 → 200 found, `merged.mean() < 0.02`.
   - `test_detect_blobs_flags_merged`: isolated dots at (500, 300) and (1300, 700); an equal pair at (900, 500)/(903, 500) (one local maximum) and an unequal pair 230/180 at (1100, 300)/(1105, 300) → 4 detections, both pairs merged, isolated ones not.
-  - `test_detect_blobs_colour`: a neutral bright dot (all channels equal, amp 230) at (400, 400) is rejected; a green dot at (800, 400) is kept; a neutral amp-230 dot 12 px from a green amp-135 dot at (1200, 600)/(1212, 600) → the green one is found.
+  - `test_detect_blobs_colour`: a neutral bright dot (all channels equal, amp 230) at (400, 400) is rejected; a green dot at (800, 400) is kept; a neutral amp-230 dot 12 px from a green amp-135 dot at (1200, 600)/(1212, 600) → the green one is found; the same pair 6 px apart at (1500, 600)/(1506, 600) → the green one is found (inside the old 8 px candidate window, Codex review).
   - `test_detect_blobs_cap_tip_single`: a bulb (amp 230, sigma 2) with a dimmer green blob (amp 90, sigma 2) 9 px away → one detection, not merged.
   - `test_detect_blobs_warm_white_balance`: the dots of `finds_dots` with R multiplied by 1.3 (clipped) → still 20 found.
   - `test_detect_blobs_saturated_plateau`: one close-up bulb (amp 2000, sigma 4, clipped to 255, a wide plateau) among 10 normal dots → 11 found, none merged.
@@ -148,17 +148,17 @@ git commit -m "feat(track): peak + colour bulb detector replaces connected compo
 
 - [ ] **Step 1: Write the test**
 
-A 960x540, 30 fps, 12 s video (5 words) written frame by frame: 8 static bulbs on a grid ≥ 60 px apart, IDs 1-8, plus bulb A (ID 20) and bulb B (ID 21). B is static at (480, 270). A starts at (380, 270), moves right at 2 px/frame until it is 2 px from B, parks there for 2 words (1440 ms), then moves on right at 2 px/frame. Each bulb is ON per `encode(id)[slot]` with a random word offset; all bulbs amp 230, sigma 1.5, rendered with `bulb_bgr`. Scan, fit the clock, `assign_ids(..., num_bulbs=32)`.
+A 960x540, 30 fps video written frame by frame. All bulbs share one word phase (`slot = floor((t − offset) / SLOT_MS) % WORD_SLOTS` with a single random `offset`, as the firmware's global slot does); `WORD_MS = WORD_SLOTS * SLOT_MS` (2400 ms) — derive every duration from it. 8 static bulbs on a grid ≥ 60 px apart, IDs 1-8, plus bulb A and bulb B with IDs that differ in at least 3 of the 9 data bits (pick them in the test with an assert on the bit count, both < 64). B is static at (480, 270), amp 180. A starts at (380, 270), moves right at 2 px/frame until it is 2 px from B, parks there for `2 * WORD_MS` (4800 ms), then moves on right at 2 px/frame. While parked, A's amplitude ramps linearly 230 → 120, so which bulb dominates a both-ON slot changes over time (this is how a mix can form a parity-valid third ID). Static bulbs and B: amp 230/180, sigma 1.5, rendered with `bulb_bgr`. The video runs at least 3 words before and after the parked span. Scan, fit the clock, `assign_ids(..., num_bulbs=64)`.
 Assertions:
-  - every accepted `DecodedTrack` has `bulb_id` equal to the true bulb nearest its detections (majority over its detected frames in `[t0_ms, t1_ms]`);
-  - the true bulb of each accepted track is one of the bulbs actually in the video, and no accepted track has ID ∉ {1..8, 20, 21};
-  - for every track with a detection in the parked span within 4 px of B: that detection's intensity is NaN (merged) or the track has no accepted ID covering that frame;
+  - the parked span contains at least 2 complete aligned word windows (assert on the clock: `fit_clock` slots inside the span);
+  - every accepted `DecodedTrack` has `bulb_id` equal to the true bulb nearest its detections (majority over its detected frames in `[t0_ms, t1_ms]`), and no accepted ID lies outside {1..8, A, B};
+  - simultaneous mixing only: for each frame in the parked span where A and B are both ON, every detection within 4 px of B has NaN intensity (merged) or belongs to a track with no accepted ID covering that frame. Frames where only one of them is ON are not constrained (a single emitter there is a legitimate isolated bulb);
   - IDs 1-8 are all accepted (the static bulbs prove the clock and the pipeline worked).
 
 - [ ] **Step 2: Run it**
 
 Run: `.env/bin/pytest -q tests/test_decode.py::test_parked_overlap_never_decodes_wrong_id`
-Expected: PASS. If it fails on a wrong ID, tighten the merged rule (Task 2 constants) until it passes and Task 2's tests still pass; never relax the assertions.
+Expected: PASS. If it fails on a wrong ID or an un-erased both-ON detection, tighten the merged rule (Task 2 constants) until it passes and Task 2's tests still pass; never relax the assertions. If no threshold satisfies both, stop and report to the user.
 
 - [ ] **Step 3: Commit**
 
