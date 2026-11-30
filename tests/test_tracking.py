@@ -82,31 +82,41 @@ def test_bulb_bgr_ring_is_green(shape, amp, sigma):
         assert bgr[h // 2, w // 2, 1] >= 200
 
 
+def _frame(dots, shape=(1080, 1920), background=None, neutral=()):
+    """BGR frame of green bulbs [(x, y, amp, sigma)] plus neutral (all-channel) dots, over a gray background."""
+    light = np.zeros(shape)
+    for x, y, amp, sigma in dots:
+        _add_dot(light, x, y, amp, sigma)
+    bg = np.zeros(shape) if background is None else background.astype(float)
+    for x, y, amp, sigma in neutral:
+        _add_dot(bg, x, y, amp, sigma)
+    return bulb_bgr(light, bg)
+
+
+def _nearest(found, truth):
+    d = np.linalg.norm(np.asarray(found)[:, None] - np.asarray(truth, float)[None], axis=2)
+    return d.min(1), d.min(0)
+
+
 def test_detect_blobs_finds_dots():
     rng = np.random.default_rng(0)
-    img = rng.normal(50, 5, (1080, 1920))
     truth = np.stack([rng.uniform(50, 1870, 20), rng.uniform(50, 1030, 20)], 1)
-    truth = truth[np.argsort(truth[:, 0])]
-    ys, xs = np.mgrid[:1080, :1920]
-    for x, y in truth:
-        img += 150 * np.exp(-((xs - x) ** 2 + (ys - y) ** 2) / (2 * 2.0 ** 2))
-    gray = np.clip(img, 0, 255).astype(np.uint8)
-    found = detect_blobs(gray)
+    bgr = _frame([(x, y, 150, 2.0) for x, y in truth], background=rng.normal(50, 5, (1080, 1920)))
+    found = detect_blobs(bgr)
     assert found.shape == (20, 2)
-    d = np.linalg.norm(found[:, None] - truth[None], axis=2)
-    assert d.min(1).max() < 1 and d.min(0).max() < 1
-    assert detect_blobs(np.full((1080, 1920), 80, np.uint8)).shape == (0, 2)
+    d_found, d_truth = _nearest(found, truth)
+    assert d_found.max() < 1 and d_truth.max() < 1
+    assert detect_blobs(np.full((1080, 1920, 3), 80, np.uint8)).shape == (0, 2)
 
 
 def test_detect_blobs_same_in_portrait():
     rng = np.random.default_rng(1)
-    img = np.zeros((1080, 1920))
-    ys, xs = np.mgrid[:1080, :1920]
-    for x, y in np.stack([rng.uniform(50, 1870, 30), rng.uniform(50, 1030, 30)], 1):
-        img += 150 * np.exp(-((xs - x) ** 2 + (ys - y) ** 2) / (2 * 1.2 ** 2))
-    land = np.clip(img, 0, 255).astype(np.uint8)
-    a, b = detect_blobs(land), detect_blobs(np.ascontiguousarray(land.T))
-    assert len(a) == len(b) > 0
+    xy = np.stack([rng.uniform(50, 1870, 60), rng.uniform(50, 1030, 60)], 1)
+    xy = xy[np.linalg.norm(xy - [505, 505], axis=1) > 60][:30]  # random dots away from the equal pair
+    pair = [(500, 510), (510, 500)]  # equal brightness, 14 px apart: inside NMS_PX, but two bulbs
+    land = _frame([(x, y, 150, 1.2) for x, y in xy] + [(x, y, 150, 1.2) for x, y in pair])
+    a, b = detect_blobs(land), detect_blobs(np.ascontiguousarray(land.transpose(1, 0, 2)))
+    assert len(a) == len(b) == 32
     assert np.abs(np.sort(a, 0) - np.sort(b[:, ::-1], 0)).max() < 1e-6
 
 
@@ -116,27 +126,56 @@ def test_detect_blobs_brightness_spread_not_merged():
     truth = np.stack([100 + 85 * gx.ravel(), 100 + 90 * gy.ravel()], 1) + rng.uniform(-20, 20, (200, 2))
     amp = 100 * 16 ** rng.uniform(0, 1, 200)  # 16x brightness spread; bright bulbs saturate and bloom
     sigma = 1.5 + 2 * truth[:, 0] / 1920  # 1.5-3.5: focus and distance vary across the frame
-    img = np.zeros((1080, 1920))
-    ys, xs = np.mgrid[:1080, :1920]
-    for (x, y), a, s in zip(truth, amp, sigma):
-        win = slice(int(y) - 20, int(y) + 21), slice(int(x) - 20, int(x) + 21)
-        img[win] += a * np.exp(-((xs[win] - x) ** 2 + (ys[win] - y) ** 2) / (2 * s * s))
-    xy, merged = _detect_blobs(np.clip(img, 0, 255).astype(np.uint8))
-    assert len(xy) == 200 and merged.mean() < 0.02, merged.mean()
+    xy, merged = _detect_blobs(_frame([(x, y, a, s) for (x, y), a, s in zip(truth, amp, sigma)]))
+    assert len(xy) == 200 and merged.mean() < 0.02, (len(xy), merged.mean())
 
 
 def test_detect_blobs_flags_merged():
-    ys, xs = np.mgrid[:1080, :1920]
-    dot = lambda x, y: 230 * np.exp(-((xs - x) ** 2 + (ys - y) ** 2) / (2 * 2.0 ** 2))
-    gray = np.clip(dot(500, 300) + dot(900, 500) + dot(905, 500) + dot(1300, 700), 0, 255).astype(np.uint8)
-    xy, merged = _detect_blobs(gray)
-    assert len(xy) == 3 and merged.tolist() == [False, True, False]  # sorted by label: row-major order
-    # small thresholded blobs (a 4x1 line, a 5 px 3+2 shape) have no measurable shape and are not merged
-    small = np.zeros((1080, 1920), np.uint8)
-    small[100, 100:104] = 200
-    small[300, 300:303] = small[301, 300:302] = 200
-    xy, merged = _detect_blobs(small)
-    assert len(xy) == 2 and not merged.any()
+    # an equal pair 4 px (2 sigma) apart and an unequal pair 230/180 5 px apart, each one local maximum;
+    # closer than 2 sigma two saturated bulbs look like one brighter bulb in a single frame
+    dots = [(500, 300, 230, 2), (1300, 700, 230, 2), (900, 500, 230, 2), (904, 500, 230, 2),
+            (1100, 300, 230, 2), (1105, 300, 180, 2)]
+    xy, merged = _detect_blobs(_frame(dots))
+    assert len(xy) == 4
+    want = {(500, 300): False, (1300, 700): False, (902, 500): True, (1102, 300): True}
+    for (x, y), m in want.items():
+        i = np.argmin(np.linalg.norm(xy - [x, y], axis=1))
+        assert np.linalg.norm(xy[i] - [x, y]) < 4 and merged[i] == m, (x, y, xy[i], merged[i])
+
+
+def test_detect_blobs_colour():
+    green = [(800, 400, 230, 2), (1212, 600, 135, 2), (1506, 600, 135, 2)]
+    neutral = [(400, 400, 230, 2), (1200, 600, 230, 2), (1500, 600, 230, 2)]
+    found = detect_blobs(_frame(green, neutral=neutral))
+    d_found, d_truth = _nearest(found, [(x, y) for x, y, _, _ in green])
+    assert len(found) == 3 and d_truth.max() < 2, found
+
+
+def test_detect_blobs_cap_tip_single():
+    xy, merged = _detect_blobs(_frame([(800, 400, 230, 2), (809, 400, 90, 2)]))
+    assert len(xy) == 1 and np.linalg.norm(xy[0] - [800, 400]) < 1 and not merged[0], (xy, merged)
+
+
+def test_detect_blobs_warm_white_balance():
+    rng = np.random.default_rng(0)
+    truth = np.stack([rng.uniform(50, 1870, 20), rng.uniform(50, 1030, 20)], 1)
+    bgr = _frame([(x, y, 150, 2.0) for x, y in truth], background=rng.normal(50, 5, (1080, 1920)))
+    bgr[..., 2] = np.clip(bgr[..., 2] * 1.3, 0, 255).astype(np.uint8)
+    assert len(detect_blobs(bgr)) == 20
+
+
+def test_detect_blobs_saturated_plateau():
+    rng = np.random.default_rng(2)
+    normal = [(x, y, 230, 2) for x, y in zip(rng.uniform(100, 1800, 10), rng.uniform(100, 980, 10))]
+    dots = [(960, 540, 2000, 4)] + [d for d in normal if np.hypot(d[0] - 960, d[1] - 540) > 80]
+    xy, merged = _detect_blobs(_frame(dots))
+    assert len(xy) == len(dots) and not merged.any(), (len(xy), len(dots), merged)
+
+
+def test_detect_blobs_border():
+    xy = detect_blobs(_frame([(3, 500, 230, 2), (1916, 1077, 230, 2)]))
+    d_found, d_truth = _nearest(xy, [(3, 500), (1916, 1077)])
+    assert len(xy) == 2 and d_truth.max() < 2, xy
 
 
 def test_associate_ends_ambiguous_tracks():

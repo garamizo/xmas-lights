@@ -12,7 +12,9 @@
 static_assert(LED_BRIGHTNESS >= 1 && LED_BRIGHTNESS <= 255, "LED_BRIGHTNESS must be 1-255");
 
 // Green, not white: the all-ON preamble lights every bulb at once, and one
-// channel draws about a third of the current of white.
+// channel draws about a third of the current of white. The calibration's bulb
+// detector also relies on it: it keeps only peaks with a green glow ring
+// (COLOUR_MIN in src/xmas_lights/track_decode.py); change both together.
 #define CODE_COLOR CRGB(0, 255, 0)
 
 CRGB leds[NUM_LEDS];
