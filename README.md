@@ -6,14 +6,14 @@ position of every bulb, so the patterns can depend on space.
 ## Installation
 
 Needs Linux, Python 3, [just](https://github.com/casey/just) and, for flashing,
-[PlatformIO](https://platformio.org/) (calibration and test firmware, `just pio`) and
-[arduino-cli](https://arduino.github.io/arduino-cli/) (production firmware, `just flash`).
+[PlatformIO](https://platformio.org/) (`just pio`: production, calibration and test firmware).
+[arduino-cli](https://arduino.github.io/arduino-cli/) is only for the legacy sketches (`just flash`).
 
 ```
 git clone https://github.com/garamizo/xmas-lights.git
 cd xmas-lights
 just setup              # .env venv with the calibration library (editable) and dev/notebook extras
-just setup-arduino      # ESP32 core, FastLED and SinricPro for `just flash`
+just setup-arduino      # optional: ESP32 core and FastLED for the legacy `just flash` sketches
 uv tool install platformio  # `pio` for `just pio` (or put the VS Code extension's ~/.platformio/penv/bin/pio on PATH)
 just test -m "not slow" # quick check; plain `just test` adds the real-SfM test (~13 min)
 ```
@@ -31,8 +31,9 @@ it (or absolute).
 2. Record one walk-around video of the lit tree (guide below).
 3. `just calibrate video.mp4` (add `--force` to write the header despite failed gates).
 4. Get device info at the Sinric Pro website.
-5. Update the credentials file `Arduino/xmas_light_alexa/credentials.h` (gitignored).
-6. `just flash /dev/ttyUSB0` (the production firmware, `Arduino/xmas_light_alexa`).
+5. Write `Arduino/xmas_light_alexa/credentials.h` (gitignored) with `#define`s for `WIFI_SSID`,
+   `WIFI_PASS`, `APP_KEY`, `APP_SECRET` and `LIGHT_ID`.
+6. `just pio /dev/ttyUSB0 xmas_light_alexa` (the production firmware; `-DLED_PIN=N` works here too).
 
 The board's serial port is always the first argument of `just pio` and `just flash`; there is no
 default. Find it with `ls /dev/ttyUSB* /dev/ttyACM*` or `pio device list` (often `/dev/ttyUSB0`).

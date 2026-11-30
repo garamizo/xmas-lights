@@ -19,7 +19,7 @@ setup:
 setup-arduino:
     arduino-cli core update-index --additional-urls {{esp32_index}}
     arduino-cli core install esp32:esp32 --additional-urls {{esp32_index}}
-    arduino-cli lib install FastLED SinricPro
+    arduino-cli lib install FastLED
 
 # Synthetic walk-around video of a blinking tree; optional key=value args out, bulbs, seconds, orbit (defaults in tests/synth.py)
 synth *args:
@@ -29,8 +29,8 @@ synth *args:
 calibrate video *flags:
     .env/bin/xmas-calibrate --header {{header}} "$@"
 
-# Compile and upload an arduino-cli sketch from Arduino/: `just flash <port> [sketch]` (default: production firmware, needs credentials.h)
-flash port sketch="xmas_light_alexa":
+# Compile and upload an arduino-cli sketch from Arduino/ (colorCode, pulsing, test_blink): `just flash <port> <sketch>`
+flash port sketch:
     arduino-cli compile --upload -b {{fqbn}} -p "$1" "Arduino/$2"
 
 # Build and upload a PlatformIO sketch: `just pio <port> <sketch> [-D flags]`; alone it lists ports, sketches and flags
@@ -44,6 +44,7 @@ pio *args:
       if (( ${#ports[@]} )); then printf '  %s\n' "${ports[@]}"; else echo "  none found (board plugged in?)"; fi
       echo "sketches:"
       for f in Arduino/*/platformio.ini; do f=${f%/platformio.ini}; echo "  ${f#Arduino/}"; done
+      echo "  (xmas_light_alexa needs Arduino/xmas_light_alexa/credentials.h)"
       echo "flags:"
       echo "  -DLED_PIN=N         data GPIO (default 13)"
       echo "  -DLED_COUNT=N       bulb count, test_strips only (default 400; calibration uses code_table.h)"

@@ -9,14 +9,15 @@ of every bulb, so the firmware can draw space-dependent patterns.
   - `calibrate_xmas_tree_binary/` — moving-camera calibration blinker: green ON, `SLOT_MS`
     100, 24-slot Manchester word per bulb. PlatformIO project (`platformio.ini` with
     `src_dir = .`, so `code_table.h` stays here); `just pio <port> calibrate_xmas_tree_binary
-    [-DLED_PIN=N] [-DLED_BRIGHTNESS=1..255]` (default 255). The other sketches stay on arduino-cli (`just flash <port> [sketch]`). `code_table.h` is generated:
+    [-DLED_PIN=N] [-DLED_BRIGHTNESS=1..255]` (default 255). `xmas_light_alexa` and `test_strips` are PlatformIO too; the legacy sketches stay on arduino-cli (`just flash <port> <sketch>`). `code_table.h` is generated:
     `python -m xmas_lights.blinkcode Arduino/calibrate_xmas_tree_binary/code_table.h 400`.
   - `calibrate_xmas_tree_colorCode/` — legacy static-camera blinker: each bulb shows its index as
     base-3 digits (hue red/green/blue), `ENCODER_DELAY_MS` (500 ms) per digit, preceded by
     one all-off frame. 400 bulbs (8 strips x 50) -> 6 digits; one cycle = 7 x 500 ms.
   - `xmas_light_alexa/` — production firmware (Sinric Pro / Alexa). Reads bulb positions
-    from `coordinates.h` (`const int8_t cartesian[NUM_LEDS][3]`). `credentials.h` is
-    gitignored.
+    from `coordinates.h` (`const int8_t cartesian[NUM_LEDS][3]`). PlatformIO (FastLED 3.10.3, SinricPro 3.5.2;
+    app at ~96% of the 1.25 MB partition): `just pio <port> xmas_light_alexa [-DLED_PIN=N]`.
+    `credentials.h` (`WIFI_SSID`, `WIFI_PASS`, `APP_KEY`, `APP_SECRET`, `LIGHT_ID`) is gitignored.
   - `test_strips/` — PlatformIO strip test: one 50-bulb block lit per second, color changes
     each pass; checks data pin, bulb count and fading. `just pio <port> test_strips [-DLED_PIN=N]
     [-DLED_COUNT=N]`. Override macros are `LED_PIN`/`LED_COUNT`, never `DATA_PIN`/`NUM_LEDS`:
