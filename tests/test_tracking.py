@@ -1,11 +1,13 @@
 import cv2
 import numpy as np
 import pytest
+from scipy.optimize import linear_sum_assignment
 
 from synth import make_scene, project, render_video
 from xmas_lights import CalibrationError
 from xmas_lights.blinkcode import SLOT_MS, WORD_SLOTS
-from xmas_lights.track_decode import _associate, _detect_blobs, detect_blobs, read_frames, scan_video
+from xmas_lights.track_decode import (MIN_NEIGHBORS, _associate, _detect_blobs, _local_motion, _sample, detect_blobs,
+                                     read_frames, scan_video)
 
 
 @pytest.fixture(scope="module")
@@ -126,6 +128,44 @@ def test_associate_ends_ambiguous_tracks():
     # a clearly better detection in one gate is not ambiguous
     pairs, ended = _associate(pred[2:], gates[2:], np.array([[50, 1.0], [50, -5]]))
     assert pairs == [(0, 0)] and ended == set()
+
+
+def test_kdtree_paths_match_dense_reference():
+    """_local_motion, _associate and _sample against the dense formulas they replaced, on clustered points."""
+    rng = np.random.default_rng(1)
+    for _ in range(30):
+        pos = rng.uniform(0, 60, (rng.integers(0, 80), 2)).round(1)  # rounding makes exact-radius ties
+        anchors = rng.uniform(0, 60, (rng.integers(0, 80), 2)).round(1)
+        disp = rng.normal(0, 2, (len(anchors), 2)).astype(rng.choice([np.float32, np.float64]))  # LK flow is float32
+        want = np.full((len(pos), 2), np.nan)
+        if len(pos) and len(anchors):
+            near = np.linalg.norm(pos[:, None] - anchors[None], axis=2) < 5
+            for i in np.flatnonzero(near.sum(1) >= MIN_NEIGHBORS):
+                want[i] = np.median(disp[near[i]], axis=0)
+        assert np.array_equal(_local_motion(pos, anchors, disp, 5.0), want, equal_nan=True)
+
+        gates = rng.choice([1.0, 2.0, 3.5], len(pos))
+        pairs, ended = _associate(pos, gates, anchors)
+        if not len(pos) or not len(anchors):
+            assert (pairs, ended) == ([], set())
+            continue
+        cost = np.linalg.norm(pos[:, None] - anchors[None], axis=2) / gates[:, None]
+        inside = cost <= 1
+        want_ended = set(np.flatnonzero(inside[:, inside.sum(0) >= 2].any(1)).tolist())
+        for i in np.flatnonzero(inside.sum(1) >= 2):
+            c = np.sort(cost[i][inside[i]])
+            if c[1] <= 1.2 * c[0]:
+                want_ended.add(int(i))
+        ok = inside.copy()
+        ok[list(want_ended)] = False
+        rows, cols = linear_sum_assignment(np.where(ok, cost, 1e6))
+        assert ended == want_ended
+        assert pairs == [(int(r), int(c)) for r, c in zip(rows, cols) if ok[r, c]]
+
+    gray = rng.integers(0, 256, (40, 50), dtype=np.uint8)
+    xy = np.array([[0, 0], [49.4, 39.6], [10.5, 20.5], [11.5, 3.2], [25, 0.4]])
+    want = [float(gray[max(round(y) - 2, 0):round(y) + 3, max(round(x) - 2, 0):round(x) + 3].max()) for x, y in xy]
+    assert _sample(gray, xy, 2).tolist() == want
 
 
 def test_reappearing_bulb_outside_coast_gate_stays_one_track(tmp_path):
