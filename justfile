@@ -34,6 +34,10 @@ calibrate video *flags:
 flash sketch="xmas_light_alexa":
     arduino-cli compile --upload -b {{fqbn}} -p {{port}} "Arduino/$1"
 
+# Build and upload a PlatformIO sketch from Arduino/; extra args are build flags, e.g. `just pio test_strips -DDATA_PIN=5`
+pio sketch *flags:
+    dir="Arduino/$1"; shift; PLATFORMIO_BUILD_FLAGS="$*" pio run -d "$dir" -t upload --upload-port {{port}}
+
 # All tests (the real-SfM one is slow, ~13 min); pass pytest args, e.g. `just test -m "not slow"`
 test *args:
     .env/bin/pytest -q "$@"

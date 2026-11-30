@@ -3,7 +3,9 @@
 
 #define NUM_LED_PER_STRIP 50
 
-#define DATA_PIN 13  // Ribeiros
+#ifndef DATA_PIN
+#define DATA_PIN 13  // Ribeiros; override with -DDATA_PIN=N
+#endif
 #define BRIGHTNESS  255  // range: 0-255
 
 // Green, not white: the all-ON preamble lights every bulb at once, and one

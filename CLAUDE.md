@@ -7,7 +7,9 @@ of every bulb, so the firmware can draw space-dependent patterns.
 
 - `Arduino/` — ESP32 (FastLED, WS2811) sketches.
   - `calibrate_xmas_tree_binary/` — moving-camera calibration blinker: green ON, `SLOT_MS`
-    100, 24-slot Manchester word per bulb. `code_table.h` is generated:
+    100, 24-slot Manchester word per bulb. PlatformIO project (`platformio.ini` with
+    `src_dir = .`, so `code_table.h` stays here); `just pio calibrate_xmas_tree_binary
+    [-DDATA_PIN=N]`. The other sketches stay on arduino-cli (`just flash`). `code_table.h` is generated:
     `python -m xmas_lights.blinkcode Arduino/calibrate_xmas_tree_binary/code_table.h 400`.
   - `calibrate_xmas_tree_colorCode/` — legacy static-camera blinker: each bulb shows its index as
     base-3 digits (hue red/green/blue), `ENCODER_DELAY_MS` (500 ms) per digit, preceded by
@@ -35,7 +37,7 @@ of every bulb, so the firmware can draw space-dependent patterns.
 
 ## Calibration pipeline
 
-1. Flash `calibrate_xmas_tree_binary`.
+1. Flash `calibrate_xmas_tree_binary` (`just pio calibrate_xmas_tree_binary`).
 2. Record one handheld walk-around video (guide in README).
 3. `xmas-calibrate VIDEO [--header PATH] [--force]`: track blobs and decode IDs -> keyframes
    -> pycolmap SfM -> triangulate bulbs -> orient/normalize, gap fill, quality gates ->

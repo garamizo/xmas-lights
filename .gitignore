@@ -12,3 +12,5 @@ build/
 *.pyc
 *.bak
 .worktrees/
+.pio/
+.superpowers/

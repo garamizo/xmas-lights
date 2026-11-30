@@ -6,13 +6,15 @@ position of every bulb, so the patterns can depend on space.
 ## Installation
 
 Needs Linux, Python 3, [just](https://github.com/casey/just) and, for flashing,
-[arduino-cli](https://arduino.github.io/arduino-cli/).
+[PlatformIO](https://platformio.org/) (calibration and test firmware, `just pio`) and
+[arduino-cli](https://arduino.github.io/arduino-cli/) (production firmware, `just flash`).
 
 ```
 git clone https://github.com/garamizo/xmas-lights.git
 cd xmas-lights
 just setup              # .env venv with the calibration library (editable) and dev/notebook extras
 just setup-arduino      # ESP32 core, FastLED and SinricPro for `just flash`
+uv tool install platformio  # `pio` for `just pio` (or put the VS Code extension's ~/.platformio/penv/bin/pio on PATH)
 just test -m "not slow" # quick check; plain `just test` adds the real-SfM test (~13 min)
 ```
 
@@ -21,14 +23,17 @@ it (or absolute).
 
 ## Usage
 
-1. `just flash calibrate_xmas_tree_binary` (green on, 100 ms slots, 24-slot word per bulb).
+1. `just pio calibrate_xmas_tree_binary` (green on, 100 ms slots, 24-slot word per bulb). A
+   PlatformIO project (`platformio.ini` in the sketch folder); build flags go after the sketch
+   name, e.g. `just pio calibrate_xmas_tree_binary -DDATA_PIN=5` (default pin 13).
 2. Record one walk-around video of the lit tree (guide below).
 3. `just calibrate video.mp4` (add `--force` to write the header despite failed gates).
 4. Get device info at the Sinric Pro website.
 5. Update the credentials file `Arduino/xmas_light_alexa/credentials.h` (gitignored).
 6. `just flash` (the production firmware, `Arduino/xmas_light_alexa`).
 
-Set the board's serial port with `just port=/dev/ttyUSB1 flash` (default `/dev/ttyUSB0`).
+Set the board's serial port with `just port=/dev/ttyUSB1 flash` (default `/dev/ttyUSB0`; same for
+`just pio`).
 
 `just calibrate` writes `<video-stem>_calib/` next to the video: `report.png`, `results.json`,
 `results.npz`, `coordinates_snippet.h`, `keyframes/`, `sfm/`. Check `report.png`. It replaces
