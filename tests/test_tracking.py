@@ -3,7 +3,7 @@ import numpy as np
 import pytest
 from scipy.optimize import linear_sum_assignment
 
-from synth import make_scene, project, render_video
+from synth import _add_dot, bulb_bgr, make_scene, project, render_video
 from xmas_lights import CalibrationError
 from xmas_lights.blinkcode import SLOT_MS, WORD_SLOTS
 from xmas_lights.track_decode import (MIN_NEIGHBORS, _associate, _detect_blobs, _local_motion, _sample, detect_blobs,
@@ -59,6 +59,27 @@ def test_read_frames_rejects_bad_timestamps(big_video, monkeypatch):
 def test_read_frames_missing_file(tmp_path):
     with pytest.raises(CalibrationError):
         list(read_frames(tmp_path / "nope.mp4"))
+
+
+@pytest.mark.parametrize("shape, amp, sigma", [
+    ((540, 960), 230, 1.5), ((1080, 1920), 150, 1.2), ((1080, 1920), 150, 2), ((1080, 1920), 100, 1.5),
+    ((1080, 1920), 1600, 3.5), ((1080, 1920), 2000, 4)])
+def test_bulb_bgr_ring_is_green(shape, amp, sigma):
+    """Every bulb shape the detector tests use has a green glow ring, like the sketch's CODE_COLOR on camera."""
+    h, w = shape
+    light = np.zeros(shape)
+    _add_dot(light, w / 2, h / 2, amp, sigma)
+    bgr = bulb_bgr(light, background=np.full(shape, 40.0))
+    assert bgr.shape == (h, w, 3) and bgr.dtype == np.uint8
+    a = min(h, w) / 1080
+    ys, xs = np.mgrid[:h, :w]
+    r = np.hypot(xs - w / 2, ys - h / 2)
+    ring = (r >= 3 * a) & (r <= 7 * a)
+    g, red = bgr[..., 1][ring].astype(float), bgr[..., 2][ring].astype(float)
+    assert g.mean() - red.mean() >= 25, g.mean() - red.mean()  # above the detector's COLOUR_MIN 20
+    assert bgr[h // 2, w // 2 + 40].tolist() == [40, 40, 40]
+    if shape == (540, 960):
+        assert bgr[h // 2, w // 2, 1] >= 200
 
 
 def test_detect_blobs_finds_dots():
@@ -176,7 +197,7 @@ def test_reappearing_bulb_outside_coast_gate_stays_one_track(tmp_path):
     for k in range(30):
         x = 100 if k < 10 else 106.5
         img = 230 * np.exp(-((xs - x) ** 2 + (ys - 100) ** 2) / (2 * 1.5 ** 2)) * (k not in (10, 11))
-        out.write(cv2.cvtColor(img.astype(np.uint8), cv2.COLOR_GRAY2BGR))
+        out.write(bulb_bgr(img))
     out.release()
     scan = scan_video(tmp_path / "v.mp4", tmp_path / "kf", n_keyframes=2)
     assert len(scan.tracks) == 1
