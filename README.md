@@ -31,8 +31,8 @@ it (or absolute).
 2. Record one walk-around video of the lit tree (guide below).
 3. `just calibrate video.mp4` (add `--force` to write the header despite failed gates).
 4. Get device info at the Sinric Pro website.
-5. Write `Arduino/xmas_light_alexa/credentials.h` (gitignored) with `#define`s for `WIFI_SSID`,
-   `WIFI_PASS`, `APP_KEY`, `APP_SECRET` and `LIGHT_ID`.
+5. Write `Arduino/xmas_light_alexa/credentials.h` (gitignored) with quoted-string `#define`s for
+   `WIFI_SSID`, `WIFI_PASS`, `APP_KEY`, `APP_SECRET` and `LIGHT_ID` (e.g. `#define WIFI_SSID "home"`).
 6. `just pio /dev/ttyUSB0 xmas_light_alexa` (the production firmware; `-DLED_PIN=N` works here too).
 
 The board's serial port is always the first argument of `just pio` and `just flash`; there is no
