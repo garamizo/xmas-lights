@@ -23,9 +23,10 @@ it (or absolute).
 
 ## Usage
 
+0. Check the hardware with `just pio test_strips` (see "Strip test" below).
 1. `just pio calibrate_xmas_tree_binary` (green on, 100 ms slots, 24-slot word per bulb). A
    PlatformIO project (`platformio.ini` in the sketch folder); build flags go after the sketch
-   name, e.g. `just pio calibrate_xmas_tree_binary -DDATA_PIN=5` (default pin 13).
+   name, e.g. `just pio calibrate_xmas_tree_binary -DLED_PIN=5` (default pin 13).
 2. Record one walk-around video of the lit tree (guide below).
 3. `just calibrate video.mp4` (add `--force` to write the header despite failed gates).
 4. Get device info at the Sinric Pro website.
@@ -47,6 +48,21 @@ To try the calibration without touching the header, call the CLI directly withou
 
 If you change the blink code, regenerate the firmware table:
 `.env/bin/python -m xmas_lights.blinkcode Arduino/calibrate_xmas_tree_binary/code_table.h 400`
+
+### Strip test
+
+`Arduino/test_strips` lights one 50-bulb block at a time for 1 s (all other bulbs off), then the
+next block; every pass through the blocks uses the next color (red, green, blue, white). Watch the
+serial log with `pio device monitor -d Arduino/test_strips` (`block 3: bulbs 150-199, red`).
+
+- Data pin: nothing lights on a wrong pin. Try another with `just pio test_strips -DLED_PIN=5`
+  (default 13); a pin that cannot drive LEDs (e.g. input-only GPIO 34-39) fails the build.
+- Bulb count: the firmware only walks the bulbs it is built for (default 400, 8 blocks), so
+  check it on the tree: block 0 starts at the first bulb, the last block ends at the last
+  physical bulb, and no bulb stays dark. If in doubt, rerun with `-DLED_COUNT=450`: block 8 must
+  light nothing.
+- Fading: in the white pass, the far end of a block should not turn yellow or dim. Only 50 bulbs
+  are lit at once, so this is not the calibration's all-on load.
 
 ### Synthetic video
 

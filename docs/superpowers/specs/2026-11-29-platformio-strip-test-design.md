@@ -39,18 +39,20 @@ Small change: short design.
   the same pinned pioarduino release URL as ~/inkboard (Arduino-ESP32 3.3.x). The cache holds
   only the RISC-V toolchain, so the first classic-ESP32 build downloads the Xtensa one. The
   `.ino` stays an `.ino`, so arduino-cli can still compile the folder.
-- Sketches guard `DATA_PIN` (default 13, the production pin) with `#ifndef`, and the test
-  firmware does the same for `NUM_LEDS` (default 400, `static_assert(NUM_LEDS > 0)`). The calibration firmware's `NUM_LEDS`
+- Sketches guard `LED_PIN` (default 13, the production pin) with `#ifndef`, and the test
+  firmware does the same for `LED_COUNT` (default 400, `static_assert(LED_COUNT > 0)`). The calibration firmware's `NUM_LEDS`
   stays in the generated `code_table.h`; to change it, regenerate the table.
+  (Not `DATA_PIN` / `NUM_LEDS`: build flags reach FastLED too, which uses `DATA_PIN` as a
+  template parameter and defines `NUM_LEDS` itself.)
 - `just pio sketch *flags`: `pio run -d Arduino/<sketch> -t upload --upload-port {{port}}`, extra
   args passed as build flags (`PLATFORMIO_BUILD_FLAGS`, which appends to `build_flags`; take
   `$1`, `shift`, then `$*`, in one shell line), e.g.
-  `just pio test_strips -DDATA_PIN=5 -DNUM_LEDS=450`.
+  `just pio test_strips -DLED_PIN=5 -DLED_COUNT=450`.
 - `.gitignore`: `.pio/` (PlatformIO build dir inside each sketch folder).
 - `Arduino/test_strips/test_strips.ino`: all bulbs off except block `b` (bulbs `50b..50b+49`),
   lit for 1 s at full brightness in the pass color; then the next block. After the last block,
   start again at block 0 with the next color. Colors cycle red, green, blue, white (white shows
-  voltage-drop fading best). A partial last block (`NUM_LEDS` not a multiple of 50) lights only
+  voltage-drop fading best). A partial last block (`LED_COUNT` not a multiple of 50) lights only
   the bulbs that exist. Each step prints `block 3: bulbs 150-199, red` on serial.
 - README calibration step 1 and CLAUDE.md layout: `just pio calibrate_xmas_tree_binary`, the new
   sketch, and the test-before-calibration step.
@@ -58,7 +60,7 @@ Small change: short design.
 ## Verification
 
 - `pio run` (compile only) of both sketches with default flags, and of the test firmware with
-  `-DDATA_PIN=5 -DNUM_LEDS=451` (partial last block).
+  `-DLED_PIN=5 -DLED_COUNT=451` (partial last block).
 - The `just pio` recipe with a stub `pio` first on `PATH` that echoes its args and env: zero
   and two flags give the right `-d`, port and `PLATFORMIO_BUILD_FLAGS`; a failing `pio` fails
   the recipe.
@@ -66,7 +68,7 @@ Small change: short design.
 - On the tree (user): flash `test_strips`, watch 8 blocks per color. The firmware only walks
   the configured range, so the check is physical: block 0 starts at the first bulb, the last
   block ends at the last physical bulb, and no bulb is never lit. If the count is in doubt,
-  rerun with `-DNUM_LEDS=450`: block 8 must light nothing.
+  rerun with `-DLED_COUNT=450`: block 8 must light nothing.
 
 ## Left to the builder
 

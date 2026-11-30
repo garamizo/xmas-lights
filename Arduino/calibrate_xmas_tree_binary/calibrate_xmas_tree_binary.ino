@@ -3,8 +3,8 @@
 
 #define NUM_LED_PER_STRIP 50
 
-#ifndef DATA_PIN
-#define DATA_PIN 13  // Ribeiros; override with -DDATA_PIN=N
+#ifndef LED_PIN
+#define LED_PIN 13  // Ribeiros; override with -DLED_PIN=N
 #endif
 #define BRIGHTNESS  255  // range: 0-255
 
@@ -15,7 +15,7 @@
 CRGB leds[NUM_LEDS];
 
 void setup() {
-  FastLED.addLeds<WS2811, DATA_PIN, RGB>(leds, NUM_LEDS).setCorrection( TypicalLEDStrip );
+  FastLED.addLeds<WS2811, LED_PIN, RGB>(leds, NUM_LEDS).setCorrection( TypicalLEDStrip );
   FastLED.setBrightness(BRIGHTNESS);
 }
 

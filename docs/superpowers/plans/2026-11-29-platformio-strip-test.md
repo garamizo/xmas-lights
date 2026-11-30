@@ -63,14 +63,14 @@ monitor_speed = 115200
 ```
 
 - [ ] **Step 2: Sketch pin guard.** Replace `#define DATA_PIN 13  // Ribeiros` with
-  `#ifndef DATA_PIN` / `#define DATA_PIN 13  // Ribeiros; override with -DDATA_PIN=N` / `#endif`.
+  `#ifndef DATA_PIN` / `#define DATA_PIN 13  // Ribeiros; override with -DLED_PIN=N` / `#endif`.
 
 - [ ] **Step 3: `.gitignore`** gets a `.pio/` line.
 
 - [ ] **Step 4: Recipe** (after `flash`):
 
 ```just
-# Build and upload a PlatformIO sketch from Arduino/; extra args are build flags, e.g. `just pio test_strips -DDATA_PIN=5`
+# Build and upload a PlatformIO sketch from Arduino/; extra args are build flags, e.g. `just pio test_strips -DLED_PIN=5`
 pio sketch *flags:
     dir="Arduino/$1"; shift; PLATFORMIO_BUILD_FLAGS="$*" pio run -d "$dir" -t upload --upload-port {{port}}
 ```
@@ -86,13 +86,13 @@ Then `git status --short` shows no `.pio` path.
 ```bash
 stub=$(mktemp -d); printf '#!/bin/sh\necho "FLAGS=[$PLATFORMIO_BUILD_FLAGS] ARGS=$*"\nexit ${STUB_RC:-0}\n' > $stub/pio; chmod +x $stub/pio
 PATH=$stub:$PATH just pio calibrate_xmas_tree_binary
-PATH=$stub:$PATH just port=/dev/ttyUSB1 pio test_strips -DDATA_PIN=5 -DNUM_LEDS=451
+PATH=$stub:$PATH just port=/dev/ttyUSB1 pio test_strips -DLED_PIN=5 -DLED_COUNT=451
 STUB_RC=3 PATH=$stub:$PATH just pio test_strips; echo "rc=$?"
 ```
 
 Expected, in order:
 `FLAGS=[] ARGS=run -d Arduino/calibrate_xmas_tree_binary -t upload --upload-port /dev/ttyUSB0`,
-`FLAGS=[-DDATA_PIN=5 -DNUM_LEDS=451] ARGS=run -d Arduino/test_strips -t upload --upload-port /dev/ttyUSB1`,
+`FLAGS=[-DLED_PIN=5 -DLED_COUNT=451] ARGS=run -d Arduino/test_strips -t upload --upload-port /dev/ttyUSB1`,
 then a just error and `rc` non-zero.
 
 - [ ] **Step 7: Docs.** README Installation: the requirements line adds
@@ -126,8 +126,8 @@ then a just error and `rc` non-zero.
 - [ ] **Step 3: Compile both configurations**
 
 Run: `pio run -d Arduino/test_strips`
-Then: `PLATFORMIO_BUILD_FLAGS="-DDATA_PIN=5 -DNUM_LEDS=451" pio run -d Arduino/test_strips`
-Expected: `SUCCESS` both times. Then `PLATFORMIO_BUILD_FLAGS="-DNUM_LEDS=0" pio run -d Arduino/test_strips`
+Then: `PLATFORMIO_BUILD_FLAGS="-DLED_PIN=5 -DLED_COUNT=451" pio run -d Arduino/test_strips`
+Expected: `SUCCESS` both times. Then `PLATFORMIO_BUILD_FLAGS="-DLED_COUNT=0" pio run -d Arduino/test_strips`
 fails on the `static_assert`.
 
 - [ ] **Step 4: Read-through of the loop for Review Focus items 2 and 3** (partial block only
@@ -137,8 +137,8 @@ fails on the `static_assert`.
   (`pio device monitor -d Arduino/test_strips`): each color pass lights 8 blocks; block 0 starts
   at the first bulb, the last ends at the last physical bulb, no bulb stays dark, white shows
   no yellowing at the far end of a block (50 bulbs lit, so this is not the calibration's all-on
-  load); if the count is in doubt rerun with `-DNUM_LEDS=450` and block 8
-  must light nothing. Other pins: `just pio test_strips -DDATA_PIN=N`. CLAUDE.md layout gets a
+  load); if the count is in doubt rerun with `-DLED_COUNT=450` and block 8
+  must light nothing. Other pins: `just pio test_strips -DLED_PIN=N`. CLAUDE.md layout gets a
   `test_strips/` entry (PlatformIO, block walker for pin/count/fade).
 
 - [ ] **Step 6: Python suite still passes**
