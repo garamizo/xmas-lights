@@ -6,7 +6,7 @@ from pathlib import Path
 
 import cv2
 import numpy as np
-from scipy.optimize import linear_sum_assignment, minimize_scalar
+from scipy.optimize import minimize_scalar
 from scipy.spatial import cKDTree
 
 from xmas_lights import CalibrationError
@@ -135,13 +135,34 @@ class _Live:
                      np.array(self.det[:n]), np.array(self.inten[:n], float))
 
 
+def _near_pairs(a, b, r):
+    """Pairs (i, j, |a_i - b_j|) with the distance within about r (scalar or per a); callers apply the exact test.
+
+    A k-d tree instead of the full |a| x |b| distance matrix: noisy videos have thousands of blobs per frame."""
+    if not len(a) or not len(b):
+        return np.zeros(0, int), np.zeros(0, int), np.zeros(0)
+    r = np.broadcast_to(np.asarray(r, float), len(a))
+    near = cKDTree(b).query_ball_point(a, r * (1 + 1e-9))  # widened: the tree's distance may round differently
+    i = np.repeat(np.arange(len(a)), [len(x) for x in near])
+    j = np.concatenate([np.zeros(0, int), *near]).astype(int)
+    return i, j, np.linalg.norm(a[i] - b[j], axis=1)
+
+
 def _local_motion(pos, anchors, disp, radius):
     """Median displacement of anchors within radius of each position; NaN where fewer than MIN_NEIGHBORS."""
     out = np.full((len(pos), 2), np.nan)
     if len(anchors) >= MIN_NEIGHBORS and len(pos):
-        near = np.linalg.norm(pos[:, None] - anchors[None], axis=2) < radius
-        for i in np.flatnonzero(near.sum(1) >= MIN_NEIGHBORS):
-            out[i] = np.median(disp[near[i]], axis=0)
+        i, j, d = _near_pairs(pos, anchors, radius)
+        i, j = i[d < radius], j[d < radius]
+        n = np.bincount(i, minlength=len(pos))
+        rows = np.flatnonzero(n >= MIN_NEIGHBORS)
+        keep = n[i] >= MIN_NEIGHBORS
+        i, j = i[keep], j[keep]
+        if len(rows):
+            # NaN-padded rows of neighbour displacements, one row per position; i is sorted
+            pad = np.full((len(pos), n.max(), 2), np.nan)
+            pad[i, np.arange(len(i)) - np.searchsorted(i, i)] = disp[j]
+            out[rows] = np.nanmedian(pad[rows], axis=1)
     return out
 
 
@@ -180,25 +201,28 @@ def _predict(live, prev_gray, gray, s, corners):
 
 def _associate(pred, gates, dets):
     """Return (pairs, ended track indices). Ambiguous associations end tracks instead of guessing."""
-    if not len(pred) or not len(dets):
-        return [], set()
-    cost = np.linalg.norm(pred[:, None] - dets[None], axis=2) / gates[:, None]
+    i, j, d = _near_pairs(pred, dets, gates)
+    cost = d / gates[i]
     inside = cost <= 1
-    ended = set(np.flatnonzero(inside[:, inside.sum(0) >= 2].any(1)))
-    for i in np.flatnonzero(inside.sum(1) >= 2):
-        c = np.sort(cost[i][inside[i]])
-        if c[1] <= 1.2 * c[0]:
-            ended.add(i)
-    ok = inside.copy()
-    ok[list(ended)] = False
-    rows, cols = linear_sum_assignment(np.where(ok, cost, 1e6))
-    return [(r, c) for r, c in zip(rows, cols) if ok[r, c]], ended
+    i, j, cost = i[inside], j[inside], cost[inside]
+    order = np.lexsort((cost, i))  # by track, cheapest detection first
+    i, j, cost = i[order], j[order], cost[order]
+    # a detection inside two gates ends both tracks
+    ended = set(i[np.bincount(j, minlength=len(dets))[j] >= 2].tolist())
+    first = np.diff(i, prepend=-1) != 0
+    # a track whose two best detections are near-equal ends
+    second = np.flatnonzero(~first & np.r_[False, first[:-1]])
+    ended |= set(i[second][cost[second] <= 1.2 * cost[second - 1]].tolist())
+    # no detection is left in two surviving gates, so the optimal assignment is each track's cheapest
+    return [(a, b) for a, b in zip(i[first].tolist(), j[first].tolist()) if a not in ended], ended
 
 
 def _sample(gray, xy, half):
-    x, y = int(round(xy[0])), int(round(xy[1]))
-    win = gray[max(y - half, 0):y + half + 1, max(x - half, 0):x + half + 1]
-    return float(win.max()) if win.size else np.nan
+    """Max of the (2 half + 1)^2 window around each xy (N, 2), clipped to the image; xy must lie in it."""
+    pad = cv2.copyMakeBorder(gray, half, half, half, half, cv2.BORDER_CONSTANT, value=0)  # 0 never wins a max
+    peak = cv2.dilate(pad, np.ones((2 * half + 1, 2 * half + 1), np.uint8))
+    x, y = (np.rint(xy).astype(int) + half).T
+    return peak[y, x].astype(float)
 
 
 def _duration_ms(path):
@@ -260,7 +284,7 @@ def scan_video(path, keyframe_dir: Path, n_keyframes: int = 250, seed: int = 0) 
         gates = np.array([(GATE_PX + GATE_GROWTH_PX * tr.coasted()) * s for tr in live])
         pairs, ended = _associate(pred, gates, dets)
         matched = dict(pairs)
-        survivors = []
+        survivors, det_of = [], []  # det_of: this frame's detection index of each live track, -1 if coasting
         for i, tr in enumerate(live):
             x, y = pred[i]
             if i in matched:
@@ -271,24 +295,31 @@ def scan_video(path, keyframe_dir: Path, n_keyframes: int = 250, seed: int = 0) 
             else:
                 tr.add(k, t, pred[i], False)
             survivors.append(tr)
+            det_of.append(matched.get(i, -1))
         used = set(matched.values())
         # a bulb back ON just outside a coasting gate would spawn a twin track and end both as ambiguous
         coast = [tr for tr in survivors if not tr.det[-1]]
         if coast:
             cxy = np.array([tr.xy[-1] for tr in coast])
             cgate = np.array([(GATE_PX + GATE_GROWTH_PX * tr.coasted()) * s for tr in coast])
-            used |= {j for j, d in enumerate(dets) if (np.linalg.norm(cxy - d, axis=1) < 2 * cgate).any()}
-        live = survivors + [_Live(k, t, d) for j, d in enumerate(dets) if j not in used]
+            ci, cj, cd = _near_pairs(cxy, dets, 2 * cgate)
+            used |= set(cj[cd < 2 * cgate[ci]].tolist())
+        new = [j for j in range(len(dets)) if j not in used]
+        live = survivors + [_Live(k, t, dets[j]) for j in new]
+        det_of = np.array(det_of + new, int)
 
         half = max(1, round(SAMPLE_HALF * s))
-        for tr in live:
-            v = _sample(gray, tr.xy[-1], half)
-            # a coasted window holding another track's detection would sample that bulb instead
-            if not tr.det[-1] and len(dets) and np.abs(dets - tr.xy[-1]).max(1).min() <= half + 0.5:
-                v = np.nan
-            # a merged blob is still used for position, but its intensity is an erasure
-            if tr.det[-1] and merged.any() and (dets[merged] == tr.xy[-1]).all(1).any():
-                v = np.nan
+        xy = np.array([tr.xy[-1] for tr in live]).reshape(-1, 2)
+        inten = _sample(gray, xy, half)
+        erased = np.zeros(len(live), bool)
+        # a merged blob is still used for position, but its intensity is an erasure
+        on = det_of >= 0
+        erased[on] = merged[det_of[on]]
+        # a coasted window holding another track's detection would sample that bulb instead
+        if len(dets) and (~on).any():
+            erased[~on] = cKDTree(dets).query(xy[~on], p=np.inf)[0] <= half + 0.5
+        inten[erased] = np.nan
+        for tr, v in zip(live, inten.tolist()):
             tr.inten.append(v)
         prev_gray = gray
 
