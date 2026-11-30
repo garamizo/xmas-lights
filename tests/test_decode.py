@@ -1,7 +1,9 @@
 import numpy as np
 import pytest
 
-from synth import DISTRACTOR, make_scene, project, render_video
+import cv2
+
+from synth import DISTRACTOR, _add_dot, bulb_bgr, make_scene, project, render_video
 from xmas_lights import CalibrationError
 from xmas_lights.blinkcode import SLOT_MS, WORD_SLOTS, encode
 from xmas_lights.track_decode import (
@@ -209,3 +211,64 @@ def test_decode_dense_scene_floor(dense_scan):
     wrong = [d.bulb_id for d, b in zip(out, labels) if b is not None and b != d.bulb_id]
     assert wrong == []
     assert len({d.bulb_id for d in out}) >= 0.75 * len(scene.points)
+
+
+def test_parked_overlap_never_decodes_wrong_id(tmp_path):
+    """Bulb A parks 2 px from bulb B for three words while dimming: a both-ON blob mixes their words
+    (and could form a parity-valid third ID); no accepted ID may be wrong. At 1.33 sigma apart the pair
+    looks like one brighter bulb, so its samples are not erased: decoding alone must reject the mix."""
+    A, B = 21, 42
+    assert bin(A ^ B).count("1") >= 3 and max(A, B) < 64  # several differing data bits
+    fps, w, h, sigma = 30, 960, 540, 1.5
+    offset = float(np.random.default_rng(3).uniform(0, WORD_MS))  # one shared phase, like the firmware
+    statics = {i + 1: (150 + 200 * (i % 4), 100 if i < 4 else 440) for i in range(8)}
+    park0, park1 = 3 * WORD_MS, 6 * WORD_MS
+    approach = (478 - 380) / 2 / fps * 1000  # 2 px/frame from x 380 to 2 px left of B
+    t_ms = np.arange(int(9 * WORD_MS * fps / 1000)) * 1000 / fps
+
+    def a_state(t):
+        if t < park0 - approach:
+            return 380.0, 230.0
+        if t < park0:
+            return 478 - (park0 - t) * fps / 1000 * 2, 230.0
+        if t < park1:
+            return 478.0, 230 - 110 * (t - park0) / (park1 - park0)  # dims 230 -> 120 while parked
+        return 478 + (t - park1) * fps / 1000 * 2, 120.0
+
+    def truth(t):
+        xa, _ = a_state(t)
+        return {**{i: np.array(p, float) for i, p in statics.items()}, A: np.array([xa, 270.0]), B: np.array([480.0, 270])}
+
+    def on(i, t):
+        return bool(encode(i)[int(np.floor((t - offset) / SLOT_MS)) % WORD_SLOTS])
+
+    out = cv2.VideoWriter(str(tmp_path / "v.mp4"), cv2.VideoWriter_fourcc(*"mp4v"), fps, (w, h))
+    for t in t_ms:
+        light = np.zeros((h, w), np.float32)
+        pos, (_, amp_a) = truth(t), a_state(t)
+        for i, p in pos.items():
+            if on(i, t) and p[0] < w - 4:
+                _add_dot(light, p[0], p[1], amp_a if i == A else 180 if i == B else 230, sigma)
+        out.write(bulb_bgr(light))
+    out.release()
+    scan = scan_video(tmp_path / "v.mp4", tmp_path / "kf", n_keyframes=2)
+    clock = fit_clock(scan.tracks)
+    word = WORD_SLOTS * clock.period_ms
+    starts = clock.t0_ms + word * np.arange(-20, 20)
+    assert ((starts >= park0) & (starts + word <= park1)).sum() >= 2  # the park holds two whole words
+    decoded = assign_ids(scan.tracks, clock, num_bulbs=64)
+
+    def parked_pair(t, xy):
+        return park0 <= t < park1 and np.linalg.norm(xy - [480, 270]) <= 4
+
+    for d in decoded:
+        assert d.bulb_id in set(statics) | {A, B}, d.bulb_id
+        tr = d.track
+        sel = tr.detected & (tr.t_ms >= d.t0_ms) & (tr.t_ms <= d.t1_ms)
+        hits = []
+        for t, xy in zip(tr.t_ms[sel], tr.xy[sel]):
+            pos = truth(t)
+            nearest = min(pos, key=lambda i: np.linalg.norm(pos[i] - xy))
+            hits.append(d.bulb_id in ({A, B} if parked_pair(t, xy) else {nearest}))
+        assert np.mean(hits) > 0.5, (d.bulb_id, np.mean(hits))
+    assert set(statics) <= {d.bulb_id for d in decoded}
