@@ -46,11 +46,14 @@ flash *args:
     }
     if [[ $# -eq 0 ]]; then usage; exit 0; fi
     if [[ -f "Arduino/${2-}/platformio.ini" ]]; then exec {{just_executable()}} pio "$@"; fi
-    if [[ $# -ne 2 || -z "${2-}" || ! -d "Arduino/$2" ]]; then
-      msg="no firmware '${2-}'"; [[ -n "${2-}" ]] || msg="missing firmware"
-      [[ $# -le 2 ]] || msg="legacy firmware '$2' takes no flags"
-      { echo "error: $msg"; usage; } >&2; exit 1
+    err() { { echo "error: $1"; usage; } >&2; exit 1; }
+    if [[ $# -eq 1 ]]; then
+      [[ -d "Arduino/$1" ]] && err "missing port (the port comes first)"
+      err "missing firmware"
     fi
+    [[ -n "$2" && -d "Arduino/$2" ]] || err "no firmware '$2'"
+    [[ $# -eq 2 ]] || err "legacy firmware '$2' takes no flags"
+    [[ -c "$1" ]] || err "no serial port '$1' (board unplugged? the port comes first)"
     arduino-cli compile --upload -b {{fqbn}} -p "$1" "Arduino/$2"
 
 # Build and upload a PlatformIO sketch: `just pio <port> <sketch> [-D flags]`; alone it lists ports, sketches and flags
