@@ -33,6 +33,7 @@ VALLEY = 0.75  # ...joined to the bulb without a real dip: cap tip 0.85, separat
 # white but the glow ring around it stays green; wall, lamps and screens are neutral or warm.
 RING_PX = (3, 7)
 COLOUR_MIN = 20  # mean G - mean R over the ring
+SATURATED = 250  # blurred G at the peak
 NEIGHBOR_PX = 80
 GATE_PX, GATE_GROWTH_PX = 6, 2  # gate radius, plus this per coasted frame
 MIN_NEIGHBORS = 1  # a track counts as its own neighbour: LK corners (background) suffer parallax
@@ -98,13 +99,11 @@ def _ring_green(bgr, xy, a):
     dy, dx, quad = _ring(a)
     x, y = np.rint(xy[:, 0]).astype(int)[:, None] + dx, np.rint(xy[:, 1]).astype(int)[:, None] + dy
     inside = (x >= 0) & (x < w) & (y >= 0) & (y < h)
-    px = bgr[np.clip(y, 0, h - 1), np.clip(x, 0, w - 1)].astype(float)
-    diff = px[..., 1] - px[..., 2]
-    quads = np.full((len(xy), 4), np.nan)
-    for q in range(4):
-        sel = inside & (quad == q)
-        n = sel.sum(1)
-        quads[:, q] = np.where(n > 0, np.where(sel, diff, 0).sum(1) / np.maximum(n, 1), np.nan)  # off-image: no vote
+    diff = np.subtract(bgr[..., 1], bgr[..., 2], dtype=np.int16)[np.clip(y, 0, h - 1), np.clip(x, 0, w - 1)]
+    onehot = (quad[:, None] == np.arange(4)).astype(float)  # diagonals (-1) in no quadrant
+    n = inside.astype(float) @ onehot
+    with np.errstate(invalid="ignore", divide="ignore"):
+        quads = np.where(inside, diff, 0).astype(float) @ onehot / n  # off-image pixels do not vote; none: NaN
     quads = np.sort(quads, 1)  # NaN last
     # the second-least green quadrant: one quadrant may be spoiled (a bright neutral neighbour clips G there)
     return np.where(np.isfinite(quads[:, 1]), quads[:, 1], quads[:, 0])
@@ -189,12 +188,20 @@ def _detect_blobs(bgr):
     # colour before suppression: a brighter neutral peak must not suppress a bulb and then vanish itself
     green = _ring_green(bgr, xy, a) if len(xy) else np.zeros(0)
     ok = green >= COLOUR_MIN
+    wide = np.zeros(len(xy), bool)
+    for k in (2, 4):  # a close-up bulb's white core can fill the ring: retry saturated peaks farther out
+        redo = ~ok & ~wide & (val >= SATURATED)
+        if redo.any():
+            green[redo] = _ring_green(bgr, xy[redo], k * a)
+            wide |= redo & (green >= COLOUR_MIN)
+            ok |= wide
     # brightness on gray: a bulb's core is white, a bulb-lit needle only green, so gray separates them more
     gb = cv2.GaussianBlur(cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY), (0, 0), max(0.5, a))
     ij = np.rint(xy).astype(int)
     bright = gb[ij[:, 1], ij[:, 0]].astype(float) if len(xy) else np.zeros(0)
-    if ok.any():
-        ok &= bright >= FLOOR_FRAC * np.percentile(bright[ok], FLOOR_PCTL)
+    if ok.any():  # white close-up cores pass on their own, but would lift the floor over the other bulbs
+        ref = ok & ~wide if (ok & ~wide).any() else ok
+        ok &= bright >= FLOOR_FRAC * np.percentile(bright[ref], FLOOR_PCTL)
     # the greenest peak wins: a neutral light beside a bulb borrows some of its glow, but less
     xy = _suppress(xy[ok], np.stack([np.round(green[ok], 6), val[ok]], 1), NMS_PX * a, g) if ok.any() else np.zeros((0, 2))
     xy = _refine(gb - _background(gb), xy, a)

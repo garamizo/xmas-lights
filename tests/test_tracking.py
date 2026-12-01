@@ -185,6 +185,19 @@ def test_detect_blobs_saturated_plateau():
     assert len(xy) == len(dots) and not merged.any(), (len(xy), len(dots), merged)
 
 
+@pytest.mark.parametrize("core_px", [4, 10, 14])
+def test_detect_blobs_close_up_white_core(core_px):
+    # a close, bright bulb: a saturated white core wider than the colour ring, green glow outside it
+    bgr = _frame([(500, 300, 600, 2), (1400, 300, 600, 2), (500, 800, 600, 2)])
+    ys, xs = np.mgrid[:1080, :1920]
+    r = np.hypot(xs - 960, ys - 540)
+    glow = 255 * np.exp(-np.maximum(r - core_px, 0) ** 2 / (2 * 5.0 ** 2))
+    bgr[..., 1] = np.maximum(bgr[..., 1], glow.astype(np.uint8))
+    bgr[r <= core_px] = 255
+    d_found, d_truth = _nearest(detect_blobs(bgr), [(960, 540), (500, 300), (1400, 300), (500, 800)])
+    assert d_truth.max() < 1, d_truth
+
+
 def test_detect_blobs_border():
     xy = detect_blobs(_frame([(3, 500, 230, 2), (1916, 1077, 230, 2)]))
     d_found, d_truth = _nearest(xy, [(3, 500), (1916, 1077)])
