@@ -185,6 +185,32 @@ def test_reappearing_bulb_outside_coast_gate_stays_one_track(tmp_path):
     assert not tr.detected[10:14].any() and tr.detected[14:].all()
 
 
+def test_coast_through_all_off_ignores_lamp_at_other_depth(tmp_path):
+    # Two bulbs 20 px apart move left 1 px/frame, OFF together in frames 20-26 (an all-OFF slot); a steady
+    # lamp 15 px below them (another depth) moves right. Following the lamp while coasting put bulb A's
+    # prediction next to bulb B when both came back ON, and A's track took over B.
+    out = cv2.VideoWriter(str(tmp_path / "v.mp4"), cv2.VideoWriter_fourcc(*"mp4v"), 30, (960, 540))
+    ys, xs = np.mgrid[:540, :960]
+
+    def where(k):  # (A, B, lamp) xy in frame k
+        return np.array([[300 - k, 200], [320 - k, 200], [280 + 0.85 * k, 215]])
+
+    for k in range(40):
+        img = np.zeros((540, 960, 3), np.uint8)
+        for n, (x, y) in enumerate(where(k)):
+            if n == 2 or not 20 <= k <= 26:
+                g = 230 * np.exp(-((xs - x) ** 2 + (ys - y) ** 2) / (2 * 2.5 ** 2))
+                img[..., 1] = np.maximum(img[..., 1], g.astype(np.uint8))
+        out.write(img)
+    out.release()
+    scan = scan_video(tmp_path / "v.mp4", tmp_path / "kf", n_keyframes=2)
+    for tr in scan.tracks:
+        det = zip(tr.frames[tr.detected], tr.xy[tr.detected])
+        who = {int(np.linalg.norm(where(k) - xy, axis=1).argmin()) for k, xy in det}
+        assert len(who) == 1, (tr.frames[tr.detected], who)
+    assert sum(tr.detected.sum() for tr in scan.tracks) == 2 * 33 + 40
+
+
 def match_tracks(scene, tracks):
     """Label each track with the bulb nearest its first detection (within 2 px), or -1."""
     labels = []
