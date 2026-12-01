@@ -37,6 +37,7 @@ GATE_PX, GATE_GROWTH_PX = 6, 2  # gate radius, plus this per coasted frame
 MIN_NEIGHBORS = 1  # a track counts as its own neighbour: LK corners (background) suffer parallax
 SAMPLE_HALF = 2  # 5x5 window
 MAX_COAST_MS = 3 * SLOT_MS
+MAX_ON_MS = 5 * SLOT_MS  # a bulb is never ON longer than 4 slots; a light seen longer is steady
 
 
 def read_frames(path: str | Path, max_side: int = 1080) -> Iterator[tuple[int, float, np.ndarray]]:
@@ -223,6 +224,8 @@ class _Live:
         self.add(k, t, xy, True)
 
     def add(self, k, t, xy, det):
+        if det and not (self.det and self.det[-1]):
+            self.on_since = t
         self.frames.append(k)
         self.t.append(t)
         self.xy.append(np.asarray(xy, float))
@@ -286,8 +289,11 @@ def _lk_flow(prev, gray, s, pts):
 def _predict(live, prev_gray, gray, s, corners):
     """Predicted track positions, and the LK corners in gray if LK ran (else None)."""
     pos = np.array([tr.xy[-1] for tr in live]).reshape(-1, 2)
-    # detections matched in both of the last two frames give local displacements
-    moved = [tr for tr in live if len(tr.det) >= 2 and tr.det[-1] and tr.det[-2]]
+    # detections matched in both of the last two frames give local displacements. Not steady lights (lamps,
+    # monitors): they sit at other depths, and in an all-OFF slot, as a coasting bulb's only anchors, they
+    # drift it onto a neighbouring bulb
+    moved = [tr for tr in live
+             if len(tr.det) >= 2 and tr.det[-1] and tr.det[-2] and tr.t[-1] - tr.on_since <= MAX_ON_MS]
     anchors = np.array([tr.xy[-1] for tr in moved]).reshape(-1, 2)
     disp = np.array([tr.xy[-1] - tr.xy[-2] for tr in moved]).reshape(-1, 2)
     motion = _local_motion(pos, anchors, disp, NEIGHBOR_PX * s)
