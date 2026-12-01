@@ -47,8 +47,8 @@ pio *args:
       echo "  (xmas_light_alexa needs Arduino/xmas_light_alexa/credentials.h)"
       echo "flags:"
       echo "  -DLED_PIN=N         data GPIO (default 13)"
-      echo "  -DLED_COUNT=N       bulb count, test_strips only (default 400; calibration uses code_table.h)"
-      echo "  -DLED_BRIGHTNESS=N  1-255, calibrate_xmas_tree_binary only (default 255)"
+      echo "  -DLED_COUNT=N       bulb count, test_strips and blink_patterns (default 400; calibration uses code_table.h)"
+      echo "  -DLED_BRIGHTNESS=N  1-255, calibrate_xmas_tree_binary and blink_patterns (default 255)"
     }
     if [[ $# -eq 0 ]]; then usage; exit 0; fi
     port="$1"; sketch="${2-}"; shift; shift || true
@@ -60,6 +60,12 @@ pio *args:
       { echo "error: $msg"; usage; } >&2; exit 1
     fi
     PLATFORMIO_BUILD_FLAGS="$*" pio run -d "Arduino/$sketch" -t upload --upload-port "$port"
+
+# Flash the calibration-free patterns (twinkle, rainbow, red/green, candy cane): `just blink <port> [-D flags]`
+blink port *flags:
+    #!/usr/bin/env bash
+    port="$1"; shift
+    exec {{just_executable()}} pio "$port" blink_patterns "$@"
 
 # All tests (the real-SfM one is slow, ~13 min); pass pytest args, e.g. `just test -m "not slow"`
 test *args:

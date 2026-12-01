@@ -66,6 +66,12 @@ serial log with `pio device monitor -d Arduino/test_strips` (`block 3: bulbs 150
 - Fading: in the white pass, the far end of a block should not turn yellow or dim. Only 50 bulbs
   are lit at once, so this is not the calibration's all-on load.
 
+### Lights without calibration
+
+Until the calibration is done, `just blink /dev/ttyUSB0` flashes `Arduino/blink_patterns`:
+twinkle, rainbow, red/green blink and a candy-cane chase, 30 s each, all following the bulb
+index only. Takes the same `-DLED_PIN`, `-DLED_COUNT` and `-DLED_BRIGHTNESS` flags as `just pio`.
+
 ### Synthetic video
 
 `just synth` renders a walk-around video of a blinking tree with known geometry
