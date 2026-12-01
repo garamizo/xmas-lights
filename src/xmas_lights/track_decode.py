@@ -234,7 +234,7 @@ class _Live:
 
     def add(self, k, t, xy, det):
         if det and (self.n_det is None or t - self.t_det >= MIN_OFF_MS):  # first detection or back from OFF
-            self.blinked, self.on_since = self.n_det is not None, t
+            self.on_since = t
         self.frames.append(k)
         self.t.append(t)
         self.xy.append(np.asarray(xy, float))
@@ -298,12 +298,12 @@ def _lk_flow(prev, gray, s, pts):
 def _predict(live, prev_gray, gray, s, corners):
     """Predicted track positions, and the LK corners in gray if LK ran (else None)."""
     pos = np.array([tr.xy[-1] for tr in live]).reshape(-1, 2)
-    # detections matched in both of the last two frames give local displacements, from lights seen to blink
-    # like a bulb. Not steady lights, nor lights seen only while the bulbs are OFF (a lamp, a monitor): they
-    # sit at other depths, and in an all-OFF slot, as a coasting bulb's only anchors, they drift it onto a
-    # neighbouring bulb
+    # detections matched in both of the last two frames give local displacements. Not steady lights (lamps,
+    # monitors): they sit at other depths, and in an all-OFF slot, as a coasting bulb's only anchors, they
+    # drift it onto a neighbouring bulb. Lights seen only in that slot still anchor: requiring a blink first
+    # disqualified too many young bulb tracks on a real video (tracks lasting a word 94 -> 64)
     moved = [tr for tr in live if len(tr.det) >= 2 and tr.det[-1] and tr.det[-2]
-             and tr.blinked and tr.t[-1] - tr.on_since <= MAX_ON_MS]
+             and tr.t[-1] - tr.on_since <= MAX_ON_MS]
     anchors = np.array([tr.xy[-1] for tr in moved]).reshape(-1, 2)
     disp = np.array([tr.xy[-1] - tr.xy[-2] for tr in moved]).reshape(-1, 2)
     motion = _local_motion(pos, anchors, disp, NEIGHBOR_PX * s)

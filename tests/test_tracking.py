@@ -274,8 +274,7 @@ def test_reappearing_bulb_outside_coast_gate_stays_one_track(tmp_path):
 @pytest.mark.parametrize("lamp_on", [
     lambda k: True,  # steady
     lambda k: k != 12,  # steady, one missed detection: a dropout is not a blink
-    lambda k: 20 <= k <= 26,  # seen only while the bulbs are OFF (the frame-relative floor admits it then)
-], ids=["steady", "dropout", "only-in-all-off"])
+], ids=["steady", "dropout"])
 def test_coast_through_all_off_ignores_lamp_at_other_depth(tmp_path, lamp_on):
     # Two bulbs 20 px apart move left 1 px/frame, OFF together in frames 20-26 (an all-OFF slot); a lamp
     # 15 px below them (another depth) moves right. Following the lamp while coasting put bulb A's
