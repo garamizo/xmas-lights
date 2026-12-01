@@ -16,15 +16,31 @@ log = logging.getLogger(__name__)
 
 # pixel values are for 1080p and scale with the shorter image side (areas with its square)
 TOPHAT_PX = 41
-MARGIN = 60  # gray levels above the local background
-MIN_AREA, MAX_AREA = 4, 800
+# bulb detection: local maxima of the lightly blurred green channel, then a colour test, then suppression
+PEAK_R_PX = 2  # local-maximum radius: small, so a brighter neutral peak can only hide a bulb closer than this
+PEAK_MARGIN = 40  # G levels above the top-hat background
+PEAK_FLOOR = 40  # G level, absolute minimum
+# Bulb-lit needles are green too: only brightness separates them, and gray more than G (a bulb's core is
+# white, a needle only green). Keep peaks that pass the colour test and whose blurred gray is within
+# FLOOR_FRAC of the frame's brightest such peaks (their FLOOR_PCTL percentile); per frame, so it needs no
+# history. Colour-passing peaks only: a bright lamp must not raise it. In an all-OFF slot it drops and
+# bulb-coloured steady light (a teal monitor) gets through; it never blinks, so it never decodes.
+FLOOR_FRAC, FLOOR_PCTL = 0.7, 99
+CENTROID_PX = 5  # sub-pixel position: weighted centroid of the core within this radius of the peak
+NMS_PX = 16  # one detection per bulb: a lit cap tip or split saturated plateau is a weaker peak nearby
+VALLEY = 0.75  # ...joined to the bulb without a real dip: cap tip 0.85, separate bulbs 6-12 px apart 0.4-0.6
+# The calibration sketch lights bulbs in CODE_COLOR CRGB(0, 255, 0): on camera the core saturates to
+# white but the glow ring around it stays green; wall, lamps and screens are neutral or warm.
+RING_PX = (3, 7)
+COLOUR_MIN = 20  # mean G - mean R over the ring
+SATURATED = 250  # blurred G at the peak
 NEIGHBOR_PX = 80
 GATE_PX, GATE_GROWTH_PX = 6, 2  # gate radius, plus this per coasted frame
 MIN_NEIGHBORS = 1  # a track counts as its own neighbour: LK corners (background) suffer parallax
 SAMPLE_HALF = 2  # 5x5 window
 MAX_COAST_MS = 3 * SLOT_MS
-MERGE_AREA, MERGE_AXIS, MERGE_SHAPE_MIN_AREA = 3.0, 1.6, 8  # two bulbs in one blob: sampled intensity mixes their words
-MERGE_K = 8  # area is compared with the median of this many nearest blobs: brightness varies across the tree
+MAX_ON_MS = 5 * SLOT_MS  # a bulb is never ON longer than 4 slots; a light seen longer is steady
+MIN_OFF_MS = 0.75 * SLOT_MS  # a shorter gap between detections is a dropout, not a blink
 
 
 def read_frames(path: str | Path, max_side: int = 1080) -> Iterator[tuple[int, float, np.ndarray]]:
@@ -57,39 +73,141 @@ def _background(gray):
     return cv2.morphologyEx(gray, cv2.MORPH_OPEN, np.ones((k, k), np.uint8))
 
 
-def detect_blobs(gray: np.ndarray) -> np.ndarray:
-    return _detect_blobs(gray)[0]
+def detect_blobs(bgr: np.ndarray) -> np.ndarray:
+    return _detect_blobs(bgr)[0]
 
 
-def _detect_blobs(gray):
-    """Blob centroids (K, 2) and merged flags (K,): area > MERGE_AREA x median of the MERGE_K nearest blobs,
-    or axis ratio > MERGE_AXIS."""
-    a = min(gray.shape) / 1080
-    top = gray - _background(gray)  # top-hat; opening <= gray, so no underflow
-    n, lab, stats, _ = cv2.connectedComponentsWithStats((top > MARGIN).astype(np.uint8))
-    area = stats[1:, cv2.CC_STAT_AREA]
-    keep = 1 + np.flatnonzero((area >= max(1, MIN_AREA * a * a)) & (area <= MAX_AREA * a * a))
-    ys, xs = np.nonzero(lab)
-    lab, wt = lab[ys, xs], top[ys, xs].astype(float)  # background-subtracted centroid
-    sw = np.bincount(lab, wt, n)[keep]
-    xy = np.stack([np.bincount(lab, wt * xs, n)[keep] / sw, np.bincount(lab, wt * ys, n)[keep] / sw], 1)
-    # unweighted second moments of the blob pixels give its axis ratio
-    m = np.bincount(lab, minlength=n)[keep].astype(float)
-    mx, my = np.bincount(lab, xs, n)[keep] / m, np.bincount(lab, ys, n)[keep] / m
-    cxx = np.bincount(lab, xs * xs.astype(float), n)[keep] / m - mx * mx
-    cyy = np.bincount(lab, ys * ys.astype(float), n)[keep] / m - my * my
-    cxy = np.bincount(lab, xs * ys.astype(float), n)[keep] / m - mx * my
-    root = np.sqrt(((cxx - cyy) / 2) ** 2 + cxy ** 2)
-    lmax, lmin = (cxx + cyy) / 2 + root, (cxx + cyy) / 2 - root
-    ratio = np.sqrt(lmax / np.maximum(lmin, 1e-9))
-    # a few pixels cannot show a shape: their minor-axis variance is ~0 and the ratio explodes
-    shaped = m >= MERGE_SHAPE_MIN_AREA * a * a
-    merged = shaped & (ratio > MERGE_AXIS)
-    if len(m) > 1:
-        k = min(MERGE_K, len(m) - 1)
-        near = cKDTree(xy).query(xy, k + 1)[1][:, 1:]  # column 0 is the blob itself
-        merged |= m > MERGE_AREA * np.median(m[near], axis=1)
-    return xy, merged
+def _ring(a):
+    """Ring offsets (dy, dx) and their quadrant 0..3 (diagonal boundaries: same quadrants in portrait)."""
+    lo, hi = RING_PX[0] * a, RING_PX[1] * a
+    n = int(np.ceil(hi))
+    dy, dx = np.mgrid[-n:n + 1, -n:n + 1]
+    r = np.hypot(dx, dy)
+    keep = (r >= lo) & (r <= hi)
+    dy, dx = dy[keep], dx[keep]
+    quad = np.where(np.abs(dx) > np.abs(dy), np.where(dx > 0, 0, 2), np.where(dy > 0, 1, 3))
+    quad[np.abs(dx) == np.abs(dy)] = -1  # diagonals belong to no quadrant, so transposing keeps quadrants whole
+    return dy, dx, quad
+
+
+def _ring_green(bgr, xy, a):
+    """Second-least mean G - R over the four ring quadrants around each (x, y), counting pixels in the image.
+
+    A bulb glows green all around; a neutral peak with a bulb on one side is green on that side only.
+    G - R ignores neutral light behind the glow (a lit wall adds to both)."""
+    h, w = bgr.shape[:2]
+    dy, dx, quad = _ring(a)
+    x, y = np.rint(xy[:, 0]).astype(int)[:, None] + dx, np.rint(xy[:, 1]).astype(int)[:, None] + dy
+    inside = (x >= 0) & (x < w) & (y >= 0) & (y < h)
+    diff = np.subtract(bgr[..., 1], bgr[..., 2], dtype=np.int16)[np.clip(y, 0, h - 1), np.clip(x, 0, w - 1)]
+    diff = np.where(inside, diff, 0)  # off-image pixels do not vote
+    # sums per quadrant, not a matrix product: BLAS threads would compete with OpenCV's for the whole scan
+    s = np.stack([diff[:, quad == q].sum(1) for q in range(4)], 1)  # diagonals (-1) in no quadrant
+    n = np.stack([inside[:, quad == q].sum(1) for q in range(4)], 1)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        quads = s / n  # no pixel in the image: NaN
+    quads = np.sort(quads, 1)  # NaN last
+    # the second-least green quadrant: one quadrant may be spoiled (a bright neutral neighbour clips G there)
+    return np.where(np.isfinite(quads[:, 1]), quads[:, 1], quads[:, 0])
+
+
+def _same_object(g, p, q):
+    """No real dip between two peaks: the line between them stays above VALLEY x the weaker one.
+    A lit cap tip joins its bulb through the diffuser glow; two separate bulbs have a darker gap."""
+    n = int(np.ceil(np.hypot(*(q - p)))) + 1
+    x, y = np.rint(np.linspace(p, q, n)).astype(int).T
+    line = g[y, x].astype(float)
+    return line.min() >= VALLEY * min(line[0], line[-1])
+
+
+def _suppress(xy, key, radius, g):
+    """Highest key first; drop a peak that is the same object as a kept one within radius (_same_object).
+    Equal-key peaks of one object become one detection at their mean, so the result does not depend on
+    scan order. key: (K, 2) sort columns, most significant first."""
+    tree, kept, out = cKDTree(xy), np.zeros(len(xy), bool), []
+    levels, inv = np.unique(key, axis=0, return_inverse=True)
+    inv = inv.ravel()
+    same = lambda i, k: _same_object(g, xy[i], xy[k])
+    for lv in range(len(levels) - 1, -1, -1):
+        level = np.flatnonzero(inv == lv)
+        level = [i for i in level if not any(kept[k] and same(i, k) for k in tree.query_ball_point(xy[i], radius))]
+        while level:  # clusters of equal peaks of one object
+            group, todo = {level[0]}, [level[0]]
+            while todo:
+                j = todo.pop()
+                for k in tree.query_ball_point(xy[j], radius):
+                    if k in level and k not in group and same(j, k):
+                        group.add(k)
+                        todo.append(k)
+            out.append(xy[sorted(group)].mean(0))
+            kept[list(group)] = True
+            level = [i for i in level if i not in group]
+    return np.array(out).reshape(-1, 2)
+
+
+def _refine(top, xy, a):
+    """Sub-pixel positions: the top-hat-weighted centroid of each peak's core (pixels connected to it with
+    top-hat >= half its own) within CENTROID_PX of the estimate, re-centred three times so the window does
+    not pull it to the peak pixel. Pixels brighter than the peak belong to a brighter neighbour: no weight."""
+    h, w = top.shape
+    half = max(1, round(NMS_PX * a))
+    rc = max(2.0, CENTROID_PX * a)
+    fine = np.array(xy, float).reshape(-1, 2)
+    for i, (x, y) in enumerate(np.rint(xy).astype(int)):
+        y0, x0 = max(y - half, 0), max(x - half, 0)
+        win = top[y0:min(y + half + 1, h), x0:min(x + half + 1, w)]
+        thr = max(1, int(top[y, x]) / 2)
+        n, lab = cv2.connectedComponents((win >= thr).astype(np.uint8))
+        c = lab[y - y0, x - x0]
+        if c == 0:
+            continue
+        ys, xs = np.nonzero(lab == c)
+        v = win[ys, xs].astype(float)
+        wt_all = np.where(v <= int(top[y, x]), v - thr + 1, 0)
+        for _ in range(3):
+            near = np.hypot(xs + x0 - fine[i, 0], ys + y0 - fine[i, 1]) <= rc
+            wt = wt_all[near]
+            fine[i] = (wt @ (xs[near] + x0)) / wt.sum(), (wt @ (ys[near] + y0)) / wt.sum()
+    return fine
+
+
+def _detect_blobs(bgr):
+    """Bulb centroids (K, 2) and merged flags (K,) from a BGR frame. Merged is always False for now: real
+    single-bulb cores are elongated and uneven, so no single-frame shape rule told overlapping bulbs apart
+    without flagging good ones; decoding's single-ID check and triangulation's ambiguity check guard
+    against mixed words instead."""
+    h, w = bgr.shape[:2]
+    a = min(h, w) / 1080
+    # the bulbs' own channel: a dim bulb beside a brighter neutral light is still a maximum in G, not in gray
+    g = cv2.GaussianBlur(np.ascontiguousarray(bgr[..., 1]), (0, 0), max(0.5, a))  # a split saturated plateau has several
+    top = g - _background(g)  # top-hat; opening <= g, so no underflow
+    r = max(1, round(PEAK_R_PX * a))
+    cand = (g == cv2.dilate(g, np.ones((2 * r + 1, 2 * r + 1), np.uint8))) & (top >= PEAK_MARGIN) & (g >= PEAK_FLOOR)
+    n, lab, _, cen = cv2.connectedComponentsWithStats(cand.astype(np.uint8))
+    xy, val = cen[1:], np.zeros(n)
+    val[lab[cand]] = g[cand]  # a component of local maxima is a plateau: one value
+    val = val[1:]
+    # colour before suppression: a brighter neutral peak must not suppress a bulb and then vanish itself
+    green = _ring_green(bgr, xy, a) if len(xy) else np.zeros(0)
+    ok = green >= COLOUR_MIN
+    wide = np.zeros(len(xy), bool)
+    for k in (2, 4):  # a close-up bulb's white core can fill the ring: retry saturated peaks farther out
+        redo = ~ok & ~wide & (val >= SATURATED)
+        if redo.any():
+            green[redo] = _ring_green(bgr, xy[redo], k * a)
+            wide |= redo & (green >= COLOUR_MIN)
+            ok |= wide
+    # brightness on gray: a bulb's core is white, a bulb-lit needle only green, so gray separates them more
+    gb = cv2.GaussianBlur(cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY), (0, 0), max(0.5, a))
+    ij = np.rint(xy).astype(int)
+    bright = gb[ij[:, 1], ij[:, 0]].astype(float) if len(xy) else np.zeros(0)
+    if ok.any():  # white close-up cores pass on their own, but would lift the floor over the other bulbs
+        ref = ok & ~wide if (ok & ~wide).any() else ok
+        ok &= bright >= FLOOR_FRAC * np.percentile(bright[ref], FLOOR_PCTL)
+    # the greenest peak wins: a neutral light beside a bulb borrows some of its glow, but less
+    xy = _suppress(xy[ok], np.stack([np.round(green[ok], 6), val[ok]], 1), NMS_PX * a, g) if ok.any() else np.zeros((0, 2))
+    xy = _refine(gb - _background(gb), xy, a)
+    return xy, np.zeros(len(xy), bool)
 
 
 @dataclass
@@ -117,6 +235,8 @@ class _Live:
         self.add(k, t, xy, True)
 
     def add(self, k, t, xy, det):
+        if det and (self.n_det is None or t - self.t_det >= MIN_OFF_MS):  # first detection or back from OFF
+            self.on_since = t
         self.frames.append(k)
         self.t.append(t)
         self.xy.append(np.asarray(xy, float))
@@ -180,8 +300,12 @@ def _lk_flow(prev, gray, s, pts):
 def _predict(live, prev_gray, gray, s, corners):
     """Predicted track positions, and the LK corners in gray if LK ran (else None)."""
     pos = np.array([tr.xy[-1] for tr in live]).reshape(-1, 2)
-    # detections matched in both of the last two frames give local displacements
-    moved = [tr for tr in live if len(tr.det) >= 2 and tr.det[-1] and tr.det[-2]]
+    # detections matched in both of the last two frames give local displacements. Not steady lights (lamps,
+    # monitors): they sit at other depths, and in an all-OFF slot, as a coasting bulb's only anchors, they
+    # drift it onto a neighbouring bulb. Lights seen only in that slot still anchor: requiring a blink first
+    # disqualified too many young bulb tracks on a real video (tracks lasting a word 94 -> 64)
+    moved = [tr for tr in live if len(tr.det) >= 2 and tr.det[-1] and tr.det[-2]
+             and tr.t[-1] - tr.on_since <= MAX_ON_MS]
     anchors = np.array([tr.xy[-1] for tr in moved]).reshape(-1, 2)
     disp = np.array([tr.xy[-1] - tr.xy[-2] for tr in moved]).reshape(-1, 2)
     motion = _local_motion(pos, anchors, disp, NEIGHBOR_PX * s)
@@ -278,7 +402,7 @@ def scan_video(path, keyframe_dir: Path, n_keyframes: int = 250, seed: int = 0) 
         if best is None or sharp > best[0]:
             best = (sharp, k, t, bgr.copy())
 
-        dets, merged = _detect_blobs(gray)
+        dets, merged = _detect_blobs(bgr)
         n_det, n_merged = n_det + len(dets), n_merged + merged.sum()
         pred, corners = _predict(live, prev_gray, gray, s, corners)
         gates = np.array([(GATE_PX + GATE_GROWTH_PX * tr.coasted()) * s for tr in live])

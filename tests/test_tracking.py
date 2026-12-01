@@ -3,7 +3,7 @@ import numpy as np
 import pytest
 from scipy.optimize import linear_sum_assignment
 
-from synth import make_scene, project, render_video
+from synth import _add_dot, bulb_bgr, make_scene, project, render_video
 from xmas_lights import CalibrationError
 from xmas_lights.blinkcode import SLOT_MS, WORD_SLOTS
 from xmas_lights.track_decode import (MIN_NEIGHBORS, _associate, _detect_blobs, _local_motion, _sample, detect_blobs,
@@ -61,31 +61,62 @@ def test_read_frames_missing_file(tmp_path):
         list(read_frames(tmp_path / "nope.mp4"))
 
 
+@pytest.mark.parametrize("shape, amp, sigma", [
+    ((540, 960), 230, 1.5), ((1080, 1920), 150, 1.2), ((1080, 1920), 150, 2), ((1080, 1920), 100, 1.5),
+    ((1080, 1920), 1600, 3.5), ((1080, 1920), 2000, 4)])
+def test_bulb_bgr_ring_is_green(shape, amp, sigma):
+    """Every bulb shape the detector tests use has a green glow ring, like the sketch's CODE_COLOR on camera."""
+    h, w = shape
+    light = np.zeros(shape)
+    _add_dot(light, w / 2, h / 2, amp, sigma)
+    bgr = bulb_bgr(light, background=np.full(shape, 40.0))
+    assert bgr.shape == (h, w, 3) and bgr.dtype == np.uint8
+    a = min(h, w) / 1080
+    ys, xs = np.mgrid[:h, :w]
+    r = np.hypot(xs - w / 2, ys - h / 2)
+    ring = (r >= 3 * a) & (r <= 7 * a)
+    g, red = bgr[..., 1][ring].astype(float), bgr[..., 2][ring].astype(float)
+    assert g.mean() - red.mean() >= 25, g.mean() - red.mean()  # above the detector's COLOUR_MIN 20
+    assert bgr[h // 2, w // 2 + 40].tolist() == [40, 40, 40]
+    if shape == (540, 960):
+        assert bgr[h // 2, w // 2, 1] >= 200
+
+
+def _frame(dots, shape=(1080, 1920), background=None, neutral=()):
+    """BGR frame of green bulbs [(x, y, amp, sigma)] plus neutral (all-channel) dots, over a gray background."""
+    light = np.zeros(shape)
+    for x, y, amp, sigma in dots:
+        _add_dot(light, x, y, amp, sigma)
+    bg = np.zeros(shape) if background is None else background.astype(float)
+    for x, y, amp, sigma in neutral:
+        _add_dot(bg, x, y, amp, sigma)
+    return bulb_bgr(light, bg)
+
+
+def _nearest(found, truth):
+    d = np.linalg.norm(np.asarray(found)[:, None] - np.asarray(truth, float)[None], axis=2)
+    return d.min(1), d.min(0)
+
+
 def test_detect_blobs_finds_dots():
     rng = np.random.default_rng(0)
-    img = rng.normal(50, 5, (1080, 1920))
     truth = np.stack([rng.uniform(50, 1870, 20), rng.uniform(50, 1030, 20)], 1)
-    truth = truth[np.argsort(truth[:, 0])]
-    ys, xs = np.mgrid[:1080, :1920]
-    for x, y in truth:
-        img += 150 * np.exp(-((xs - x) ** 2 + (ys - y) ** 2) / (2 * 2.0 ** 2))
-    gray = np.clip(img, 0, 255).astype(np.uint8)
-    found = detect_blobs(gray)
+    bgr = _frame([(x, y, 150, 2.0) for x, y in truth], background=rng.normal(50, 5, (1080, 1920)))
+    found = detect_blobs(bgr)
     assert found.shape == (20, 2)
-    d = np.linalg.norm(found[:, None] - truth[None], axis=2)
-    assert d.min(1).max() < 1 and d.min(0).max() < 1
-    assert detect_blobs(np.full((1080, 1920), 80, np.uint8)).shape == (0, 2)
+    d_found, d_truth = _nearest(found, truth)
+    assert d_found.max() < 1 and d_truth.max() < 1
+    assert detect_blobs(np.full((1080, 1920, 3), 80, np.uint8)).shape == (0, 2)
 
 
 def test_detect_blobs_same_in_portrait():
     rng = np.random.default_rng(1)
-    img = np.zeros((1080, 1920))
-    ys, xs = np.mgrid[:1080, :1920]
-    for x, y in np.stack([rng.uniform(50, 1870, 30), rng.uniform(50, 1030, 30)], 1):
-        img += 150 * np.exp(-((xs - x) ** 2 + (ys - y) ** 2) / (2 * 1.2 ** 2))
-    land = np.clip(img, 0, 255).astype(np.uint8)
-    a, b = detect_blobs(land), detect_blobs(np.ascontiguousarray(land.T))
-    assert len(a) == len(b) > 0
+    xy = np.stack([rng.uniform(50, 1870, 60), rng.uniform(50, 1030, 60)], 1)
+    xy = xy[np.linalg.norm(xy - [505, 505], axis=1) > 60][:30]  # random dots away from the equal pair
+    pair = [(500, 510), (510, 500)]  # equal brightness, 14 px apart: inside NMS_PX, but two bulbs
+    land = _frame([(x, y, 150, 1.2) for x, y in xy] + [(x, y, 150, 1.2) for x, y in pair])
+    a, b = detect_blobs(land), detect_blobs(np.ascontiguousarray(land.transpose(1, 0, 2)))
+    assert len(a) == len(b) == 32
     assert np.abs(np.sort(a, 0) - np.sort(b[:, ::-1], 0)).max() < 1e-6
 
 
@@ -93,29 +124,84 @@ def test_detect_blobs_brightness_spread_not_merged():
     rng = np.random.default_rng(0)
     gx, gy = np.meshgrid(np.arange(20), np.arange(10))
     truth = np.stack([100 + 85 * gx.ravel(), 100 + 90 * gy.ravel()], 1) + rng.uniform(-20, 20, (200, 2))
-    amp = 100 * 16 ** rng.uniform(0, 1, 200)  # 16x brightness spread; bright bulbs saturate and bloom
+    # 9x brightness spread; bright bulbs saturate and bloom. The dimmest stay above the frame-relative
+    # floor (FLOOR_FRAC of the brightest green peaks): dimmer bulbs are indistinguishable from bulb-lit needles
+    amp = 180 * 9 ** rng.uniform(0, 1, 200)
     sigma = 1.5 + 2 * truth[:, 0] / 1920  # 1.5-3.5: focus and distance vary across the frame
-    img = np.zeros((1080, 1920))
-    ys, xs = np.mgrid[:1080, :1920]
-    for (x, y), a, s in zip(truth, amp, sigma):
-        win = slice(int(y) - 20, int(y) + 21), slice(int(x) - 20, int(x) + 21)
-        img[win] += a * np.exp(-((xs[win] - x) ** 2 + (ys[win] - y) ** 2) / (2 * s * s))
-    xy, merged = _detect_blobs(np.clip(img, 0, 255).astype(np.uint8))
-    assert len(xy) == 200 and merged.mean() < 0.02, merged.mean()
+    xy, merged = _detect_blobs(_frame([(x, y, a, s) for (x, y), a, s in zip(truth, amp, sigma)]))
+    assert len(xy) == 200 and merged.mean() < 0.02, (len(xy), merged.mean())
 
 
-def test_detect_blobs_flags_merged():
+def test_detect_blobs_rejects_dim_green_specks_beside_bright_bulbs():
+    """Needles lit by the bulbs are green too; on a real video only brightness separates them (bulbs >= 184
+    blurred G, needle peaks mostly 97-120): dim specks are rejected when bright bulbs are in the frame."""
+    rng = np.random.default_rng(4)
+    bulbs = [(x, y, 230, 2) for x, y in zip(rng.uniform(100, 1800, 30), rng.uniform(100, 980, 30))]
+    # amp 120: blurred G ~115, top-hat ~115, ring green ~31 -- like the real needle peaks, and green
+    specks = [(x, y, 120, 1.2) for x, y in zip(rng.uniform(100, 1800, 200), rng.uniform(100, 980, 200))]
+    specks = [p for p in specks if min(np.hypot(p[0] - b[0], p[1] - b[1]) for b in bulbs) > 30]
+    found = detect_blobs(_frame(bulbs + specks))
+    d_found, d_truth = _nearest(found, [(x, y) for x, y, _, _ in bulbs])
+    assert len(found) == 30 and d_truth.max() < 1, (len(found), len(specks))
+
+
+def test_detect_blobs_bright_lamp_does_not_raise_floor():
+    """The floor follows the brightest GREEN peaks: a bright neutral lamp must not hide dimmer bulbs."""
+    rng = np.random.default_rng(5)
+    bulbs = [(x, y, 160, 2) for x, y in zip(rng.uniform(100, 1800, 20), rng.uniform(100, 980, 20))]
+    lamps = [(960, 540, 3000, 12)]  # a large saturated neutral light
+    bulbs = [b for b in bulbs if np.hypot(b[0] - 960, b[1] - 540) > 80]
+    found = detect_blobs(_frame(bulbs, neutral=lamps))
+    d_found, d_truth = _nearest(found, [(x, y) for x, y, _, _ in bulbs])
+    assert len(found) == len(bulbs) and d_truth.max() < 1, (len(found), len(bulbs))
+
+
+def test_detect_blobs_colour():
+    green = [(800, 400, 230, 2), (1212, 600, 180, 2), (1506, 600, 180, 2)]  # above the frame-relative floor
+    neutral = [(400, 400, 230, 2), (1200, 600, 230, 2), (1500, 600, 230, 2)]
+    found = detect_blobs(_frame(green, neutral=neutral))
+    d_found, d_truth = _nearest(found, [(x, y) for x, y, _, _ in green])
+    assert len(found) == 3 and d_truth.max() < 2, found
+
+
+def test_detect_blobs_cap_tip_single():
+    xy, merged = _detect_blobs(_frame([(800, 400, 230, 2), (809, 400, 90, 2)]))
+    assert len(xy) == 1 and np.linalg.norm(xy[0] - [800, 400]) < 1 and not merged[0], (xy, merged)
+
+
+def test_detect_blobs_warm_white_balance():
+    rng = np.random.default_rng(0)
+    truth = np.stack([rng.uniform(50, 1870, 20), rng.uniform(50, 1030, 20)], 1)
+    bgr = _frame([(x, y, 150, 2.0) for x, y in truth], background=rng.normal(50, 5, (1080, 1920)))
+    bgr[..., 2] = np.clip(bgr[..., 2] * 1.3, 0, 255).astype(np.uint8)
+    assert len(detect_blobs(bgr)) == 20
+
+
+def test_detect_blobs_saturated_plateau():
+    rng = np.random.default_rng(2)
+    normal = [(x, y, 230, 2) for x, y in zip(rng.uniform(100, 1800, 10), rng.uniform(100, 980, 10))]
+    dots = [(960, 540, 2000, 4)] + [d for d in normal if np.hypot(d[0] - 960, d[1] - 540) > 80]
+    xy, merged = _detect_blobs(_frame(dots))
+    assert len(xy) == len(dots) and not merged.any(), (len(xy), len(dots), merged)
+
+
+@pytest.mark.parametrize("core_px", [4, 10, 14])
+def test_detect_blobs_close_up_white_core(core_px):
+    # a close, bright bulb: a saturated white core wider than the colour ring, green glow outside it
+    bgr = _frame([(500, 300, 600, 2), (1400, 300, 600, 2), (500, 800, 600, 2)])
     ys, xs = np.mgrid[:1080, :1920]
-    dot = lambda x, y: 230 * np.exp(-((xs - x) ** 2 + (ys - y) ** 2) / (2 * 2.0 ** 2))
-    gray = np.clip(dot(500, 300) + dot(900, 500) + dot(905, 500) + dot(1300, 700), 0, 255).astype(np.uint8)
-    xy, merged = _detect_blobs(gray)
-    assert len(xy) == 3 and merged.tolist() == [False, True, False]  # sorted by label: row-major order
-    # small thresholded blobs (a 4x1 line, a 5 px 3+2 shape) have no measurable shape and are not merged
-    small = np.zeros((1080, 1920), np.uint8)
-    small[100, 100:104] = 200
-    small[300, 300:303] = small[301, 300:302] = 200
-    xy, merged = _detect_blobs(small)
-    assert len(xy) == 2 and not merged.any()
+    r = np.hypot(xs - 960, ys - 540)
+    glow = 255 * np.exp(-np.maximum(r - core_px, 0) ** 2 / (2 * 5.0 ** 2))
+    bgr[..., 1] = np.maximum(bgr[..., 1], glow.astype(np.uint8))
+    bgr[r <= core_px] = 255
+    d_found, d_truth = _nearest(detect_blobs(bgr), [(960, 540), (500, 300), (1400, 300), (500, 800)])
+    assert d_truth.max() < 1, d_truth
+
+
+def test_detect_blobs_border():
+    xy = detect_blobs(_frame([(3, 500, 230, 2), (1916, 1077, 230, 2)]))
+    d_found, d_truth = _nearest(xy, [(3, 500), (1916, 1077)])
+    assert len(xy) == 2 and d_truth.max() < 2, xy
 
 
 def test_associate_ends_ambiguous_tracks():
@@ -176,13 +262,43 @@ def test_reappearing_bulb_outside_coast_gate_stays_one_track(tmp_path):
     for k in range(30):
         x = 100 if k < 10 else 106.5
         img = 230 * np.exp(-((xs - x) ** 2 + (ys - 100) ** 2) / (2 * 1.5 ** 2)) * (k not in (10, 11))
-        out.write(cv2.cvtColor(img.astype(np.uint8), cv2.COLOR_GRAY2BGR))
+        out.write(bulb_bgr(img))
     out.release()
     scan = scan_video(tmp_path / "v.mp4", tmp_path / "kf", n_keyframes=2)
     assert len(scan.tracks) == 1
     tr = scan.tracks[0]
     assert tr.frames[0] == 0 and tr.frames[-1] == 29
     assert not tr.detected[10:14].any() and tr.detected[14:].all()
+
+
+@pytest.mark.parametrize("lamp_on", [
+    lambda k: True,  # steady
+    lambda k: k != 12,  # steady, one missed detection: a dropout is not a blink
+], ids=["steady", "dropout"])
+def test_coast_through_all_off_ignores_lamp_at_other_depth(tmp_path, lamp_on):
+    # Two bulbs 20 px apart move left 1 px/frame, OFF together in frames 20-26 (an all-OFF slot); a lamp
+    # 15 px below them (another depth) moves right. Following the lamp while coasting put bulb A's
+    # prediction next to bulb B when both came back ON, and A's track took over B.
+    out = cv2.VideoWriter(str(tmp_path / "v.mp4"), cv2.VideoWriter_fourcc(*"mp4v"), 30, (960, 540))
+    ys, xs = np.mgrid[:540, :960]
+
+    def where(k):  # (A, B, lamp) xy in frame k
+        return np.array([[300 - k, 200], [320 - k, 200], [280 + 0.85 * k, 215]])
+
+    for k in range(40):
+        img = np.zeros((540, 960, 3), np.uint8)
+        for n, (x, y) in enumerate(where(k)):
+            if lamp_on(k) if n == 2 else not 20 <= k <= 26:
+                g = 230 * np.exp(-((xs - x) ** 2 + (ys - y) ** 2) / (2 * 2.5 ** 2))
+                img[..., 1] = np.maximum(img[..., 1], g.astype(np.uint8))
+        out.write(img)
+    out.release()
+    scan = scan_video(tmp_path / "v.mp4", tmp_path / "kf", n_keyframes=2)
+    for tr in scan.tracks:
+        det = zip(tr.frames[tr.detected], tr.xy[tr.detected])
+        who = {int(np.linalg.norm(where(k) - xy, axis=1).argmin()) for k, xy in det}
+        assert len(who) == 1, (tr.frames[tr.detected], who)
+    assert sum(tr.detected.sum() for tr in scan.tracks) == 2 * 33 + sum(map(lamp_on, range(40)))
 
 
 def match_tracks(scene, tracks):
