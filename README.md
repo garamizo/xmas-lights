@@ -7,7 +7,8 @@ position of every bulb, so the patterns can depend on space.
 
 Needs Linux, Python 3, [just](https://github.com/casey/just) and, for flashing,
 [PlatformIO](https://platformio.org/) (`just pio`: production, calibration, test and pattern firmware).
-[arduino-cli](https://arduino.github.io/arduino-cli/) is only for the legacy sketches (`just flash`).
+[arduino-cli](https://arduino.github.io/arduino-cli/) is only for the legacy sketches. `just flash` uploads either
+kind (PlatformIO ones via `just pio`); `just flash` alone lists the serial ports and every firmware.
 
 ```
 git clone https://github.com/garamizo/xmas-lights.git

@@ -29,8 +29,28 @@ synth *args:
 calibrate video *flags:
     .env/bin/xmas-calibrate --header {{header}} "$@"
 
-# Compile and upload an arduino-cli sketch from Arduino/ (colorCode, pulsing, test_blink): `just flash <port> <sketch>`
-flash port sketch:
+# Upload any firmware in Arduino/: `just flash <port> <sketch> [-D flags]`; alone it lists ports and firmwares. PlatformIO sketches go through `just pio`, legacy ones through arduino-cli
+flash *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    usage() {
+      echo "usage: just flash <port> <sketch> [flags]"
+      echo "ports:"
+      shopt -s nullglob; ports=(/dev/ttyUSB* /dev/ttyACM*)
+      if (( ${#ports[@]} )); then printf '  %s\n' "${ports[@]}"; else echo "  none found (board plugged in?)"; fi
+      echo "firmwares:"
+      for d in Arduino/*/; do d=${d%/}
+        if [[ -f $d/platformio.ini ]]; then echo "  ${d#Arduino/}"; else echo "  ${d#Arduino/} (legacy arduino-cli, no flags)"; fi
+      done
+      echo "flags: run \`just pio\` for the -D flags of the PlatformIO firmwares"
+    }
+    if [[ $# -eq 0 ]]; then usage; exit 0; fi
+    if [[ -f "Arduino/${2-}/platformio.ini" ]]; then exec {{just_executable()}} pio "$@"; fi
+    if [[ $# -ne 2 || -z "${2-}" || ! -d "Arduino/$2" ]]; then
+      msg="no firmware '${2-}'"; [[ -n "${2-}" ]] || msg="missing firmware"
+      [[ $# -le 2 ]] || msg="legacy firmware '$2' takes no flags"
+      { echo "error: $msg"; usage; } >&2; exit 1
+    fi
     arduino-cli compile --upload -b {{fqbn}} -p "$1" "Arduino/$2"
 
 # Build and upload a PlatformIO sketch: `just pio <port> <sketch> [-D flags]`; alone it lists ports, sketches and flags
