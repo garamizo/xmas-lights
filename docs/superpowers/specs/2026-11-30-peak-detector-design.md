@@ -199,3 +199,49 @@ On `tree_calib_bright36_full.mp4`, with overlays of frames 150, 600, 1050 (norma
   the acceptance criteria above.
 - R/B fraction for synthetic bulbs.
 - Whether `detect_blobs` keeps a gray-input convenience for tests (not required).
+
+## Acceptance results
+
+Measured 2026-11-30 at 2b33200 (this branch with `fix/tracker-coast` merged) on
+`tree_calib_bright36_full.mp4` (1080p, lit room, `LED_BRIGHTNESS` 36).
+
+| | `master` | spike | this branch |
+|---|---|---|---|
+| Detections per frame, 5th / 50th / 95th percentile | ~3,000 | median 124 | 67 / 131 / 241 |
+| All-OFF frame 818 | | 192 (no colour), 18 (colour) | 106 |
+| Tracks | 858,009 | | 26,911 |
+| Clock | not found | found | found, period 99.976 ms |
+| Decoded IDs | 0 | 28 | 7 |
+| `scan_video` time | 94 s | | 122 s (+30%) |
+
+- Normal frames 150, 600, 1050: nearly every lit bulb marked, dim ones included (checked by eye on
+  overlays); some lit cap tips give a second detection.
+- All-OFF frame: missed the ~20 target. All 106 detections sit on a teal monitor: bulb-coloured
+  steady light, which the frame-relative floor lets through once the bulbs are off. It never blinks,
+  so it never decodes, and since `fix/tracker-coast` it no longer steers motion prediction.
+- Decoded IDs: 7 vs the spike's 28. Not traced; the video is out of scope for calibrating (Non-goals),
+  and decoding needs tracks lasting a full 2.4 s word, which tracking limits here (94 tracks do).
+- Scan time: +30% vs `master` (colour ring, valley test and sub-pixel refinement per frame). The
+  anti-goal was not to undo `feat/fast-tracker`'s ~10x; this gives back about a third of one `master` scan.
+
+Deviations from this spec, all recorded as rulings or user decisions in the execution ledger:
+
+- **Merged flag removed** (user decision): on real video the core-shape rule flagged many good bulbs
+  (real single cores are elongated and uneven). `merged` is always False; the erasure plumbing in
+  `scan_video` stays. The overlap test asserts no wrong IDs only (pairs closer than 2 sigma cannot be
+  flagged from one frame).
+- **Candidates on G**, not gray: a dim bulb beside a brighter neutral light is a maximum in G only.
+  `PEAK_R_PX` 2 (spike 8).
+- **Floor**: the frame-relative rule. Gray at the peak >= `FLOOR_FRAC` 0.7 x the 99th percentile of the
+  colour-passing peaks' gray, plus `PEAK_FLOOR` 40 and `PEAK_MARGIN` 40 on G. A G-channel floor let
+  bulb-lit needles through (frame 600: 427 detections vs 226).
+- **Colour test**: second-least green of four ring quadrants (G - R >= `COLOUR_MIN` 20, ring 3-7 px),
+  so one side spoiled by a bright neighbour does not reject a bulb.
+- **Suppression**: ranked by ring greenness, then G value; a weaker peak within `NMS_PX` 16 is dropped
+  only if no dip below `VALLEY` 0.75 separates it from a kept one (plain NMS absorbed passing bulbs).
+- **Sub-pixel refinement** of each detection on the gray top-hat (synthetic position error 0.014 px).
+- **Tracker fix** merged from `fix/tracker-coast` (steady lights are not motion anchors), which the
+  CLI full-orbit gate needed: in all-OFF slots the synthetic lamp's parallax swapped bulb identities.
+
+Suites: `.env/bin/pytest -q` at 2b33200: 88 passed, slow real-SfM test included (24 min, run in
+parallel with the tracker branch's suite). `fix/tracker-coast` at 1c453a5: 75 passed.

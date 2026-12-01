@@ -20,10 +20,11 @@ TOPHAT_PX = 41
 PEAK_R_PX = 2  # local-maximum radius: small, so a brighter neutral peak can only hide a bulb closer than this
 PEAK_MARGIN = 40  # G levels above the top-hat background
 PEAK_FLOOR = 40  # G level, absolute minimum
-# Bulb-lit needles are green too: only brightness separates them (real video: bulbs >= 184 blurred G,
-# needle peaks mostly 97-120). Keep green peaks within FLOOR_FRAC of the frame's brightest green peaks
-# (their FLOOR_PCTL percentile); per frame, so it needs no history. Green only: a bright lamp must not
-# raise it. In an all-OFF slot it drops, but then the needles are dark and the background is not green.
+# Bulb-lit needles are green too: only brightness separates them, and gray more than G (a bulb's core is
+# white, a needle only green). Keep peaks that pass the colour test and whose blurred gray is within
+# FLOOR_FRAC of the frame's brightest such peaks (their FLOOR_PCTL percentile); per frame, so it needs no
+# history. Colour-passing peaks only: a bright lamp must not raise it. In an all-OFF slot it drops and
+# bulb-coloured steady light (a teal monitor) gets through; it never blinks, so it never decodes.
 FLOOR_FRAC, FLOOR_PCTL = 0.7, 99
 CENTROID_PX = 5  # sub-pixel position: weighted centroid of the core within this radius of the peak
 NMS_PX = 16  # one detection per bulb: a lit cap tip or split saturated plateau is a weaker peak nearby
