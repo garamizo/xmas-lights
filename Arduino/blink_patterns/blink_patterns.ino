@@ -10,7 +10,7 @@
 #define LED_COUNT 400  // override with -DLED_COUNT=N
 #endif
 #ifndef LED_BRIGHTNESS
-#define LED_BRIGHTNESS 255  // override with -DLED_BRIGHTNESS=1..255
+#define LED_BRIGHTNESS 128  // half: candy cane lights 200 bulbs full white for hours; -DLED_BRIGHTNESS=1..255
 #endif
 static_assert(LED_COUNT > 0, "LED_COUNT must be positive");
 static_assert(LED_BRIGHTNESS >= 1 && LED_BRIGHTNESS <= 255, "LED_BRIGHTNESS must be 1..255");
@@ -23,7 +23,7 @@ uint8_t frame = 0;  // wraps; drives the moving patterns
 
 // Random bulbs flash a random colour and fade back to a dim warm glow.
 void twinkle() {
-  for (auto &c : leds) c.nscale8(240) += CRGB(6, 3, 0);
+  for (auto &c : leds) c.nscale8(240) += CRGB(2, 1, 0);  // settles near (34, 17, 0)
   if (random8() < 160) leds[random16(LED_COUNT)] = CHSV(random8(), 200, 255);
 }
 

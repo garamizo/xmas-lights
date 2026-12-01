@@ -48,7 +48,7 @@ pio *args:
       echo "flags:"
       echo "  -DLED_PIN=N         data GPIO (default 13)"
       echo "  -DLED_COUNT=N       bulb count, test_strips and blink_patterns (default 400; calibration uses code_table.h)"
-      echo "  -DLED_BRIGHTNESS=N  1-255, calibrate_xmas_tree_binary and blink_patterns (default 255)"
+      echo "  -DLED_BRIGHTNESS=N  1-255, calibrate_xmas_tree_binary (default 255) and blink_patterns (default 128)"
     }
     if [[ $# -eq 0 ]]; then usage; exit 0; fi
     port="$1"; sketch="${2-}"; shift; shift || true
@@ -62,8 +62,9 @@ pio *args:
     PLATFORMIO_BUILD_FLAGS="$*" pio run -d "Arduino/$sketch" -t upload --upload-port "$port"
 
 # Flash the calibration-free patterns (twinkle, rainbow, red/green, candy cane): `just blink <port> [-D flags]`
-blink port *flags:
+blink *args:
     #!/usr/bin/env bash
+    if [[ $# -eq 0 ]]; then exec {{just_executable()}} pio; fi
     port="$1"; shift
     exec {{just_executable()}} pio "$port" blink_patterns "$@"
 
