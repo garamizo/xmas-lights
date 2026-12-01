@@ -202,27 +202,30 @@ On `tree_calib_bright36_full.mp4`, with overlays of frames 150, 600, 1050 (norma
 
 ## Acceptance results
 
-Measured 2026-11-30 at 2b33200 (this branch with `fix/tracker-coast` merged) on
+Measured 2026-11-30 at acf3cc1 (this branch with `fix/tracker-coast` merged, after review fixes) on
 `tree_calib_bright36_full.mp4` (1080p, lit room, `LED_BRIGHTNESS` 36).
 
 | | `master` | spike | this branch |
 |---|---|---|---|
 | Detections per frame, 5th / 50th / 95th percentile | ~3,000 | median 124 | 67 / 131 / 241 |
 | All-OFF frame 818 | | 192 (no colour), 18 (colour) | 106 |
-| Tracks | 858,009 | | 26,911 |
+| Tracks | 858,009 | | 26,802 |
 | Clock | not found | found | found, period 99.976 ms |
 | Decoded IDs | 0 | 28 | 7 |
-| `scan_video` time | 94 s | | 122 s (+30%) |
+| `scan_video` time | 92 s | | 107 s (+16%) |
 
 - Normal frames 150, 600, 1050: nearly every lit bulb marked, dim ones included (checked by eye on
   overlays); some lit cap tips give a second detection.
 - All-OFF frame: missed the ~20 target. All 106 detections sit on a teal monitor: bulb-coloured
   steady light, which the frame-relative floor lets through once the bulbs are off. It never blinks,
-  so it never decodes, and since `fix/tracker-coast` it no longer steers motion prediction.
+  so it never decodes. It can still steer motion prediction of nearby coasting bulbs in that slot:
+  `fix/tracker-coast` excludes only lights seen ON longer than a bulb can be, and also excluding lights
+  never seen to blink cut real-video tracks lasting a word from 94 to 64.
 - Decoded IDs: 7 vs the spike's 28. Not traced; the video is out of scope for calibrating (Non-goals),
   and decoding needs tracks lasting a full 2.4 s word, which tracking limits here (94 tracks do).
-- Scan time: +30% vs `master` (colour ring, valley test and sub-pixel refinement per frame). The
-  anti-goal was not to undo `feat/fast-tracker`'s ~10x; this gives back about a third of one `master` scan.
+- Scan time: +16% vs `master` (colour ring, valley test and sub-pixel refinement per frame), measured
+  back to back. NumPy matrix products in the per-frame path start BLAS threads that slow OpenCV's for
+  the whole scan; the detector avoids them.
 
 Deviations from this spec, all recorded as rulings or user decisions in the execution ledger:
 
@@ -240,8 +243,15 @@ Deviations from this spec, all recorded as rulings or user decisions in the exec
 - **Suppression**: ranked by ring greenness, then G value; a weaker peak within `NMS_PX` 16 is dropped
   only if no dip below `VALLEY` 0.75 separates it from a kept one (plain NMS absorbed passing bulbs).
 - **Sub-pixel refinement** of each detection on the gray top-hat (synthetic position error 0.014 px).
-- **Tracker fix** merged from `fix/tracker-coast` (steady lights are not motion anchors), which the
-  CLI full-orbit gate needed: in all-OFF slots the synthetic lamp's parallax swapped bulb identities.
+- **Close-up bulbs**: a saturated peak that fails the colour test is retried with the ring at 2x and 4x
+  (a white core can fill the 3-7 px ring); those cores stay out of the floor's reference, where they
+  lifted it over the cyan bulbs (real frame 1080: 79 detections instead of 105).
+- **Brightness spread test narrowed** from 16x to 9x (user decision with the relative floor): with the
+  original 16x amplitudes the detector finds 174 of 200 dots; the dimmest are below 0.7 of the frame's
+  brightest.
+- **Tracker fix** merged from `fix/tracker-coast` (steady lights are not motion anchors; a gap under
+  0.75 slot is a dropout, not a blink), which the CLI full-orbit gate needed: in all-OFF slots the
+  synthetic lamp's parallax swapped bulb identities.
 
-Suites: `.env/bin/pytest -q` at 2b33200: 88 passed, slow real-SfM test included (24 min, run in
-parallel with the tracker branch's suite). `fix/tracker-coast` at 1c453a5: 75 passed.
+Suites: `.env/bin/pytest -q` at acf3cc1: 92 passed, slow real-SfM test included. `fix/tracker-coast` at
+f3cabf9: 76 passed.
