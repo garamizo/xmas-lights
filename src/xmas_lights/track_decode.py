@@ -100,10 +100,12 @@ def _ring_green(bgr, xy, a):
     x, y = np.rint(xy[:, 0]).astype(int)[:, None] + dx, np.rint(xy[:, 1]).astype(int)[:, None] + dy
     inside = (x >= 0) & (x < w) & (y >= 0) & (y < h)
     diff = np.subtract(bgr[..., 1], bgr[..., 2], dtype=np.int16)[np.clip(y, 0, h - 1), np.clip(x, 0, w - 1)]
-    onehot = (quad[:, None] == np.arange(4)).astype(float)  # diagonals (-1) in no quadrant
-    n = inside.astype(float) @ onehot
+    diff = np.where(inside, diff, 0)  # off-image pixels do not vote
+    # sums per quadrant, not a matrix product: BLAS threads would compete with OpenCV's for the whole scan
+    s = np.stack([diff[:, quad == q].sum(1) for q in range(4)], 1)  # diagonals (-1) in no quadrant
+    n = np.stack([inside[:, quad == q].sum(1) for q in range(4)], 1)
     with np.errstate(invalid="ignore", divide="ignore"):
-        quads = np.where(inside, diff, 0).astype(float) @ onehot / n  # off-image pixels do not vote; none: NaN
+        quads = s / n  # no pixel in the image: NaN
     quads = np.sort(quads, 1)  # NaN last
     # the second-least green quadrant: one quadrant may be spoiled (a bright neutral neighbour clips G there)
     return np.where(np.isfinite(quads[:, 1]), quads[:, 1], quads[:, 0])
