@@ -31,6 +31,35 @@ def test_read_frames_downscales_and_timestamps(big_video):
         assert abs(t - i * 1000 / 30) < 1
 
 
+@pytest.mark.parametrize("fps, step", [(30, 1), (60, 1), (120, 2), (150, 3)])
+def test_read_frames_max_fps(tmp_path, fps, step):
+    """Above max_fps only every step-th frame is read (step = ceil(fps / max_fps)); indices stay consecutive and
+    timestamps real."""
+    path = tmp_path / "v.mp4"
+    out = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"mp4v"), fps, (64, 48))
+    for i in range(36):
+        out.write(np.full((48, 64, 3), i * 7, np.uint8))
+    out.release()
+    frames = list(read_frames(path, max_fps=60))
+    assert len(frames) == -(-36 // step)
+    for n, (idx, t, bgr) in enumerate(frames):
+        assert idx == n
+        assert abs(t - n * step * 1000 / fps) < 1
+        assert abs(bgr.mean() - n * step * 7) < 3.5  # mp4v decodes flat frames a few levels off
+
+
+def test_scan_video_reads_at_most_60_fps(tmp_path):
+    path = tmp_path / "v.mp4"
+    out = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"mp4v"), 120, (960, 540))
+    light = np.zeros((540, 960))
+    _add_dot(light, 300, 200, 230, 1.5)
+    for _ in range(48):
+        out.write(bulb_bgr(light))
+    out.release()
+    scan = scan_video(path, tmp_path / "kf", n_keyframes=2)
+    assert len(scan.frame_t_ms) == 24 and abs(np.diff(scan.frame_t_ms).mean() - 1000 / 60) < 1
+
+
 def test_read_frames_keeps_portrait_1080(tmp_path):
     path = tmp_path / "portrait.mp4"
     out = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"mp4v"), 30, (1080, 1920))
@@ -146,7 +175,7 @@ def test_detect_blobs_brightness_spread_not_merged():
     # floor (FLOOR_FRAC of the brightest green peaks): dimmer bulbs are indistinguishable from bulb-lit needles
     amp = 180 * 9 ** rng.uniform(0, 1, 200)
     sigma = 1.5 + 2 * truth[:, 0] / 1920  # 1.5-3.5: focus and distance vary across the frame
-    xy, merged = _detect_blobs(_frame([(x, y, a, s) for (x, y), a, s in zip(truth, amp, sigma)]))
+    xy, merged, _ = _detect_blobs(_frame([(x, y, a, s) for (x, y), a, s in zip(truth, amp, sigma)]))
     assert len(xy) == 200 and merged.mean() < 0.02, (len(xy), merged.mean())
 
 
@@ -183,7 +212,7 @@ def test_detect_blobs_colour():
 
 
 def test_detect_blobs_cap_tip_single():
-    xy, merged = _detect_blobs(_frame([(800, 400, 230, 2), (809, 400, 90, 2)]))
+    xy, merged, _ = _detect_blobs(_frame([(800, 400, 230, 2), (809, 400, 90, 2)]))
     assert len(xy) == 1 and np.linalg.norm(xy[0] - [800, 400]) < 1 and not merged[0], (xy, merged)
 
 
@@ -199,7 +228,7 @@ def test_detect_blobs_saturated_plateau():
     rng = np.random.default_rng(2)
     normal = [(x, y, 230, 2) for x, y in zip(rng.uniform(100, 1800, 10), rng.uniform(100, 980, 10))]
     dots = [(960, 540, 2000, 4)] + [d for d in normal if np.hypot(d[0] - 960, d[1] - 540) > 80]
-    xy, merged = _detect_blobs(_frame(dots))
+    xy, merged, _ = _detect_blobs(_frame(dots))
     assert len(xy) == len(dots) and not merged.any(), (len(xy), len(dots), merged)
 
 
@@ -501,3 +530,38 @@ def test_scan_keyframes_not_phase_locked(tmp_path):
     for k, t, name in scan.keyframes:
         assert name == f"f{k:06d}.jpg" and (tmp_path / "kf" / name).is_file()
         assert t == scan.frame_t_ms[k]
+
+
+def _dense_colour(bgr, xy, a):
+    """Reference: the colour scores and value from whole-frame planes (the formulas before ring gathering)."""
+    from xmas_lights.track_decode import _ring_quads, _second_least
+    b, g, r = (bgr[..., i].astype(np.float32) for i in range(3))
+    green = _second_least(_ring_quads(g - r, xy, a))
+    qr = _ring_quads(r, xy, a)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        red = _second_least(np.where(qr > 0, _ring_quads(r - np.maximum(g, b), xy, a) / qr,
+                                     np.where(np.isnan(qr), np.nan, 0.0)))
+    return green, red
+
+
+def test_colour_scores_match_dense_planes():
+    """Gathering ring pixels gives exactly what whole-frame planes gave, at the border too."""
+    from xmas_lights.track_decode import _scores
+    rng = np.random.default_rng(3)
+    bgr = _frame(_scatter(15, 5, 230), red=_scatter(15, 6, 230), background=rng.normal(40, 8, (1080, 1920)))
+    bgr = np.clip(bgr.astype(int) + rng.integers(-20, 20, bgr.shape), 0, 255).astype(np.uint8)
+    xy = np.vstack([rng.uniform(0, [1919, 1079], (200, 2)), [[0, 0], [1919, 1079], [2, 540], [960, 1078]]])
+    for a in (1.0, 2.0, 4.0, 0.5):
+        got, want = _scores(bgr, xy, a), _dense_colour(bgr, xy, a)
+        for x, y in zip(got, want):
+            np.testing.assert_allclose(x, y, rtol=1e-5, atol=1e-4, equal_nan=True)
+
+
+@pytest.mark.parametrize("colour", ["green", "red"])
+def test_detect_blobs_colour_matches_sampler(colour):
+    """The detector returns each detection's colour value, reusing its own ring choice: the same as sampling
+    afresh, close-up bulbs (wider ring) included."""
+    bgr = np.maximum(_close_up(10, colour), _frame(_scatter(10, 7, 230), red=_scatter(10, 8, 230, away=[(960, 540)])))
+    xy, merged, c = _detect_blobs(bgr)
+    assert len(xy) >= 15 and c.shape == (len(xy),)
+    np.testing.assert_allclose(c, _colour_sample(bgr, xy, 1.0), equal_nan=True)

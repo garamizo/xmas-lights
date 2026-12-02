@@ -1,4 +1,5 @@
 """Single streaming video pass: frames, bulb blob tracks with intensity samples, and keyframes."""
+import functools
 import logging
 import warnings
 from collections.abc import Iterator
@@ -46,13 +47,19 @@ GATE_PX, GATE_GROWTH_PX = 6, 2  # gate radius, plus this per coasted frame
 MIN_NEIGHBORS = 1  # a track counts as its own neighbour: LK corners (background) suffer parallax
 MIN_RING_LIGHT = 40  # ring mean G + R below this: too dark to read a colour. provisional: replaced from the test_strips clip (plan Task 8)
 MAX_COAST_MS = 3 * SLOT_MS
+# a 100 ms slot needs a few frames in its middle half; faster videos only cost scan time (118 fps: 2x)
+MAX_SCAN_FPS = 60
 
 
-def read_frames(path: str | Path, max_side: int = 1080) -> Iterator[tuple[int, float, np.ndarray]]:
-    """Frames downscaled so the shorter side is at most max_side."""
+def read_frames(path: str | Path, max_side: int = 1080,
+                max_fps: float | None = None) -> Iterator[tuple[int, float, np.ndarray]]:
+    """Frames downscaled so the shorter side is at most max_side. Above max_fps only every
+    ceil(fps / max_fps)-th frame is read (by the container's frame rate); indices count the frames yielded."""
     cap = cv2.VideoCapture(str(path))
     if not cap.isOpened():
         raise CalibrationError(f"cannot open video {path}")
+    fps = cap.get(cv2.CAP_PROP_FPS)
+    step = int(np.ceil(fps / max_fps)) if max_fps and fps > max_fps else 1
     try:
         prev, i = -np.inf, 0
         while True:
@@ -69,6 +76,9 @@ def read_frames(path: str | Path, max_side: int = 1080) -> Iterator[tuple[int, f
                 bgr = cv2.resize(bgr, (round(w * f), round(h * f)), interpolation=cv2.INTER_AREA)
             yield i, t, bgr
             prev, i = t, i + 1
+            for _ in range(step - 1):  # grab without converting: the skipped frames are never looked at
+                if not cap.grab():
+                    break
     finally:
         cap.release()
 
@@ -82,6 +92,7 @@ def detect_blobs(bgr: np.ndarray) -> np.ndarray:
     return _detect_blobs(bgr)[0]
 
 
+@functools.lru_cache(maxsize=16)
 def _ring(a):
     """Ring offsets (dy, dx) and their quadrant 0..3 (diagonal boundaries: same quadrants in portrait)."""
     lo, hi = RING_PX[0] * a, RING_PX[1] * a
@@ -95,19 +106,32 @@ def _ring(a):
     return dy, dx, quad
 
 
-def _ring_quads(plane, xy, a):
-    """(K, 4) mean of plane (H, W) over each ring quadrant around each (x, y) at scale a, counting pixels in
-    the image; NaN for a quadrant with no pixel in the image."""
-    h, w = plane.shape
+def _ring_gather(img, xy, a):
+    """Ring pixels of img (H, W) or (H, W, C) around each (x, y) at scale a, as float32 (K, M[, C]); pixels off
+    the image are 0 and marked False in inside (K, M); quad (M,) as in _ring. Only the ring pixels are read:
+    whole-frame float planes for a few hundred points were most of the scan time."""
+    h, w = img.shape[:2]
     dy, dx, quad = _ring(a)
     x, y = np.rint(xy[:, 0]).astype(int)[:, None] + dx, np.rint(xy[:, 1]).astype(int)[:, None] + dy
     inside = (x >= 0) & (x < w) & (y >= 0) & (y < h)
-    v = np.where(inside, plane[np.clip(y, 0, h - 1), np.clip(x, 0, w - 1)], 0)  # off-image pixels do not vote
+    v = img[np.clip(y, 0, h - 1), np.clip(x, 0, w - 1)].astype(np.float32)
+    v[~inside] = 0  # off-image pixels do not vote
+    return v, inside, quad
+
+
+def _quad_mean(v, inside, quad):
+    """(K, 4) mean of gathered ring values v (K, M) per quadrant; NaN for a quadrant with no pixel in the image."""
     # sums per quadrant, not a matrix product: BLAS threads would compete with OpenCV's for the whole scan
     s = np.stack([v[:, quad == q].sum(1) for q in range(4)], 1)  # diagonals (-1) in no quadrant
     n = np.stack([inside[:, quad == q].sum(1) for q in range(4)], 1)
     with np.errstate(invalid="ignore", divide="ignore"):
         return s / n
+
+
+def _ring_quads(plane, xy, a):
+    """(K, 4) mean of plane (H, W) over each ring quadrant around each (x, y) at scale a, counting pixels in
+    the image; NaN for a quadrant with no pixel in the image."""
+    return _quad_mean(*_ring_gather(plane, xy, a))
 
 
 def _second_least(q):
@@ -119,11 +143,13 @@ def _second_least(q):
 
 
 def _scores(bgr, xy, a):
-    b, g, r = (bgr[..., i].astype(np.float32) for i in range(3))
-    green = _second_least(_ring_quads(g - r, xy, a))  # G - R ignores neutral light behind the glow
-    qr = _ring_quads(r, xy, a)
+    v, inside, quad = _ring_gather(bgr, xy, a)
+    b, g, r = v[..., 0], v[..., 1], v[..., 2]
+    green = _second_least(_quad_mean(g - r, inside, quad))  # G - R ignores neutral light behind the glow
+    qr = _quad_mean(r, inside, quad)
     with np.errstate(invalid="ignore", divide="ignore"):
-        red = np.where(qr > 0, _ring_quads(r - np.maximum(g, b), xy, a) / qr, np.where(np.isnan(qr), np.nan, 0.0))
+        red = np.where(qr > 0, _quad_mean(r - np.maximum(g, b), inside, quad) / qr,
+                       np.where(np.isnan(qr), np.nan, 0.0))
     return green, _second_least(red)
 
 
@@ -155,8 +181,9 @@ def _same_object(g, p, q):
 def _suppress(xy, key, radius, g):
     """Highest key first; drop a peak that is the same object as a kept one within radius (_same_object).
     Equal-key peaks of one object become one detection at their mean, so the result does not depend on
-    scan order. key: (K, 2) sort columns, most significant first."""
-    tree, kept, out = cKDTree(xy), np.zeros(len(xy), bool), []
+    scan order. key: (K, 2) sort columns, most significant first. Returns the detections (N, 2) and, for each,
+    the index of one peak of its group (the lowest), so per-peak values can follow the detection."""
+    tree, kept, out, first = cKDTree(xy), np.zeros(len(xy), bool), [], []
     levels, inv = np.unique(key, axis=0, return_inverse=True)
     inv = inv.ravel()
     same = lambda i, k: _same_object(g, xy[i], xy[k])
@@ -172,9 +199,10 @@ def _suppress(xy, key, radius, g):
                         group.add(k)
                         todo.append(k)
             out.append(xy[sorted(group)].mean(0))
+            first.append(min(group))
             kept[list(group)] = True
             level = [i for i in level if i not in group]
-    return np.array(out).reshape(-1, 2)
+    return np.array(out).reshape(-1, 2), np.array(first, int)
 
 
 def _refine(top, xy, a):
@@ -204,7 +232,7 @@ def _refine(top, xy, a):
 
 
 def _detect_blobs(bgr):
-    """Bulb centroids (K, 2) and merged flags (K,) from a BGR frame. Merged is always False for now: real
+    """Bulb centroids (K, 2), merged flags (K,) and colour values (K,) (see _colour_sample) from a BGR frame. Merged is always False for now: real
     single-bulb cores are elongated and uneven, so no single-frame shape rule told overlapping bulbs apart
     without flagging good ones; decoding's single-ID check and triangulation's ambiguity check guard
     against mixed words instead."""
@@ -237,9 +265,14 @@ def _detect_blobs(bgr):
         ok |= cls & (bright >= FLOOR_FRAC * np.percentile(np.sort(ref)[:-FLOOR_SKIP], FLOOR_PCTL))
     # the most bulb-coloured peak wins: a neutral light beside a bulb borrows some of its glow, but less
     key = np.maximum(np.nan_to_num(green / COLOUR_MIN, nan=-np.inf), np.nan_to_num(red / RED_MIN, nan=-np.inf))
-    xy = _suppress(xy[ok], np.stack([np.round(key[ok], 6), val[ok]], 1), NMS_PX * a, g) if ok.any() else np.zeros((0, 2))
+    if ok.any():
+        xy, first = _suppress(xy[ok], np.stack([np.round(key[ok], 6), val[ok]], 1), NMS_PX * a, g)
+        scale = scale[ok][first]
+    else:
+        xy, scale = np.zeros((0, 2)), np.zeros(0, int)
     xy = _refine(gb - _background(gb), xy, a)
-    return xy, np.zeros(len(xy), bool)
+    # the colour value is read on the ring the colour test chose for this bulb, not chosen again
+    return xy, np.zeros(len(xy), bool), _colour_value(bgr, xy, a, scale)
 
 
 @dataclass
@@ -374,25 +407,28 @@ def _colour_sample(bgr: np.ndarray, xy: np.ndarray, a: float) -> np.ndarray:
     """Colour value c in [-1, 1] at each xy (N, 2): (G - R) / (G + R) of the glow ring, green > 0, red < 0.
 
     From the ring, not the core: both colours clip to white there. The ring is the one the detector's
-    colour test used (_colour_scores), so a close-up bulb whose white core fills the normal ring is read
-    farther out. Per quadrant, then the median: a neighbour's glow spoils one quadrant at most. NaN where
-    the ring is too dark (mean G + R < MIN_RING_LIGHT) or off the image."""
-    out = np.full(len(xy), np.nan)
+    colour test uses (_colour_scores), so a close-up bulb whose white core fills the normal ring is read
+    farther out. NaN where the ring is too dark or off the image (_colour_value)."""
     if not len(xy):
-        return out
+        return np.full(0, np.nan)
     g = cv2.GaussianBlur(np.maximum(bgr[..., 1], bgr[..., 2]), (0, 0), max(0.5, a))
     ij = np.clip(np.rint(xy).astype(int), 0, [bgr.shape[1] - 1, bgr.shape[0] - 1])
     _, _, scale = _colour_scores(bgr, xy, a, g[ij[:, 1], ij[:, 0]].astype(float))
-    gr, rr = bgr[..., 1].astype(np.float32), bgr[..., 2].astype(np.float32)
+    return _colour_value(bgr, xy, a, scale)
+
+
+def _colour_value(bgr, xy, a, scale):
+    """c per point on its ring at a x scale: per quadrant (G - R) / (G + R), then the median (a neighbour's
+    glow spoils one quadrant at most); NaN where the ring's mean G + R < MIN_RING_LIGHT or it is off the image."""
+    out = np.full(len(xy), np.nan)
     for k in np.unique(scale):
         sel = scale == k
-        qg, qr = _ring_quads(gr, xy[sel], k * a), _ring_quads(rr, xy[sel], k * a)
-        with np.errstate(invalid="ignore", divide="ignore"):
+        v, inside, quad = _ring_gather(bgr, xy[sel], k * a)
+        qg, qr = _quad_mean(v[..., 1], inside, quad), _quad_mean(v[..., 2], inside, quad)
+        with np.errstate(invalid="ignore", divide="ignore"), warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)  # all-NaN rows: off the image
             cq = np.where(qg + qr > 0, (qg - qr) / (qg + qr), np.nan)
-            light = np.nanmean(qg + qr, 1)
-        with warnings.catch_warnings():  # all-NaN rows: off the image
-            warnings.simplefilter("ignore", RuntimeWarning)
-            c = np.nanmedian(cq, 1)
+            light, c = np.nanmean(qg + qr, 1), np.nanmedian(cq, 1)
         out[sel] = np.where(light >= MIN_RING_LIGHT, c, np.nan)
     return out
 
@@ -434,7 +470,7 @@ def scan_video(path, keyframe_dir: Path, n_keyframes: int = 250, seed: int = 0) 
 
     live, done, frame_t, prev_gray, corners, w_idx, t0 = [], [], [], None, None, 0, None
     n_det = n_merged = 0
-    for k, t, bgr in _with_progress(read_frames(path), duration):
+    for k, t, bgr in _with_progress(read_frames(path, max_fps=MAX_SCAN_FPS), duration):
         gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
         h, w = gray.shape
         s = min(h, w) / 1080
@@ -450,7 +486,7 @@ def scan_video(path, keyframe_dir: Path, n_keyframes: int = 250, seed: int = 0) 
         if best is None or sharp > best[0]:
             best = (sharp, k, t, bgr.copy())
 
-        dets, merged = _detect_blobs(bgr)
+        dets, merged, colour = _detect_blobs(bgr)
         n_det, n_merged = n_det + len(dets), n_merged + merged.sum()
         pred, corners = _predict(live, prev_gray, gray, s, corners)
         gates = np.array([(GATE_PX + GATE_GROWTH_PX * tr.coasted()) * s for tr in live])
@@ -486,7 +522,7 @@ def scan_video(path, keyframe_dir: Path, n_keyframes: int = 250, seed: int = 0) 
         inten = np.full(len(live), np.nan)
         is_merged = np.zeros(len(live), bool)
         if on.any():
-            inten[on] = _colour_sample(bgr, dets[det_of[on]], s)
+            inten[on] = colour[det_of[on]]
             is_merged[on] = merged[det_of[on]]
         inten[is_merged] = np.nan  # a merged blob is still used for position, but its colour mixes two bulbs
         for tr, v, m in zip(live, inten.tolist(), is_merged.tolist()):
