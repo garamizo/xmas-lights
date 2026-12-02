@@ -118,13 +118,44 @@ def tophat(frame, p, ctx):
                 stats={"pixels above 0.157": int((top >= 40).sum())})
 
 
+@method("pre", "Colour map (G - R) / (G + R)", params=[
+    Range("clip", "Clipped at", 0.8, 1, 1 / 255, T.SATURATED / 255, "any channel at or above this is clipped (grey); 0.98 = 250"),
+    Range("dark", "Too dark below (G + R)", 0, 0.5, 1 / 255, T.MIN_RING_LIGHT / 255,
+          "G + R below this (as a fraction of 255) is black: no colour to read; 0.157 = 40, the sampler's cut"),
+    Range("gain", "Colour gain", 0.5, 4, 0.25, 1.5, "brightness = |c| x max(G, R) x gain")])
+def colour_map(frame, p, ctx):
+    """The colour the sampler reads, per pixel: green where G > R, red where R > G, brightness = |c| x max(G, R)
+    x gain, so bulb glow stands out over the needles it lights.
+    Clipped pixels (white cores) are grey: their colour is lost there, so the sampler must read the glow
+    around them. Black = too dark to read."""
+    b, g, r = (frame[..., i].astype(np.float32) for i in range(3))
+    s = g + r
+    with np.errstate(invalid="ignore", divide="ignore"):
+        c = np.where(s > 0, (g - r) / s, 0)
+    v = np.clip(np.abs(c) * np.maximum(g, r) * p["gain"], 0, 255)
+    out = np.zeros(frame.shape, np.uint8)
+    out[..., 1] = np.where(c > 0, v, 0)
+    out[..., 2] = np.where(c < 0, v, 0)
+    clipped = frame.max(2) >= p["clip"] * 255
+    dark = s < p["dark"] * 255
+    out[dark] = 0
+    out[clipped] = 128
+    bright = ~dark
+    return dict(image=out, stats={"clipped / readable pixels": f"{clipped.sum()} / {(bright & ~clipped).sum()}",
+                                  "green px": int((bright & ~clipped & (c > 0)).sum()),
+                                  "red px": int((bright & ~clipped & (c < 0)).sum())})
+
+
 @method("detect", "Current detector", params=[])
 def current(frame, p, ctx):
     """track_decode.detect_blobs: peaks on max(R, G), green or red ring test, per-colour brightness floor, 16 px
     suppression with valley test. Split by the colour value c the tracker reads (ring (G - R) / (G + R))."""
     xy = T.detect_blobs(frame); B = _gray(frame, PX)
     c = T._colour_sample(frame, xy, _a(frame)) if len(xy) else np.zeros(0)
-    info = np.array([f"brightness {B[int(round(y)), int(round(x))] / 255:.3f}, colour c {v:+.2f}" for (x, y), v in zip(xy, c)])
+    blur = cv2.GaussianBlur(frame, (0, 0), max(0.5, _a(frame)))
+    core = [blur[int(round(y)), int(round(x))] for x, y in xy]  # B, G, R
+    info = np.array([f"brightness {B[int(round(y)), int(round(x))] / 255:.3f}, colour c {v:+.2f}, core B/G/R {k[0]}/{k[1]}/{k[2]}"
+                     + (" clipped" if k.max() >= T.SATURATED else "") for (x, y), v, k in zip(xy, c, core)])
     g, r = c > 0, c < 0
     unread = ~(g | r)
     layers = [boxes("green (bit 1)", xy[g], "#33ff66", info=list(info[g])), boxes("red (bit 0)", xy[r], "#ff4444", info=list(info[r]))]
