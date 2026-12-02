@@ -1,0 +1,180 @@
+"""xmas-lights bulb detection methods for spike-lab (exploring-processing-pipelines skill).
+
+Knobs: brightness 0-1 (= uint8 / 255); distances as a fraction of the largest side (1920 on the 1080x1920 walk
+videos: 0.0005 = 1 px). Run: PY ~/.claude/skills/exploring-processing-pipelines/lab/server.py THIS_FILE VIDEO
+--host "$(tailscale ip -4),127.0.0.1" --port P
+"""
+import numpy as np, cv2
+from scipy.spatial import cKDTree
+from spikelab import stage, method, Range, Bool, points, crosses, circles, polygons, labels, boxes
+from xmas_lights import track_decode as T
+
+stage("pre", "1 Preprocess")
+stage("detect", "2 Detect bulbs")
+
+PX = 1 / 1920  # one pixel of a 1920-px side, as a fraction
+KEPT, DROPPED, CUR, GLOW = "#33dd55", "#ff3344", "#ff44ff", "#ffc84a"
+BLUR = Range("blur", "Blur σ", 0.15 * PX, 4 * PX, 0.05 * PX, PX, "fraction of the largest side; 0.0005 = 1 px")
+COLOUR = [Bool("colour", "Colour test", True, "glow ring must be green: mean G − R over the ring"),
+          Range("green_over_red", "Colour test: min G − R", 0, 0.32, 1 / 255, T.COLOUR_MIN / 255,
+                "brightness 0-1; 0.078 = 20 grey levels"),
+          Bool("bright", "Brightness floor", True, "drop peaks dimmer than a fraction of the frame's brightest bulbs"),
+          Range("bright_frac", "Brightness floor: fraction", 0, 1, 0.05, T.FLOOR_FRAC, "of the 99th percentile")]
+
+
+def _a(bgr):
+    return min(bgr.shape[:2]) / 1080
+
+
+def _gray(bgr, blur):
+    """Grey, blurred by blur (fraction of the largest side)."""
+    return cv2.GaussianBlur(cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY), (0, 0), max(0.3, blur * max(bgr.shape[:2])))
+
+
+def _green(bgr):
+    return cv2.GaussianBlur(np.ascontiguousarray(bgr[..., 1]), (0, 0), max(0.5, _a(bgr)))
+
+
+def _filters(bgr, xy, p):
+    """The detector's colour test and per-frame brightness floor, switchable."""
+    a, g = _a(bgr), _green(bgr)
+    ok = np.ones(len(xy), bool)
+    if not len(xy):
+        return ok
+    ij = np.rint(xy).astype(int)
+    wide = np.zeros(len(xy), bool)
+    if p["colour"]:
+        green = T._ring_green(bgr, xy, a); ok = green >= p["green_over_red"] * 255
+        val = g[ij[:, 1], ij[:, 0]]
+        for k in (2, 4):
+            redo = ~ok & ~wide & (val >= T.SATURATED)
+            if redo.any():
+                green[redo] = T._ring_green(bgr, xy[redo], k * a); wide |= redo & (green >= p["green_over_red"] * 255); ok |= wide
+    if p["bright"] and ok.any():
+        b = _gray(bgr, PX)[ij[:, 1], ij[:, 0]].astype(float)
+        ref = ok & ~wide if (ok & ~wide).any() else ok
+        ok &= b >= p["bright_frac"] * np.percentile(b[ref], T.FLOOR_PCTL)
+    return ok
+
+
+def prominence(B, floor):
+    """Topographic prominence of every regional maximum of B above floor: {pixel: (prominence, saddle)}.
+    Union-find over pixels in descending brightness; where two regions meet, the lower peak dies."""
+    h, w = B.shape; Bf = B.ravel()
+    idx = np.flatnonzero(Bf >= floor); order = idx[np.argsort(-Bf[idx], kind="stable")]
+    parent, peak, out = {}, {}, {}
+
+    def find(q):
+        r = q
+        while parent[r] != r: r = parent[r]
+        while parent[q] != r: parent[q], q = r, parent[q]
+        return r
+    for q in order.tolist():
+        y, x = divmod(q, w); v = Bf[q]; roots = set()
+        for dy in (-1, 0, 1):
+            for dx in (-1, 0, 1):
+                yy, xx = y + dy, x + dx
+                if (dy or dx) and 0 <= yy < h and 0 <= xx < w and (n := yy * w + xx) in parent: roots.add(find(n))
+        if not roots: parent[q] = q; peak[q] = q; continue
+        roots = sorted(roots, key=lambda r: Bf[peak[r]], reverse=True)
+        parent[q] = roots[0]
+        for r in roots[1:]:
+            out[peak[r]] = (Bf[peak[r]] - v, v); parent[r] = roots[0]
+    for q in parent:
+        if parent[q] == q: out[peak[q]] = (Bf[peak[q]] - floor, floor)
+    return out
+
+
+def _island(B, x, y, col, rad):
+    """Rings of the region a peak owns: pixels connected to it brighter than its saddle, within rad."""
+    y0, x0 = max(0, y - rad), max(0, x - rad)
+    win = (B[y0:y + rad + 1, x0:x + rad + 1] > col).astype(np.uint8)
+    _, lab = cv2.connectedComponents(win)
+    cs, _ = cv2.findContours((lab == lab[y - y0, x - x0]).astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    return [cv2.approxPolyDP(c, 0.6, True).reshape(-1, 2) + [x0, y0] + 0.5 for c in cs]
+
+
+@method("pre", "Brightness (blurred grey)", params=[BLUR])
+def brightness(frame, p, ctx):
+    """The image rule B (prominence) works on."""
+    B = _gray(frame, p["blur"])
+    return dict(image=B, stats={"mean": B.mean() / 255, "p99": np.percentile(B, 99) / 255})
+
+
+@method("pre", "Top-hat (green)", params=[Range("opening", "Opening size", 5 * PX, 121 * PX, 2 * PX, T.TOPHAT_PX * PX,
+                                                "fraction of the largest side; 0.0214 = 41 px"),
+                                          Range("gain", "Display gain", 1, 8, 0.5, 2)])
+def tophat(frame, p, ctx):
+    """Green channel minus its morphological opening: what the detector's peak margin is measured on."""
+    g = _green(frame); k = 2 * round(p["opening"] * max(frame.shape[:2]) / 2) + 1
+    top = g - cv2.morphologyEx(g, cv2.MORPH_OPEN, np.ones((k, k), np.uint8))
+    return dict(image=np.clip(top.astype(float) * p["gain"], 0, 255).astype(np.uint8),
+                stats={"pixels above 0.157": int((top >= 40).sum())})
+
+
+@method("detect", "Current detector", params=[])
+def current(frame, p, ctx):
+    """track_decode.detect_blobs as merged: peaks, colour test, brightness floor, 16 px suppression with valley test."""
+    xy = T.detect_blobs(frame); B = _gray(frame, PX)
+    info = [f"brightness {B[int(round(y)), int(round(x))] / 255:.3f}" for x, y in xy]
+    return dict(layers=[boxes("detections", xy, CUR, info=info)], stats={"detections": len(xy)})
+
+
+@method("detect", "Min separation", params=[
+    Range("sep", "Min separation", 0, 0.03, 0.0005, T.NMS_PX * PX, "fraction of the largest side; 0.0083 = 16 px"),
+    Range("peak_margin", "Peak margin over background", 0, 0.47, 1 / 255, T.PEAK_MARGIN / 255,
+          "brightness 0-1 above the top-hat background; 0.157 = 40 grey levels"),
+    *COLOUR])
+def min_separation(frame, p, ctx):
+    """Green-channel maxima, filters, then keep the brightest and drop every peak within the separation."""
+    a, S = _a(frame), max(frame.shape[:2])
+    g = _green(frame); top = g - T._background(g); r = max(1, round(T.PEAK_R_PX * a))
+    cand = (g == cv2.dilate(g, np.ones((2 * r + 1, 2 * r + 1), np.uint8))) & (top >= p["peak_margin"] * 255) & (g >= T.PEAK_FLOOR)
+    xy = cv2.connectedComponentsWithStats(cand.astype(np.uint8))[3][1:]
+    xy = xy[_filters(frame, xy, p)]
+    B = _gray(frame, PX).astype(float) / 255
+    b = B[np.rint(xy[:, 1]).astype(int), np.rint(xy[:, 0]).astype(int)] if len(xy) else np.zeros(0)
+    kept, gone = np.zeros(len(xy), bool), np.zeros(len(xy), bool)
+    if len(xy):
+        tree = cKDTree(xy / S)
+        for k in np.argsort(-b, kind="stable"):
+            if not gone[k]:
+                kept[k] = True; gone[tree.query_ball_point(xy[k] / S, p["sep"])] = True
+    ij = np.rint(xy).astype(int)
+    info = [f"brightness {v:.3f}, green {gv / 255:.3f}" for v, gv in zip(b, g[ij[:, 1], ij[:, 0]])]
+    return dict(image=g, layers=[
+        circles("separation radius", np.c_[xy[kept], np.full(kept.sum(), p["sep"] * S)], "#ffd40099", on=False),
+        crosses("dropped", xy[~kept], DROPPED, info=[s for s, k in zip(info, kept) if not k]),
+        points("kept", xy[kept], KEPT, info=[s for s, k in zip(info, kept) if k])],
+        stats={"kept": int(kept.sum()), "candidates": len(xy)})
+
+
+@method("detect", "Min prominence", params=[
+    Range("prom", "Min prominence", 0, 0.5, 0.005, 0.10, "brightness 0-1 a peak stands above the highest saddle to a brighter peak; 0.1 = 26 grey levels"),
+    Range("floor", "Prominence floor", 0, 0.6, 0.01, 0.10, "brightness 0-1; darker pixels are ignored; lower is slower"),
+    Range("noise", "Noise cut", 0, 0.1, 0.005, 0.02, "brightness 0-1; peaks below this prominence are not shown"),
+    BLUR,
+    Range("contour_r", "Contour window", 0.005, 0.06, 0.005, 0.02, "contours clipped to this radius; fraction of the largest side, 0.02 = 38 px"),
+    *COLOUR])
+def min_prominence(frame, p, ctx):
+    """Regional maxima of blurred brightness, their topographic prominence, filters, then the minimum prominence."""
+    h, w = frame.shape[:2]; S = max(h, w)
+    Bu = _gray(frame, p["blur"]); B = Bu.astype(float) / 255
+    pr = prominence(B, p["floor"])
+    pk = np.array(list(pr), dtype=np.int64)
+    xy = np.stack([pk % w, pk // w], 1).astype(float) if len(pk) else np.zeros((0, 2))
+    pv = np.array([pr[q] for q in pr]).reshape(-1, 2)
+    m = pv[:, 0] >= p["noise"]; xy, pv = xy[m], pv[m]
+    m = _filters(frame, xy, p); xy, pv = xy[m], pv[m]
+    kept = pv[:, 0] >= p["prom"]
+    rad = max(4, int(p["contour_r"] * S))
+    rings = [_island(B, int(x), int(y), c, rad) for (x, y), (_, c) in zip(xy, pv)]
+    info = [f"prominence {q:.3f}, peak {q + c:.3f}, saddle {c:.3f}" for q, c in pv]
+    pick = lambda arr, sel: [v for v, k in zip(arr, sel) if k]
+    return dict(image=Bu, layers=[
+        polygons("contours, kept", pick(rings, kept), KEPT, info=pick(info, kept)),
+        polygons("contours, below", pick(rings, ~kept), DROPPED, info=pick(info, ~kept), dashed=True),
+        crosses("below", xy[~kept], DROPPED, info=pick(info, ~kept)),
+        points("kept", xy[kept], KEPT, info=pick(info, kept)),
+        labels("prominence", xy, [f"{q:.2f}" for q in pv[:, 0]], GLOW)],
+        stats={"kept": int(kept.sum()), "peaks shown": len(xy)})
