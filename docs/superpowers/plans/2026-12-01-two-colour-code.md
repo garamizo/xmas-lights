@@ -23,7 +23,7 @@
 
 ## Review Focus
 
-1. A frame whose exposure spans a colour switch shows a yellow bulb: it fails both colour tests, the track coasts one frame and must not split or decode wrong — Task 4 `test_static_camera_tracks_every_bulb`.
+1. A frame whose exposure spans a colour switch shows a yellow bulb: it fails both colour tests, the track coasts one frame and must not split or decode wrong — Task 4 `test_static_camera_tracks_every_bulb`. At the preamble's green->red edge every bulb switches together, so a steady lamp at another depth can again be the only motion anchor for a frame — Task 6 `test_synchronized_switch_ignores_lamp_at_other_depth`.
 2. Steady red lights (standby LEDs) beside red bulbs: they pass the red test but must not raise the red floor or decode — Task 3 `test_detect_blobs_steady_red_lights_do_not_hide_red_bulbs`.
 3. A bright warm-white lamp whose core saturates white: its ring stays warm, both tests fail — Task 3 `test_detect_blobs_rejects_warm_and_yellow`.
 4. Preamble slots light every bulb one colour, so the other class is empty: the per-class floor must skip an empty class without warnings or NaN — Task 3 `test_detect_blobs_single_colour_frames`.
@@ -46,9 +46,9 @@
 - Create (not committed): `.superpowers/strip_colours.py` (gitignored scratch)
 
 - [ ] **Step 1:** Edit the sketch; `cd Arduino/test_strips && pio run` and `pio run -e nodemcu-32s` with `PLATFORMIO_BUILD_FLAGS=-DLED_BRIGHTNESS=128` → both build.
-- [ ] **Step 2:** Write `.superpowers/strip_colours.py VIDEO`: per frame, the lit block's colour is the frame's dominant channel among bright peaks (white = all three). Peaks: local maxima of blurred max(R, G, B) with top-hat ≥ `PEAK_MARGIN` (import `_background`, `_ring` from `track_decode`). Per colour print: count of peaks; median ring mean R, G, B (`RING_PX`); median blurred core peak per channel and on gray; fraction of cores with any channel ≥ `SATURATED`; median green score G − R and red score (R − max(G, B)) / R over the ring's quadrants (second-least, as the detector); and the same two scores for peaks in frames with no lit block colour (room lights). No tests (throwaway).
+- [ ] **Step 2:** Write `.superpowers/strip_colours.py VIDEO`. The clip is filmed with the camera resting still (Step 4), so lights keep their pixel positions. Peaks: local maxima of blurred max(R, G, B) with top-hat ≥ `PEAK_MARGIN` (import `_background`, `_ring` from `track_decode`). A peak position present in ≥ 90% of all frames (within 3 px) is a **room light**; every other peak is a **bulb**, labelled with its frame's block colour (the dominant channel over that frame's bulb peaks; white = all three within 20%). **Background** = 2000 random ring positions per colour pass at least 30 px from any peak. For bulbs per colour, room lights and background print the 1st, 5th, 50th, 95th, 99th percentile and max of: green score G − R and red score (R − max(G, B)) / R (second-least quadrant, as the detector), ring mean G + R, ring c = (G − R) / (G + R); for bulbs also blurred core peak per channel and on gray, ring mean R, G, B, and the fraction of cores with any channel ≥ `SATURATED`. Room lights are sampled in every frame, whatever block is lit. No tests (throwaway).
 - [ ] **Step 3:** Commit sketch, justfile, README: `feat(test_strips): LED_BRIGHTNESS override for the colour measurement clip`.
-- [ ] **Step 4:** Tell the owner what to record (spec section 0: `just pio <port> test_strips -DLED_BRIGHTNESS=<calibration level>`, calibration room and camera, tree ~half the frame, start before the first block, ≥ 32 s). Continue with Task 2 meanwhile; Task 8 needs the clip.
+- [ ] **Step 4:** Tell the owner what to record (spec section 0: `just pio <port> test_strips -DLED_BRIGHTNESS=<calibration level>`, calibration room and room lights as for calibration, the calibration camera resting still (not handheld), tree ~half the frame, start before the first block, ≥ 32 s). Continue with Task 2 meanwhile; Task 8 needs the clip.
 
 ### Task 2: Synthetic red bulbs
 
@@ -76,17 +76,17 @@
 - Produces (Task 4 relies on these):
   - `_ring_quads(plane: np.ndarray, xy: np.ndarray, a: float) -> np.ndarray` — (K, 4) mean of `plane` (H, W) over each ring quadrant at scale `a`, off-image pixels not voting, NaN for an empty quadrant. Same quadrant layout as today's `_ring`.
   - `_colour_scores(bgr, xy, a, val) -> tuple[np.ndarray, np.ndarray, np.ndarray]` — (green, red, scale) per point. green = second-least quadrant of G − R; red = second-least quadrant of (R − max(G, B)) / R, the ratio taken per quadrant as mean(R − max(G, B)) / mean(R) (0 where mean R is 0). Second-least falls back to least when fewer than two finite quadrants (as now). Rings at `a × scale` with scale 1; where neither score passes and `val >= SATURATED`, retry at 2 then 4 and keep the first scale where one passes; `scale` (int, 1/2/4) is the ring the returned scores came from.
-  - Constants: `RED_MIN = 0.35` (provisional), `COLOUR_MIN = 20` unchanged.
+  - Constants: `RED_MIN = 0.35` (provisional), `COLOUR_MIN = 20` unchanged, new `FLOOR_SKIP = 4`.
 
 - [ ] **Step 1: Failing tests** in `tests/test_tracking.py`:
   - `test_detect_blobs_red`: 10 red dots amp 230 sigma 2 at random positions → all found, < 1 px.
   - `test_detect_blobs_rejects_warm_and_yellow`: green amp 230 at (800, 400) and red amp 230 at (1200, 400) are found; a warm-white lamp (channels B, G, R = 0.5, 0.8, 1.0 × amp 230, sigma 2, added as a neutral-style dot per channel) at (400, 400), the same lamp saturated (amp 2000, sigma 4) at (400, 800), and a yellow bulb (equal green and red light, amp 115 each, i.e. a colour switch mid-exposure) at (1600, 400) → exactly the two bulbs found. (`_frame` needs a per-channel dot: add `warm=()` taking (x, y, amp, sigma, (b, g, r)).)
-  - `test_detect_blobs_steady_red_lights_do_not_hide_red_bulbs`: 20 red bulbs amp 160 plus 2 red lights amp 3000 sigma 6 → all 20 bulbs found.
+  - `test_detect_blobs_steady_red_lights_do_not_hide_red_bulbs`: 20 red bulbs amp 160 plus 2 red lights amp 3000 sigma 6 → all 20 bulbs found (today's rule fails it: the lights' gray ≈ 148 sets a floor ≈ 104 over bulbs at ≈ 92).
   - `test_detect_blobs_single_colour_frames`: 20 green only; 20 red only → each 20 found, no `RuntimeWarning` (`pytest.warns` not raised: use `warnings.catch_warnings(); simplefilter("error")`).
   - `test_detect_blobs_dim_red_beside_bright_green`: 20 green amp 230 and 20 red amp 120 (dimmer on gray) → all 40 found (per-class floor).
   - Existing detector tests parametrized where cheap: `test_detect_blobs_close_up_white_core` over colour (red glow added to R instead of G).
 - [ ] **Step 2:** Run `-k detect_blobs` → new tests FAIL.
-- [ ] **Step 3: Implement.** In `_detect_blobs`: candidate image = blurred `np.maximum(R, G)` (replaces `g` everywhere it means "the bulbs' channel", including `_suppress`'s valley line); scores via `_colour_scores`; classes `is_g = green >= COLOUR_MIN`, `is_r = red >= RED_MIN` (exclusive in practice: one needs G > R, the other R > G; if both, green wins); brightness floor per class exactly as today's rule (wide close-ups excluded from the reference unless the class has nothing else) and skipped for an empty class; suppression key `[max(green / COLOUR_MIN, red / RED_MIN), val]`. Update the constants block comments (both colours, the CODE colour tie to the sketch's `LED_GREEN` / `LED_RED`). Delete `_ring_green`.
+- [ ] **Step 3: Implement.** In `_detect_blobs`: candidate image = blurred `np.maximum(R, G)` (replaces `g` everywhere it means "the bulbs' channel", including `_suppress`'s valley line); scores via `_colour_scores`; classes `is_g = green >= COLOUR_MIN`, `is_r = red >= RED_MIN` (exclusive in practice: one needs G > R, the other R > G; if both, green wins); brightness floor per class: today's rule (wide close-ups excluded from the reference unless the class has nothing else) with the class's `FLOOR_SKIP` brightest peaks dropped before the `FLOOR_PCTL` percentile; a class with ≤ `FLOOR_SKIP` peaks gets no floor (an empty class too); suppression key `[max(green / COLOUR_MIN, red / RED_MIN), val]`. Update the constants block comments (both colours, the CODE colour tie to the sketch's `LED_GREEN` / `LED_RED`). Delete `_ring_green`.
 - [ ] **Step 4:** Run `.env/bin/pytest -q -m "not slow"` → all pass (synthetic videos are still green/OFF here; the detector still finds green).
 - [ ] **Step 5:** Commit `feat(track): detector finds green or red bulbs, per-colour brightness floor`.
 
@@ -98,7 +98,7 @@ The renderer switch and the sampler land together: either alone breaks the pipel
 - Modify: `src/xmas_lights/track_decode.py` (`Track`, `_Live`, `scan_video` sampling, delete `_sample`)
 - Modify: `src/xmas_lights/sfm_triangulate.py:89-95` (`observations`)
 - Modify: `tests/synth.py` (`bulb_on` → `bulb_green`, `render_video`)
-- Test: `tests/test_tracking.py`, `tests/test_triangulate.py`, `tests/test_decode.py` (Track constructors gain `merged`)
+- Test: `tests/test_tracking.py`, `tests/test_triangulate.py`, `tests/test_decode.py` (Track constructors gain `merged`; `test_parked_overlap_never_decodes_wrong_id` renderer)
 
 **Interfaces:**
 - Consumes: `_ring_quads`, `_colour_scores` (Task 3); `bulb_bgr(light, background, red)` (Task 2).
@@ -109,13 +109,14 @@ The renderer switch and the sampler land together: either alone breaks the pipel
   - `tests/synth.py`: `bulb_green(scene, t0, t1) -> np.ndarray` (N,) float, the fraction of [t0, t1] each bulb shows green. `render_video` draws every visible bulb every frame: green light amp `230 × f`, red light `230 × (1 − f)` with f = `bulb_green(scene, t, t + frame_interval / 2)`; mirror reflections the same in both colours (amp 140); the steady green distractor stays; add a steady warm-white lamp (B, G, R = 0.5, 0.8, 1.0 × 230) at `WARM_LAMP = np.array([1.2, -1.6, 0.4])`, drawn when `distractor=True`.
 
 - [ ] **Step 1: Failing tests.**
-  - `test_colour_sample_signs`: frame with 5 green and 5 red bulbs (amp 230) on a background of 30 → c > 0.3 for green, < −0.3 for red; a point on plain background → NaN.
+  - `test_colour_sample_signs`: frame with 5 green and 5 red bulbs (amp 230) on a background of 30 → c > 0.3 for green, < −0.3 for red; a point on that plain background (G + R = 60 ≥ `MIN_RING_LIGHT`) → finite, |c| < 0.05; a point on a background of 15 (G + R = 30) → NaN.
   - `test_colour_sample_close_up` (parametrize colour × `core_px` 4, 10, 14, same construction as `test_detect_blobs_close_up_white_core`) → sign correct and |c| > 0.2.
   - `test_static_camera_tracks_every_bulb`: `make_scene(n_bulbs=30, seconds=8, orbit_deg=0)` rendered with `distractor=False`; scan → exactly one track per visible bulb (`match_tracks` labels unique, count = visible bulbs), each spanning all frames, `detected` True in every frame whose exposure window lies inside one slot.
   - `test_observations_keep_unreadable_colour`: Track with `intensity=[1, nan, 1, 1]`, `merged` all False → all 4 frames observed; with `merged=[F, T, F, F]` → frames 0, 2, 3 (replaces `test_observations_skip_merged_detections`).
   - Replace `test_track_samples_are_consistent`'s coasting assertions: detected fraction ≥ 0.9; on detected frames in the middle half of a slot, sign(c) equals the truth colour of the matched bulb in ≥ 95% of samples.
   - Keep `test_reappearing_bulb_outside_coast_gate_stays_one_track` unchanged: coasting through a real loss still exists.
   - Rename `test_scan_tracks_bulbs_through_off_slots` → `test_scan_tracks_bulbs`; body unchanged.
+  - Migrate `test_parked_overlap_never_decodes_wrong_id` (`tests/test_decode.py`), which renders green/OFF frames itself: every bulb drawn every frame, green when `on(i, t)`, else red (same amplitudes, A's dimming applies to both colours), via `bulb_bgr(green, red=red)`. Keep every assertion (no wrong ID, statics all decode, the park holds two whole words). The parked pair now mixes colours (green + red = yellow when they differ): it may go undetected or unreadable there, which is fine; a wrong ID is not.
 - [ ] **Step 2:** Run → new tests FAIL.
 - [ ] **Step 3: Implement.** In `scan_video`: c = `_colour_sample(bgr, xy, s)` for tracks detected this frame, NaN for coasting tracks; merged detections get `merged=True` and c NaN; drop the coasted-window erasure and `_sample` (and its part of `test_kdtree_paths_match_dense_reference`). `_Live` keeps a `merged` list; `finish()` trims it like the others. Constructors in tests pass `merged=np.zeros(n, bool)`. `cli.py:106` wording: "merged blobs (colour not used)".
 - [ ] **Step 4:** `.env/bin/pytest -q -m "not slow"` → all pass, including `test_cli_full_orbit_writes_header` and `test_end_to_end_synthetic_video`. If a pipeline test fails only at the contrast gate (`track_levels` contrast < 6 on decodable tracks), do Task 5 before committing and commit both together; never lower `min_contrast`.
@@ -143,9 +144,9 @@ The renderer switch and the sampler land together: either alone breaks the pipel
 
 **Files:**
 - Modify: `src/xmas_lights/track_decode.py` (`MAX_ON_MS`, `MIN_OFF_MS`, `_Live.on_since`, the anchor filter in `_predict` and its comment)
-- Test: `tests/test_tracking.py` (delete `test_coast_through_all_off_ignores_lamp_at_other_depth`)
+- Test: `tests/test_tracking.py` (`test_coast_through_all_off_ignores_lamp_at_other_depth` → `test_synchronized_switch_ignores_lamp_at_other_depth`)
 
-- [ ] **Step 1:** Delete the test (spec section 3); anchors become tracks detected in both of the last two frames.
+- [ ] **Step 1:** Rewrite the test for the new code (spec section 3; Codex plan review): same geometry (bulbs A, B 20 px apart moving left 1 px/frame, a lamp 15 px below moving right 0.85 px/frame, parametrized steady / one dropout), but A and B are always lit, green before frame 20 and red after, with frame 20 yellow (equal green and red light) for both: the preamble's green->red edge, where every bulb switches together. Assert each track's detections belong to one object and the detection count (A and B in 39 frames each, plus the lamp's). Run it against the current code first → passes (record that), then after Step 2 → still passes. Anchors become tracks detected in both of the last two frames.
 - [ ] **Step 2:** Remove the code and constants; `grep -rn "MAX_ON_MS\|MIN_OFF_MS\|on_since" src tests scripts` → nothing.
 - [ ] **Step 3:** `.env/bin/pytest -q -m "not slow"` → all pass.
 - [ ] **Step 4:** Commit `refactor(track): drop the steady-light anchor rule; bulbs are always lit`.
@@ -164,7 +165,7 @@ The renderer switch and the sampler land together: either alone breaks the pipel
 ### Task 8: Measured constants (blocked until the owner's test_strips clip exists)
 
 - [ ] **Step 1:** Ask the owner for the clip path if not given. Run `.env/bin/python .superpowers/strip_colours.py <clip>`.
-- [ ] **Step 2:** Set from the numbers (spec section 0): `LED_GREEN` / `LED_RED` so green and red have equal median blurred core peak on max(R, G) (lower the brighter one, other stays 255); `RED_MIN` between the median red-bulb red score and the room lights' highest red score (if they overlap, stop and report to the owner); re-check `COLOUR_MIN` 20 against the green bulbs; `MIN_RING_LIGHT` below the 5th percentile of bulb ring G + R and above the dark background's. Remove the provisional comments; each constant's comment cites the clip measurement. If the colours differ in brightness on camera, update `tests/synth.py` red amplitude to keep the same ratio (spec section 5).
+- [ ] **Step 2:** Set from the numbers (spec section 0): `LED_GREEN` / `LED_RED` so green and red have equal median blurred core peak on max(R, G); where most cores of either colour clip (`SATURATED`), balance on the median ring mean of the bulb's own channel instead. Lower the brighter colour by the ratio, the other stays 255; if the ratio is beyond 2x, stop and report. `RED_MIN` between the red bulbs' 5th percentile red score and the room lights' max red score; `MIN_RING_LIGHT` between the background's 95th percentile and the bulbs' 5th percentile of ring G + R; re-check `COLOUR_MIN` 20 the same way against green bulbs and room lights. If any pair overlaps, stop and report to the owner with the numbers. Lowering a level scales its ring scores: `RED_MIN` is a ratio and does not move; check `COLOUR_MIN` against the green 5th percentile × (`LED_GREEN` / 255). Replace the provisional comments with ones citing the clip, and note that the first walk-around re-checks them (Task 9). If the colours differ in brightness on camera, update `tests/synth.py` red amplitude to keep the same ratio (spec section 5).
 - [ ] **Step 3:** Record the numbers in the spec's Acceptance section (step-0 line).
 - [ ] **Step 4:** `.env/bin/pytest -q -m "not slow"` → all pass; `pio run` for the sketch.
 - [ ] **Step 5:** Commit `feat: colour levels and thresholds from the test_strips measurement`.
@@ -173,4 +174,7 @@ The renderer switch and the sampler land together: either alone breaks the pipel
 
 - [ ] **Step 1:** `.env/bin/pytest -q` (slow SfM included) → all pass; record the count and head commit.
 - [ ] **Step 2:** Reviews per the owner's standing instructions (superpowers code review + Codex read-only, in parallel, on `master..HEAD`).
-- [ ] **Step 3:** Hand back: the owner records a red/green walk-around; acceptance (spec) compares with `tree_calib_wide.mp4` (201 decoded, 87 reconstructed, scan 94 s) and needs ≥ 201 decoded IDs, ambiguous count 0, spacing gate passing.
+- [ ] **Step 3:** Hand back. Real-recording acceptance stays **pending** in the spec until the owner records a red/green walk-around (same room, comparable walk). Then:
+  - `xmas-calibrate` on it, plus a scratch script (`.superpowers/acceptance.py`) over `scan_video` / `assign_ids` output reporting: detections per frame by colour class (green, red; ratio < 0.8 means the levels need retuning, back to Task 8 Step 2 with the walk-around numbers), track length percentiles, fraction of track ends within one frame of a colour edge, decoded IDs, reconstructed bulbs, scan time; side by side with `tree_calib_wide.mp4` (201 decoded, 87 reconstructed, scan 94 s).
+  - Pass: decoded IDs ≥ 201, ambiguous count 0, the continuity gate (consecutive IDs within 3x median spacing) passes, and a physical ID check: with the new header flashed in `xmas_light_alexa`, the owner runs a height-ordered pattern and confirms no bulb lights out of place. Report which bulbs that check covers (all reconstructed ones).
+  - Results go in the spec's Acceptance section.

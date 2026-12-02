@@ -117,12 +117,14 @@ The numbers go into the spec's acceptance section and the code comments.
 - A bulb caught by the exposure while switching colour looks yellow and fails both tests: it is
   missed for about one frame and its track coasts through it (accepted; the slot value is read from
   the middle half of the slot anyway). Steady red lights (standby LEDs, ornaments) that pass are steady
-  lights: they never decode. The floor below is a 99th percentile per class, so one or two such
-  lights among a few hundred bulbs do not raise it.
+  lights: they never decode. A 99th percentile alone does not ignore them: with about 100 red bulbs
+  in view, two bright red lights are the top 2%. The floor's reference therefore skips each class's
+  `FLOOR_SKIP` (4) brightest peaks before taking the percentile (Codex plan review).
   The close-up retry (`SATURATED`, rings at 2x and 4x) applies to both scores.
 - Brightness floor: computed per colour class, each against its own class's FLOOR_PCTL reference
-  (green-passing peaks vs green, red vs red), so a dimmer colour on camera is not cut by the
-  brighter one. In the preamble's all-green and all-red slots one class is empty and only the other
+  (green-passing peaks vs green, red vs red) after dropping that class's `FLOOR_SKIP` brightest
+  peaks, so a dimmer colour on camera is not cut by the brighter one and a few steady lights do not
+  raise it. A class with at most `FLOOR_SKIP` peaks gets no floor. In the preamble's all-green and all-red slots one class is empty and only the other
   floor applies.
 - Suppression key: the stronger of the two colour scores first (was: greenest first).
 - Return value unchanged: centroids `(K, 2)` and the merged flags (all False).
