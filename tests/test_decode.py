@@ -19,7 +19,7 @@ def make_track(bulb_id, t_ms, period=SLOT_MS, t0=0.0, gain=None, noise=5.0, rng=
     g = 1.0 if gain is None else gain
     inten = (30 + 170 * on) * g + rng.normal(0, noise, len(t_ms))
     n = len(t_ms)
-    return Track(np.arange(n), t_ms, np.zeros((n, 2)), on.copy(), inten)
+    return Track(np.arange(n), t_ms, np.zeros((n, 2)), on.copy(), inten, np.zeros(n, bool))
 
 
 def test_track_levels_not_median():
@@ -82,7 +82,7 @@ def test_fit_clock_rejects_no_preamble():
     for _ in range(50):
         on = rng.random(len(t) // 3).repeat(3) < 0.5  # random 100 ms blinking
         tracks.append(Track(np.arange(len(t)), t, np.zeros((len(t), 2)), on,
-                            30 + 170 * on + rng.normal(0, 5, len(t))))
+                            30 + 170 * on + rng.normal(0, 5, len(t)), np.zeros(len(t), bool)))
     with pytest.raises(CalibrationError, match="clock not found"):
         fit_clock(tracks)
 
@@ -214,7 +214,7 @@ def test_decode_dense_scene_floor(dense_scan):
 
 
 def test_parked_overlap_never_decodes_wrong_id(tmp_path):
-    """Bulb A parks 2 px from bulb B for three words while dimming: a both-ON blob mixes their words
+    """Bulb A parks 2 px from bulb B for three words while dimming: one blob mixes their colours
     (and could form a parity-valid third ID); no accepted ID may be wrong. At 1.33 sigma apart the pair
     looks like one brighter bulb, so its samples are not erased: decoding alone must reject the mix."""
     A, B = 21, 42
@@ -244,12 +244,12 @@ def test_parked_overlap_never_decodes_wrong_id(tmp_path):
 
     out = cv2.VideoWriter(str(tmp_path / "v.mp4"), cv2.VideoWriter_fourcc(*"mp4v"), fps, (w, h))
     for t in t_ms:
-        light = np.zeros((h, w), np.float32)
+        light, red = np.zeros((h, w), np.float32), np.zeros((h, w), np.float32)
         pos, (_, amp_a) = truth(t), a_state(t)
-        for i, p in pos.items():
-            if on(i, t) and p[0] < w - 4:
-                _add_dot(light, p[0], p[1], amp_a if i == A else 180 if i == B else 230, sigma)
-        out.write(bulb_bgr(light))
+        for i, p in pos.items():  # always lit: green for 1, red for 0
+            if p[0] < w - 4:
+                _add_dot(light if on(i, t) else red, p[0], p[1], amp_a if i == A else 180 if i == B else 230, sigma)
+        out.write(bulb_bgr(light, red=red))
     out.release()
     scan = scan_video(tmp_path / "v.mp4", tmp_path / "kf", n_keyframes=2)
     clock = fit_clock(scan.tracks)

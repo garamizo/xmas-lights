@@ -103,7 +103,7 @@ def run(video: Path, header: Path | None, force: bool) -> int:
     code = 0 if passed or force else 2
     print(f"reconstructed {(status == 'ok').sum()} / filled {filled.sum()} / ambiguous "
           f"{(status == 'ambiguous').sum()} / total {n}")
-    print(f"merged blobs (intensity not used) {scan.merged_fraction:.1%} of detections")
+    print(f"merged blobs (colour not used) {scan.merged_fraction:.1%} of detections")
     print(f"median reprojection error {np.median(rms) if rms else float('nan'):.2f} px at 1080p")
     for _, ok, msg in gates:
         print(f"  {'PASS' if ok else 'FAIL'} {msg}")

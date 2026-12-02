@@ -1,5 +1,6 @@
 """Single streaming video pass: frames, bulb blob tracks with intensity samples, and keyframes."""
 import logging
+import warnings
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -43,7 +44,7 @@ SATURATED = 250  # blurred max(R, G) at the peak
 NEIGHBOR_PX = 80
 GATE_PX, GATE_GROWTH_PX = 6, 2  # gate radius, plus this per coasted frame
 MIN_NEIGHBORS = 1  # a track counts as its own neighbour: LK corners (background) suffer parallax
-SAMPLE_HALF = 2  # 5x5 window
+MIN_RING_LIGHT = 40  # ring mean G + R below this: too dark to read a colour. provisional: replaced from the test_strips clip (plan Task 8)
 MAX_COAST_MS = 3 * SLOT_MS
 MAX_ON_MS = 5 * SLOT_MS  # a bulb is never ON longer than 4 slots; a light seen longer is steady
 MIN_OFF_MS = 0.75 * SLOT_MS  # a shorter gap between detections is a dropout, not a blink
@@ -249,7 +250,8 @@ class Track:
     t_ms: np.ndarray
     xy: np.ndarray
     detected: np.ndarray
-    intensity: np.ndarray  # NaN = discarded sample
+    intensity: np.ndarray  # colour value c in [-1, 1] (green > 0, red < 0); NaN = coasting or unreadable
+    merged: np.ndarray  # bool: the detection was a merged blob, its centroid between two bulbs
 
 
 @dataclass
@@ -263,7 +265,7 @@ class Scan:
 
 class _Live:
     def __init__(self, k, t, xy):
-        self.frames, self.t, self.xy, self.det, self.inten = [], [], [], [], []
+        self.frames, self.t, self.xy, self.det, self.inten, self.merged = [], [], [], [], [], []
         self.t_det, self.n_det, self.vel = t, None, None
         self.add(k, t, xy, True)
 
@@ -285,7 +287,7 @@ class _Live:
     def finish(self) -> Track:
         n = self.n_det  # drop the trailing coast
         return Track(np.array(self.frames[:n]), np.array(self.t[:n]), np.array(self.xy[:n]),
-                     np.array(self.det[:n]), np.array(self.inten[:n], float))
+                     np.array(self.det[:n]), np.array(self.inten[:n], float), np.array(self.merged[:n], bool))
 
 
 def _near_pairs(a, b, r):
@@ -374,12 +376,31 @@ def _associate(pred, gates, dets):
     return [(a, b) for a, b in zip(i[first].tolist(), j[first].tolist()) if a not in ended], ended
 
 
-def _sample(gray, xy, half):
-    """Max of the (2 half + 1)^2 window around each xy (N, 2), clipped to the image; xy must lie in it."""
-    pad = cv2.copyMakeBorder(gray, half, half, half, half, cv2.BORDER_CONSTANT, value=0)  # 0 never wins a max
-    peak = cv2.dilate(pad, np.ones((2 * half + 1, 2 * half + 1), np.uint8))
-    x, y = (np.rint(xy).astype(int) + half).T
-    return peak[y, x].astype(float)
+def _colour_sample(bgr: np.ndarray, xy: np.ndarray, a: float) -> np.ndarray:
+    """Colour value c in [-1, 1] at each xy (N, 2): (G - R) / (G + R) of the glow ring, green > 0, red < 0.
+
+    From the ring, not the core: both colours clip to white there. The ring is the one the detector's
+    colour test used (_colour_scores), so a close-up bulb whose white core fills the normal ring is read
+    farther out. Per quadrant, then the median: a neighbour's glow spoils one quadrant at most. NaN where
+    the ring is too dark (mean G + R < MIN_RING_LIGHT) or off the image."""
+    out = np.full(len(xy), np.nan)
+    if not len(xy):
+        return out
+    g = cv2.GaussianBlur(np.maximum(bgr[..., 1], bgr[..., 2]), (0, 0), max(0.5, a))
+    ij = np.clip(np.rint(xy).astype(int), 0, [bgr.shape[1] - 1, bgr.shape[0] - 1])
+    _, _, scale = _colour_scores(bgr, xy, a, g[ij[:, 1], ij[:, 0]].astype(float))
+    gr, rr = bgr[..., 1].astype(np.float32), bgr[..., 2].astype(np.float32)
+    for k in np.unique(scale):
+        sel = scale == k
+        qg, qr = _ring_quads(gr, xy[sel], k * a), _ring_quads(rr, xy[sel], k * a)
+        with np.errstate(invalid="ignore", divide="ignore"):
+            cq = np.where(qg + qr > 0, (qg - qr) / (qg + qr), np.nan)
+            light = np.nanmean(qg + qr, 1)
+        with warnings.catch_warnings():  # all-NaN rows: off the image
+            warnings.simplefilter("ignore", RuntimeWarning)
+            c = np.nanmedian(cq, 1)
+        out[sel] = np.where(light >= MIN_RING_LIGHT, c, np.nan)
+    return out
 
 
 def _duration_ms(path):
@@ -465,21 +486,18 @@ def scan_video(path, keyframe_dir: Path, n_keyframes: int = 250, seed: int = 0) 
         live = survivors + [_Live(k, t, dets[j]) for j in new]
         det_of = np.array(det_of + new, int)
 
-        half = max(1, round(SAMPLE_HALF * s))
-        xy = np.array([tr.xy[-1] for tr in live]).reshape(-1, 2)
-        inten = _sample(gray, xy, half)
-        erased = np.zeros(len(live), bool)
-        # a merged blob is still used for position, but its intensity is an erasure
+        # colour of detected tracks only: with no dark state, a value at a coasting track's predicted
+        # position could only come from the wrong place (missing is better than wrong)
         on = det_of >= 0
-        # by centroid, as before: distinct blobs (a ring around a dot) can share one
-        if merged.any() and on.any():
-            erased[on] = cKDTree(dets[merged]).query(dets[det_of[on]])[0] == 0  # 0 only for equal coordinates
-        # a coasted window holding another track's detection would sample that bulb instead
-        if len(dets) and (~on).any():
-            erased[~on] = cKDTree(dets).query(xy[~on], p=np.inf)[0] <= half + 0.5
-        inten[erased] = np.nan
-        for tr, v in zip(live, inten.tolist()):
+        inten = np.full(len(live), np.nan)
+        is_merged = np.zeros(len(live), bool)
+        if on.any():
+            inten[on] = _colour_sample(bgr, dets[det_of[on]], s)
+            is_merged[on] = merged[det_of[on]]
+        inten[is_merged] = np.nan  # a merged blob is still used for position, but its colour mixes two bulbs
+        for tr, v, m in zip(live, inten.tolist(), is_merged.tolist()):
             tr.inten.append(v)
+            tr.merged.append(m)
         prev_gray = gray
 
     if t0 is None:

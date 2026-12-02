@@ -5,11 +5,11 @@ import numpy as np
 import pytest
 from scipy.optimize import linear_sum_assignment
 
-from synth import _add_dot, bulb_bgr, make_scene, project, render_video
+from synth import _add_dot, bulb_bgr, bulb_green, make_scene, project, render_video
 from xmas_lights import CalibrationError
 from xmas_lights.blinkcode import SLOT_MS, WORD_SLOTS
-from xmas_lights.track_decode import (MIN_NEIGHBORS, _associate, _detect_blobs, _local_motion, _sample, detect_blobs,
-                                     read_frames, scan_video)
+from xmas_lights.track_decode import (MIN_NEIGHBORS, _associate, _colour_sample, _detect_blobs, _local_motion,
+                                     detect_blobs, read_frames, scan_video)
 
 
 @pytest.fixture(scope="module")
@@ -296,7 +296,7 @@ def test_associate_ends_ambiguous_tracks():
 
 
 def test_kdtree_paths_match_dense_reference():
-    """_local_motion, _associate and _sample against the dense formulas they replaced, on clustered points."""
+    """_local_motion and _associate against the dense formulas they replaced, on clustered points."""
     rng = np.random.default_rng(1)
     for _ in range(30):
         pos = rng.uniform(0, 60, (rng.integers(0, 80), 2)).round(1)  # rounding makes exact-radius ties
@@ -327,10 +327,6 @@ def test_kdtree_paths_match_dense_reference():
         assert ended == want_ended
         assert pairs == [(int(r), int(c)) for r, c in zip(rows, cols) if ok[r, c]]
 
-    gray = rng.integers(0, 256, (40, 50), dtype=np.uint8)
-    xy = np.array([[0, 0], [49.4, 39.6], [10.5, 20.5], [11.5, 3.2], [25, 0.4]])
-    want = [float(gray[max(round(y) - 2, 0):round(y) + 3, max(round(x) - 2, 0):round(x) + 3].max()) for x, y in xy]
-    assert _sample(gray, xy, 2).tolist() == want
 
 
 def test_reappearing_bulb_outside_coast_gate_stays_one_track(tmp_path):
@@ -406,7 +402,7 @@ def test_synth_scene_has_three_complete_words():
     assert first + 3 * SLOT_MS * WORD_SLOTS <= scene.t_ms[-1]
 
 
-def test_scan_tracks_bulbs_through_off_slots(short_scan):
+def test_scan_tracks_bulbs(short_scan):
     scene, scan = short_scan
     n = len(scene.t_ms)
     assert len(scan.frame_t_ms) == n and scan.image_size == scene.size
@@ -426,16 +422,67 @@ def test_scan_tracks_bulbs_through_off_slots(short_scan):
 
 
 def test_track_samples_are_consistent(short_scan):
-    _, scan = short_scan
+    scene, scan = short_scan
     for tr in scan.tracks:
-        assert len(tr.frames) == len(tr.t_ms) == len(tr.xy) == len(tr.detected) == len(tr.intensity)
+        n = len(tr.frames)
+        assert n == len(tr.t_ms) == len(tr.xy) == len(tr.detected) == len(tr.intensity) == len(tr.merged)
         assert np.all(np.diff(tr.frames) == 1)
         assert tr.detected[0] and tr.detected[-1]
-    # coasting through OFF slots: some samples are not detections, and their intensity is low
+        assert np.isnan(tr.intensity[~tr.detected]).all()  # coasting: no colour from a predicted position
+    # bulbs are always lit: tracks rarely coast
     det = np.concatenate([tr.detected for tr in scan.tracks])
-    inten = np.concatenate([tr.intensity for tr in scan.tracks])
-    assert (~det).sum() > 0.2 * det.size
-    assert np.nanmedian(inten[~det]) < np.nanmedian(inten[det]) - 100
+    assert det.mean() >= 0.9, det.mean()
+    # the colour value follows the bulb's code: green (1) positive, red (0) negative
+    dt = scene.t_ms[1] - scene.t_ms[0]
+    agree = []
+    for tr, lab in zip(scan.tracks, match_tracks(scene, scan.tracks)):
+        if lab < 0:
+            continue
+        for t, d, c in zip(tr.t_ms, tr.detected, tr.intensity):
+            frac = ((t - scene.word_offset_ms) / SLOT_MS) % 1
+            if d and np.isfinite(c) and 0.25 <= frac < 0.75:
+                agree.append((c > 0) == (bulb_green(scene, t, t + dt / 2)[lab] > 0.5))
+    assert len(agree) > 1000 and np.mean(agree) >= 0.95, (len(agree), np.mean(agree))
+
+
+@pytest.mark.parametrize("colour", ["green", "red"])
+def test_colour_sample_signs(colour):
+    green = [(200 + 150 * i, 300, 230, 2) for i in range(5)]
+    red = [(200 + 150 * i, 700, 230, 2) for i in range(5)]
+    bgr = _frame(green, red=red, background=np.full((1080, 1920), 30.0))
+    xy = np.array([(x, y) for x, y, _, _ in (green if colour == "green" else red)] + [(1500, 500)], float)
+    c = _colour_sample(bgr, xy, 1.0)
+    assert ((c[:5] > 0.3) if colour == "green" else (c[:5] < -0.3)).all(), c
+    assert np.isfinite(c[5]) and abs(c[5]) < 0.05, c[5]  # plain background: G + R = 60, readable and neutral
+    dark = _frame(green, background=np.full((1080, 1920), 15.0))
+    assert np.isnan(_colour_sample(dark, np.array([[1500.0, 500]]), 1.0)).all()  # G + R = 30: too dark to read
+
+
+@pytest.mark.parametrize("colour", ["green", "red"])
+@pytest.mark.parametrize("core_px", [4, 10, 14])
+def test_colour_sample_close_up(core_px, colour):
+    c = _colour_sample(_close_up(core_px, colour), np.array([[960.0, 540]]), 1.0)[0]
+    assert (c > 0.2) if colour == "green" else (c < -0.2), c
+
+
+def test_static_camera_tracks_every_bulb(tmp_path):
+    """Always lit: one track per bulb for the whole video, detected in every frame whose exposure does not
+    span the bulb's colour switch (a yellow frame coasts)."""
+    scene = make_scene(n_bulbs=30, seconds=8, orbit_deg=0)
+    render_video(scene, tmp_path / "v.mp4", distractor=False)
+    scan = scan_video(tmp_path / "v.mp4", tmp_path / "kf", n_keyframes=2)
+    n = len(scene.t_ms)
+    always = np.flatnonzero(np.all([project(scene, k)[1] for k in range(n)], axis=0))
+    assert len(always) >= 10
+    labels = match_tracks(scene, scan.tracks)
+    dt = scene.t_ms[1] - scene.t_ms[0]
+    pure = np.array([np.isin(bulb_green(scene, t, t + dt / 2), (0.0, 1.0)) for t in scene.t_ms])  # (frames, bulbs)
+    for b in always:
+        mine = [tr for tr, lab in zip(scan.tracks, labels) if lab == b]
+        assert len(mine) == 1, (b, len(mine))
+        tr = mine[0]
+        assert tr.frames[0] == 0 and tr.frames[-1] == n - 1, (b, tr.frames[0], tr.frames[-1])
+        assert tr.detected[pure[:, b]].all(), (b, np.flatnonzero(~tr.detected & pure[:, b]))
 
 
 def test_scan_keyframes_not_phase_locked(tmp_path):

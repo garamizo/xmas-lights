@@ -8,6 +8,8 @@ from xmas_lights.blinkcode import SLOT_MS, WORD_SLOTS, encode
 
 DISTRACTOR = np.array([-1.0, -1.8, 0.6])  # a constant lamp beside the tree
 MIRROR_X = -2.0  # vertical mirror plane x = MIRROR_X; reflects bulbs 0..9
+WARM_LAMP = np.array([1.2, -1.6, 0.4])  # a steady warm-white lamp: the colour test must reject it
+WARM_BGR = (0.5, 0.8, 1.0)
 # Bulbs glow in the calibration sketch's code colours, green (bit 1) or red (bit 0): a saturated core
 # turns whitish (the other channels at CORE_RB of the light), and a halo of the bulb's own colour,
 # HALO_PX wide (1080p), surrounds it at HALO_GAIN of the bulb's peak, whatever its core size, as on a
@@ -69,9 +71,16 @@ def project(scene: Scene, k: int, X: np.ndarray | None = None):
     return xy, inside & (np.sum(normal * (c - X), 1) > 0)
 
 
-def bulb_on(scene: Scene, t: float) -> np.ndarray:
-    slot = int(np.floor((t - scene.word_offset_ms) / SLOT_MS)) % WORD_SLOTS
-    return np.array([encode(i)[slot] for i in range(len(scene.points))])
+def bulb_green(scene: Scene, t0: float, t1: float) -> np.ndarray:
+    """Fraction of [t0, t1] each bulb shows green (bit 1); the rest of the time it shows red."""
+    words = np.array([encode(i) for i in range(len(scene.points))], float)
+    s0, s1 = (int(np.floor((t - scene.word_offset_ms) / SLOT_MS)) for t in (t0, t1))
+    out = np.zeros(len(scene.points))
+    for s in range(s0, s1 + 1):
+        a = max(t0, scene.word_offset_ms + s * SLOT_MS)
+        b = min(t1, scene.word_offset_ms + (s + 1) * SLOT_MS)
+        out += max(b - a, 0) * words[:, s % WORD_SLOTS]
+    return out / (t1 - t0)
 
 
 def _planes(room: bool, rng):
@@ -147,22 +156,33 @@ def render_video(scene: Scene, path, distractor=True, mirror=False, room=False) 
                                             np.float32((p[:2] / p[2]).T))
             cv2.warpPerspective(tex, H, (w, h), dst=img, borderMode=cv2.BORDER_TRANSPARENT)
         img = img.astype(np.float32)
-        light = np.zeros((h, w), np.float32)
-        on = bulb_on(scene, t)
+        light, red = np.zeros((h, w), np.float32), np.zeros((h, w), np.float32)
+        # a frame's exposure (half a frame interval) can span a colour switch: the two colours blend by time
+        f = bulb_green(scene, t, t + 500 / fps)
         xy, vis = project(scene, k)
-        for (x, y), v, o in zip(xy, vis, on):
-            if v and o:
-                _add_dot(light, x, y, 230, sigma)
+        for (x, y), v, g in zip(xy, vis, f):
+            if v:
+                _add_dot(light, x, y, 230 * g, sigma)
+                _add_dot(red, x, y, 230 * (1 - g), sigma)
         if mirror:
             mxy, _ = project(scene, k, mirrored)
-            for (x, y), o in zip(mxy, on[:10]):
-                if o and 0 <= x < w and 0 <= y < h:
-                    _add_dot(light, x, y, 140, sigma)
+            for (x, y), g in zip(mxy, f[:10]):
+                if 0 <= x < w and 0 <= y < h:
+                    _add_dot(light, x, y, 140 * g, sigma)
+                    _add_dot(red, x, y, 140 * (1 - g), sigma)
+        warm = None
         if distractor:
             (x, y), = project(scene, k, DISTRACTOR[None])[0]
             if 0 <= x < w and 0 <= y < h:
-                _add_dot(light, x, y, 230, sigma)
-        out.write(bulb_bgr(light, img))
+                _add_dot(light, x, y, 230, sigma)  # a steady green light: never blinks, never decodes
+            (x, y), = project(scene, k, WARM_LAMP[None])[0]
+            if 0 <= x < w and 0 <= y < h:
+                warm = np.zeros((h, w), np.float32)
+                _add_dot(warm, x, y, 230, sigma)
+        frame = bulb_bgr(light, img, red=red)
+        if warm is not None:
+            frame = np.clip(frame + warm[..., None] * np.array(WARM_BGR, np.float32), 0, 255).astype(np.uint8)
+        out.write(frame)
     out.release()
 
 

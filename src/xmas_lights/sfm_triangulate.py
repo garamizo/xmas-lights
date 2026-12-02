@@ -88,8 +88,8 @@ def observations(decoded: list[DecodedTrack], frame_indices: Iterable[int]) -> d
     obs = {}
     for k, d in enumerate(decoded):
         t = d.track
-        # NaN intensity on a detection = merged blob: its centroid sits between two bulbs
-        sel = np.isin(t.frames, keep) & t.detected & np.isfinite(t.intensity) & (t.t_ms >= d.t0_ms) & (t.t_ms <= d.t1_ms)
+        # a merged blob's centroid sits between two bulbs; an unreadable colour (NaN) still has a valid position
+        sel = np.isin(t.frames, keep) & t.detected & ~t.merged & (t.t_ms >= d.t0_ms) & (t.t_ms <= d.t1_ms)
         obs.setdefault(d.bulb_id, []).extend(
             (int(f), k, float(x), float(y)) for f, (x, y) in zip(t.frames[sel], t.xy[sel]))
     return obs

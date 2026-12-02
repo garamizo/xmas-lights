@@ -99,18 +99,25 @@ def test_reflection_with_coincidental_inlier_is_ambiguous():
     assert fit.status == "ambiguous" and np.isnan(xyz[0]).all()
 
 
-def test_observations_skip_merged_detections():
+def test_observations_keep_unreadable_colour():
+    """NaN colour only means the colour was unreadable: the centroid is still a valid observation.
+    A merged blob's centroid sits between two bulbs: not an observation."""
     n = 4
-    track = Track(frames=np.arange(n), t_ms=100.0 * np.arange(n), xy=np.zeros((n, 2)),
-                  detected=np.ones(n, bool), intensity=np.array([1.0, np.nan, 1.0, 1.0]))
-    obs = observations([DecodedTrack(track, 0, 0.0, 900.0, 1)], range(n))
-    assert [o[0] for o in obs[0]] == [0, 2, 3]
+
+    def obs_frames(merged):
+        track = Track(frames=np.arange(n), t_ms=100.0 * np.arange(n), xy=np.zeros((n, 2)), detected=np.ones(n, bool),
+                      intensity=np.array([1.0, np.nan, 1.0, 1.0]), merged=np.array(merged))
+        return [o[0] for o in observations([DecodedTrack(track, 0, 0.0, 900.0, 1)], range(n))[0]]
+
+    assert obs_frames([False] * 4) == [0, 1, 2, 3]
+    assert obs_frames([False, True, False, False]) == [0, 2, 3]
 
 
 def test_observations_respects_span_and_detection():
     n = 10
     track = Track(frames=np.arange(n), t_ms=100.0 * np.arange(n), xy=np.arange(2 * n, dtype=float).reshape(n, 2),
-                  detected=np.array([True] * 5 + [False] + [True] * 4), intensity=np.ones(n))
+                  detected=np.array([True] * 5 + [False] + [True] * 4), intensity=np.ones(n),
+                  merged=np.zeros(n, bool))
     decoded = [DecodedTrack(track, 7, 200.0, 800.0, 2), DecodedTrack(track, 9, 0.0, 900.0, 1)]
     obs = observations(decoded, [0, 2, 5, 6, 8, 9])
     assert obs[7] == [(2, 0, 4.0, 5.0), (6, 0, 12.0, 13.0), (8, 0, 16.0, 17.0)]
