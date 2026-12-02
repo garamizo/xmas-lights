@@ -35,6 +35,11 @@ def _green(bgr):
     return cv2.GaussianBlur(np.ascontiguousarray(bgr[..., 1]), (0, 0), max(0.5, _a(bgr)))
 
 
+def _ring_green(bgr, xy, a):
+    """The green/OFF detector's ring score (G - R, second-least quadrant); the lab predates red bulbs."""
+    return T._second_least(T._ring_quads(bgr[..., 1].astype(np.float32) - bgr[..., 2], xy, a))
+
+
 def _filters(bgr, xy, p):
     """The detector's colour test and per-frame brightness floor, switchable."""
     a, g = _a(bgr), _green(bgr)
@@ -44,12 +49,12 @@ def _filters(bgr, xy, p):
     ij = np.rint(xy).astype(int)
     wide = np.zeros(len(xy), bool)
     if p["colour"]:
-        green = T._ring_green(bgr, xy, a); ok = green >= p["green_over_red"] * 255
+        green = _ring_green(bgr, xy, a); ok = green >= p["green_over_red"] * 255
         val = g[ij[:, 1], ij[:, 0]]
         for k in (2, 4):
             redo = ~ok & ~wide & (val >= T.SATURATED)
             if redo.any():
-                green[redo] = T._ring_green(bgr, xy[redo], k * a); wide |= redo & (green >= p["green_over_red"] * 255); ok |= wide
+                green[redo] = _ring_green(bgr, xy[redo], k * a); wide |= redo & (green >= p["green_over_red"] * 255); ok |= wide
     if p["bright"] and ok.any():
         b = _gray(bgr, PX)[ij[:, 1], ij[:, 0]].astype(float)
         ref = ok & ~wide if (ok & ~wide).any() else ok

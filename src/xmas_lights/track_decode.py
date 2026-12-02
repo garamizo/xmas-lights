@@ -16,24 +16,30 @@ log = logging.getLogger(__name__)
 
 # pixel values are for 1080p and scale with the shorter image side (areas with its square)
 TOPHAT_PX = 41
-# bulb detection: local maxima of the lightly blurred green channel, then a colour test, then suppression
+# bulb detection: local maxima of the lightly blurred max(R, G) (a green bulb peaks in G, a red one in R),
+# then a colour test, then suppression
 PEAK_R_PX = 2  # local-maximum radius: small, so a brighter neutral peak can only hide a bulb closer than this
-PEAK_MARGIN = 40  # G levels above the top-hat background
-PEAK_FLOOR = 40  # G level, absolute minimum
-# Bulb-lit needles are green too: only brightness separates them, and gray more than G (a bulb's core is
-# white, a needle only green). Keep peaks that pass the colour test and whose blurred gray is within
-# FLOOR_FRAC of the frame's brightest such peaks (their FLOOR_PCTL percentile); per frame, so it needs no
-# history. Colour-passing peaks only: a bright lamp must not raise it. In an all-OFF slot it drops and
-# bulb-coloured steady light (a teal monitor) gets through; it never blinks, so it never decodes.
-FLOOR_FRAC, FLOOR_PCTL = 0.7, 99
+PEAK_MARGIN = 40  # max(R, G) levels above the top-hat background
+PEAK_FLOOR = 40  # max(R, G) level, absolute minimum
+# Bulb-lit needles take the bulbs' colour too: only brightness separates them, and gray more than one
+# channel (a bulb's core is white, a needle only coloured). Per colour class, keep peaks whose blurred gray
+# is within FLOOR_FRAC of that class's brightest peaks (their FLOOR_PCTL percentile after dropping the
+# FLOOR_SKIP brightest, so a few steady lights of bulb colour, e.g. red standby LEDs, do not raise it); per
+# frame, so it needs no history. Per class: a red bulb is dimmer on gray than a green one. Colour-passing
+# peaks only: a bright lamp must not raise it. A class with at most FLOOR_SKIP peaks gets no floor.
+FLOOR_FRAC, FLOOR_PCTL, FLOOR_SKIP = 0.7, 99, 4
 CENTROID_PX = 5  # sub-pixel position: weighted centroid of the core within this radius of the peak
 NMS_PX = 16  # one detection per bulb: a lit cap tip or split saturated plateau is a weaker peak nearby
 VALLEY = 0.75  # ...joined to the bulb without a real dip: cap tip 0.85, separate bulbs 6-12 px apart 0.4-0.6
-# The calibration sketch lights bulbs in CODE_COLOR CRGB(0, 255, 0): on camera the core saturates to
-# white but the glow ring around it stays green; wall, lamps and screens are neutral or warm.
+# The calibration sketch lights bulbs green (bit 1, LED_GREEN) or red (bit 0, LED_RED): on camera the core
+# saturates to white but the glow ring around it keeps the bulb's colour; wall, lamps and screens are
+# neutral or warm, and warm light (G close to R) fails both tests.
 RING_PX = (3, 7)
-COLOUR_MIN = 20  # mean G - mean R over the ring
-SATURATED = 250  # blurred G at the peak
+COLOUR_MIN = 20  # green: mean G - mean R over the ring
+# red: (mean R - mean max(G, B)) / mean R over the ring, a ratio so a bright warm lamp does not pass by
+# being bright
+RED_MIN = 0.35  # provisional: replaced from the test_strips clip (plan Task 8)
+SATURATED = 250  # blurred max(R, G) at the peak
 NEIGHBOR_PX = 80
 GATE_PX, GATE_GROWTH_PX = 6, 2  # gate radius, plus this per coasted frame
 MIN_NEIGHBORS = 1  # a track counts as its own neighbour: LK corners (background) suffer parallax
@@ -90,25 +96,52 @@ def _ring(a):
     return dy, dx, quad
 
 
-def _ring_green(bgr, xy, a):
-    """Second-least mean G - R over the four ring quadrants around each (x, y), counting pixels in the image.
-
-    A bulb glows green all around; a neutral peak with a bulb on one side is green on that side only.
-    G - R ignores neutral light behind the glow (a lit wall adds to both)."""
-    h, w = bgr.shape[:2]
+def _ring_quads(plane, xy, a):
+    """(K, 4) mean of plane (H, W) over each ring quadrant around each (x, y) at scale a, counting pixels in
+    the image; NaN for a quadrant with no pixel in the image."""
+    h, w = plane.shape
     dy, dx, quad = _ring(a)
     x, y = np.rint(xy[:, 0]).astype(int)[:, None] + dx, np.rint(xy[:, 1]).astype(int)[:, None] + dy
     inside = (x >= 0) & (x < w) & (y >= 0) & (y < h)
-    diff = np.subtract(bgr[..., 1], bgr[..., 2], dtype=np.int16)[np.clip(y, 0, h - 1), np.clip(x, 0, w - 1)]
-    diff = np.where(inside, diff, 0)  # off-image pixels do not vote
+    v = np.where(inside, plane[np.clip(y, 0, h - 1), np.clip(x, 0, w - 1)], 0)  # off-image pixels do not vote
     # sums per quadrant, not a matrix product: BLAS threads would compete with OpenCV's for the whole scan
-    s = np.stack([diff[:, quad == q].sum(1) for q in range(4)], 1)  # diagonals (-1) in no quadrant
+    s = np.stack([v[:, quad == q].sum(1) for q in range(4)], 1)  # diagonals (-1) in no quadrant
     n = np.stack([inside[:, quad == q].sum(1) for q in range(4)], 1)
     with np.errstate(invalid="ignore", divide="ignore"):
-        quads = s / n  # no pixel in the image: NaN
-    quads = np.sort(quads, 1)  # NaN last
-    # the second-least green quadrant: one quadrant may be spoiled (a bright neutral neighbour clips G there)
-    return np.where(np.isfinite(quads[:, 1]), quads[:, 1], quads[:, 0])
+        return s / n
+
+
+def _second_least(q):
+    """The second-least quadrant: one quadrant may be spoiled (a bright neutral neighbour clips it); the
+    least when only one is in the image. A bulb glows all around; a neutral peak with a bulb on one side
+    has its colour on that side only."""
+    q = np.sort(q, 1)  # NaN last
+    return np.where(np.isfinite(q[:, 1]), q[:, 1], q[:, 0])
+
+
+def _scores(bgr, xy, a):
+    b, g, r = (bgr[..., i].astype(np.float32) for i in range(3))
+    green = _second_least(_ring_quads(g - r, xy, a))  # G - R ignores neutral light behind the glow
+    qr = _ring_quads(r, xy, a)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        red = np.where(qr > 0, _ring_quads(r - np.maximum(g, b), xy, a) / qr, np.where(np.isnan(qr), np.nan, 0.0))
+    return green, _second_least(red)
+
+
+def _colour_scores(bgr, xy, a, val):
+    """(green, red, scale) per point: the colour scores of the ring at a x scale. Scale 1; a saturated peak
+    (val >= SATURATED) that passes neither test retries at 2 then 4: a close-up bulb's white core can fill
+    the ring. Shared by the detector and the colour sampler, so a close-up bulb that is found is also read."""
+    green, red = _scores(bgr, xy, a) if len(xy) else (np.zeros(0), np.zeros(0))
+    scale = np.ones(len(xy), int)
+    for k in (2, 4):
+        redo = (scale == 1) & ~((green >= COLOUR_MIN) | (red >= RED_MIN)) & (val >= SATURATED)
+        if redo.any():
+            g2, r2 = _scores(bgr, xy[redo], k * a)
+            ok = (g2 >= COLOUR_MIN) | (r2 >= RED_MIN)
+            idx = np.flatnonzero(redo)[ok]
+            green[idx], red[idx], scale[idx] = g2[ok], r2[ok], k
+    return green, red, scale
 
 
 def _same_object(g, p, q):
@@ -178,8 +211,8 @@ def _detect_blobs(bgr):
     against mixed words instead."""
     h, w = bgr.shape[:2]
     a = min(h, w) / 1080
-    # the bulbs' own channel: a dim bulb beside a brighter neutral light is still a maximum in G, not in gray
-    g = cv2.GaussianBlur(np.ascontiguousarray(bgr[..., 1]), (0, 0), max(0.5, a))  # a split saturated plateau has several
+    # the bulbs' own channel: a dim bulb beside a brighter neutral light is still a maximum in it, not in gray
+    g = cv2.GaussianBlur(np.maximum(bgr[..., 1], bgr[..., 2]), (0, 0), max(0.5, a))  # a split saturated plateau has several
     top = g - _background(g)  # top-hat; opening <= g, so no underflow
     r = max(1, round(PEAK_R_PX * a))
     cand = (g == cv2.dilate(g, np.ones((2 * r + 1, 2 * r + 1), np.uint8))) & (top >= PEAK_MARGIN) & (g >= PEAK_FLOOR)
@@ -188,24 +221,24 @@ def _detect_blobs(bgr):
     val[lab[cand]] = g[cand]  # a component of local maxima is a plateau: one value
     val = val[1:]
     # colour before suppression: a brighter neutral peak must not suppress a bulb and then vanish itself
-    green = _ring_green(bgr, xy, a) if len(xy) else np.zeros(0)
-    ok = green >= COLOUR_MIN
-    wide = np.zeros(len(xy), bool)
-    for k in (2, 4):  # a close-up bulb's white core can fill the ring: retry saturated peaks farther out
-        redo = ~ok & ~wide & (val >= SATURATED)
-        if redo.any():
-            green[redo] = _ring_green(bgr, xy[redo], k * a)
-            wide |= redo & (green >= COLOUR_MIN)
-            ok |= wide
-    # brightness on gray: a bulb's core is white, a bulb-lit needle only green, so gray separates them more
+    green, red, scale = _colour_scores(bgr, xy, a, val)
+    is_g = green >= COLOUR_MIN
+    is_r = (red >= RED_MIN) & ~is_g  # exclusive in practice: one needs G > R, the other R > G
+    # brightness on gray: a bulb's core is white, a bulb-lit needle only coloured, so gray separates them more
     gb = cv2.GaussianBlur(cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY), (0, 0), max(0.5, a))
     ij = np.rint(xy).astype(int)
     bright = gb[ij[:, 1], ij[:, 0]].astype(float) if len(xy) else np.zeros(0)
-    if ok.any():  # white close-up cores pass on their own, but would lift the floor over the other bulbs
-        ref = ok & ~wide if (ok & ~wide).any() else ok
-        ok &= bright >= FLOOR_FRAC * np.percentile(bright[ref], FLOOR_PCTL)
-    # the greenest peak wins: a neutral light beside a bulb borrows some of its glow, but less
-    xy = _suppress(xy[ok], np.stack([np.round(green[ok], 6), val[ok]], 1), NMS_PX * a, g) if ok.any() else np.zeros((0, 2))
+    ok = np.zeros(len(xy), bool)
+    for cls in (is_g, is_r):
+        if cls.sum() <= FLOOR_SKIP:
+            ok |= cls
+            continue
+        # white close-up cores pass on their own, but would lift the floor over the other bulbs
+        ref = bright[cls & (scale == 1)] if (cls & (scale == 1)).sum() > FLOOR_SKIP else bright[cls]
+        ok |= cls & (bright >= FLOOR_FRAC * np.percentile(np.sort(ref)[:-FLOOR_SKIP], FLOOR_PCTL))
+    # the most bulb-coloured peak wins: a neutral light beside a bulb borrows some of its glow, but less
+    key = np.maximum(np.nan_to_num(green / COLOUR_MIN, nan=-np.inf), np.nan_to_num(red / RED_MIN, nan=-np.inf))
+    xy = _suppress(xy[ok], np.stack([np.round(key[ok], 6), val[ok]], 1), NMS_PX * a, g) if ok.any() else np.zeros((0, 2))
     xy = _refine(gb - _background(gb), xy, a)
     return xy, np.zeros(len(xy), bool)
 

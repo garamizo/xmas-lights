@@ -1,3 +1,5 @@
+import warnings
+
 import cv2
 import numpy as np
 import pytest
@@ -88,15 +90,25 @@ def test_bulb_bgr_ring_colour(shape, amp, sigma, colour):
         assert bgr[h // 2, w // 2, 1 if colour == "green" else 2] >= 200
 
 
-def _frame(dots, shape=(1080, 1920), background=None, neutral=()):
-    """BGR frame of green bulbs [(x, y, amp, sigma)] plus neutral (all-channel) dots, over a gray background."""
-    light = np.zeros(shape)
+def _frame(dots, shape=(1080, 1920), background=None, neutral=(), red=(), warm=()):
+    """BGR frame of green bulbs [(x, y, amp, sigma)], red bulbs (same form), neutral (all-channel) dots and
+    coloured non-bulb lights [(x, y, amp, sigma, (b, g, r) gains)], over a gray background."""
+    light, rlight = np.zeros(shape), np.zeros(shape)
     for x, y, amp, sigma in dots:
         _add_dot(light, x, y, amp, sigma)
+    for x, y, amp, sigma in red:
+        _add_dot(rlight, x, y, amp, sigma)
     bg = np.zeros(shape) if background is None else background.astype(float)
     for x, y, amp, sigma in neutral:
         _add_dot(bg, x, y, amp, sigma)
-    return bulb_bgr(light, bg)
+    bgr = bulb_bgr(light, bg, red=rlight if len(red) else None)
+    if warm:
+        extra = np.zeros(shape + (3,))
+        for x, y, amp, sigma, gains in warm:
+            for c, k in enumerate(gains):
+                _add_dot(extra[..., c], x, y, k * amp, sigma)
+        bgr = np.clip(bgr + extra, 0, 255).astype(np.uint8)
+    return bgr
 
 
 def _nearest(found, truth):
@@ -191,17 +203,78 @@ def test_detect_blobs_saturated_plateau():
     assert len(xy) == len(dots) and not merged.any(), (len(xy), len(dots), merged)
 
 
-@pytest.mark.parametrize("core_px", [4, 10, 14])
-def test_detect_blobs_close_up_white_core(core_px):
-    # a close, bright bulb: a saturated white core wider than the colour ring, green glow outside it
-    bgr = _frame([(500, 300, 600, 2), (1400, 300, 600, 2), (500, 800, 600, 2)])
+def _close_up(core_px, colour):
+    """A close, bright bulb at (960, 540): a saturated white core wider than the colour ring, glow of
+    its colour outside it; three normal bulbs of the same colour elsewhere."""
+    others = [(500, 300, 600, 2), (1400, 300, 600, 2), (500, 800, 600, 2)]
+    bgr = _frame(others) if colour == "green" else _frame([], red=others)
     ys, xs = np.mgrid[:1080, :1920]
     r = np.hypot(xs - 960, ys - 540)
     glow = 255 * np.exp(-np.maximum(r - core_px, 0) ** 2 / (2 * 5.0 ** 2))
-    bgr[..., 1] = np.maximum(bgr[..., 1], glow.astype(np.uint8))
+    c = 1 if colour == "green" else 2
+    bgr[..., c] = np.maximum(bgr[..., c], glow.astype(np.uint8))
     bgr[r <= core_px] = 255
+    return bgr
+
+
+@pytest.mark.parametrize("colour", ["green", "red"])
+@pytest.mark.parametrize("core_px", [4, 10, 14])
+def test_detect_blobs_close_up_white_core(core_px, colour):
+    bgr = _close_up(core_px, colour)
     d_found, d_truth = _nearest(detect_blobs(bgr), [(960, 540), (500, 300), (1400, 300), (500, 800)])
     assert d_truth.max() < 1, d_truth
+
+
+def _scatter(n, seed, amp, sigma=2, away=()):
+    rng = np.random.default_rng(seed)
+    pts = []
+    while len(pts) < n:
+        x, y = rng.uniform(100, 1820), rng.uniform(100, 980)
+        if all(np.hypot(x - p[0], y - p[1]) > 40 for p in pts + list(away)):
+            pts.append((x, y, amp, sigma))
+    return pts
+
+
+def test_detect_blobs_red():
+    red = _scatter(10, 0, 230)
+    found = detect_blobs(_frame([], red=red))
+    d_found, d_truth = _nearest(found, [(x, y) for x, y, _, _ in red])
+    assert len(found) == 10 and d_truth.max() < 1, found
+
+
+def test_detect_blobs_rejects_warm_and_yellow():
+    warm = (0.5, 0.8, 1.0)  # B, G, R gains of a warm-white lamp
+    bgr = _frame([(800, 400, 230, 2), (1600, 400, 115, 2)], red=[(1200, 400, 230, 2), (1600, 400, 115, 2)],
+                 warm=[(400, 400, 230, 2, warm), (400, 800, 2000, 4, warm)])
+    found = detect_blobs(bgr)  # (1600, 400): green + red light at once, a colour switch mid-exposure
+    d_found, d_truth = _nearest(found, [(800, 400), (1200, 400)])
+    assert len(found) == 2 and d_truth.max() < 1, found
+
+
+def test_detect_blobs_steady_red_lights_do_not_hide_red_bulbs():
+    lights = [(700, 540, 3000, 6), (1300, 540, 3000, 6)]  # standby LEDs: pass the red test, far brighter
+    bulbs = _scatter(20, 1, 160, away=lights)
+    found = detect_blobs(_frame([], red=bulbs + lights))
+    d_found, d_truth = _nearest(found, [(x, y) for x, y, _, _ in bulbs])
+    assert d_truth.max() < 1, d_truth
+
+
+@pytest.mark.parametrize("colour", ["green", "red"])
+def test_detect_blobs_single_colour_frames(colour):
+    """Preamble slots light every bulb one colour: the other class is empty."""
+    bulbs = _scatter(20, 2, 230)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        found = detect_blobs(_frame(bulbs) if colour == "green" else _frame([], red=bulbs))
+    assert len(found) == 20
+
+
+def test_detect_blobs_dim_red_beside_bright_green():
+    green = _scatter(20, 3, 230)
+    red = _scatter(20, 4, 120, away=green)
+    found = detect_blobs(_frame(green, red=red))
+    d_found, d_truth = _nearest(found, [(x, y) for x, y, _, _ in green + red])
+    assert len(found) == 40 and d_truth.max() < 1, len(found)
 
 
 def test_detect_blobs_border():
