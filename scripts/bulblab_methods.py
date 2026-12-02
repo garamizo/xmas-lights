@@ -106,12 +106,13 @@ def brightness(frame, p, ctx):
     return dict(image=B, stats={"mean": B.mean() / 255, "p99": np.percentile(B, 99) / 255})
 
 
-@method("pre", "Top-hat (green)", params=[Range("opening", "Opening size", 5 * PX, 121 * PX, 2 * PX, T.TOPHAT_PX * PX,
+@method("pre", "Top-hat (max R, G)", params=[Range("opening", "Opening size", 5 * PX, 121 * PX, 2 * PX, T.TOPHAT_PX * PX,
                                                 "fraction of the largest side; 0.0214 = 41 px"),
                                           Range("gain", "Display gain", 1, 8, 0.5, 2)])
 def tophat(frame, p, ctx):
-    """Green channel minus its morphological opening: what the detector's peak margin is measured on."""
-    g = _green(frame); k = 2 * round(p["opening"] * max(frame.shape[:2]) / 2) + 1
+    """max(R, G) minus its morphological opening: what the detector's peak margin is measured on (a green bulb
+    peaks in G, a red one in R)."""
+    g = cv2.GaussianBlur(np.maximum(frame[..., 1], frame[..., 2]), (0, 0), max(0.5, _a(frame))); k = 2 * round(p["opening"] * max(frame.shape[:2]) / 2) + 1
     top = g - cv2.morphologyEx(g, cv2.MORPH_OPEN, np.ones((k, k), np.uint8))
     return dict(image=np.clip(top.astype(float) * p["gain"], 0, 255).astype(np.uint8),
                 stats={"pixels above 0.157": int((top >= 40).sum())})
@@ -119,10 +120,19 @@ def tophat(frame, p, ctx):
 
 @method("detect", "Current detector", params=[])
 def current(frame, p, ctx):
-    """track_decode.detect_blobs as merged: peaks, colour test, brightness floor, 16 px suppression with valley test."""
+    """track_decode.detect_blobs: peaks on max(R, G), green or red ring test, per-colour brightness floor, 16 px
+    suppression with valley test. Split by the colour value c the tracker reads (ring (G - R) / (G + R))."""
     xy = T.detect_blobs(frame); B = _gray(frame, PX)
-    info = [f"brightness {B[int(round(y)), int(round(x))] / 255:.3f}" for x, y in xy]
-    return dict(layers=[boxes("detections", xy, CUR, info=info)], stats={"detections": len(xy)})
+    c = T._colour_sample(frame, xy, _a(frame)) if len(xy) else np.zeros(0)
+    info = np.array([f"brightness {B[int(round(y)), int(round(x))] / 255:.3f}, colour c {v:+.2f}" for (x, y), v in zip(xy, c)])
+    g, r = c > 0, c < 0
+    unread = ~(g | r)
+    layers = [boxes("green (bit 1)", xy[g], "#33ff66", info=list(info[g])), boxes("red (bit 0)", xy[r], "#ff4444", info=list(info[r]))]
+    if unread.any():
+        layers.append(boxes("colour unreadable", xy[unread], "#ffffff", info=list(info[unread])))
+    return dict(layers=layers, stats={"detections": len(xy), "green": int(g.sum()), "red": int(r.sum()),
+                                      "unreadable": int(unread.sum()),
+                                      "median |c|": float(np.median(np.abs(c[~unread]))) if (~unread).any() else 0.0})
 
 
 @method("detect", "Min separation", params=[
