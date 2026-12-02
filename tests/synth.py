@@ -8,9 +8,10 @@ from xmas_lights.blinkcode import SLOT_MS, WORD_SLOTS, encode
 
 DISTRACTOR = np.array([-1.0, -1.8, 0.6])  # a constant lamp beside the tree
 MIRROR_X = -2.0  # vertical mirror plane x = MIRROR_X; reflects bulbs 0..9
-# Bulbs glow in the calibration sketch's CODE_COLOR (green): a saturated core turns whitish (R and B
-# at CORE_RB of the light), and a green-only halo HALO_PX wide (1080p) surrounds it at HALO_GAIN of
-# the bulb's peak, whatever its core size, as on a real camera.
+# Bulbs glow in the calibration sketch's code colours, green (bit 1) or red (bit 0): a saturated core
+# turns whitish (the other channels at CORE_RB of the light), and a halo of the bulb's own colour,
+# HALO_PX wide (1080p), surrounds it at HALO_GAIN of the bulb's peak, whatever its core size, as on a
+# real camera.
 CORE_RB, HALO_PX, HALO_GAIN = 0.4, 6, 0.4
 
 
@@ -101,19 +102,28 @@ def _add_dot(img, x, y, amp, sigma):
     img[ys, xs] += amp * np.exp(-((xs - x) ** 2 + (ys - y) ** 2) / (2 * sigma ** 2))
 
 
-def bulb_bgr(light: np.ndarray, background: np.ndarray | None = None) -> np.ndarray:
-    """uint8 BGR frame of bulb light (float (H, W), sums of _add_dot) over a neutral gray background."""
+def _glow(light, r):
+    """(clipped peak, halo) of bulb light: each bulb's peak spread over a disk of radius r, then
+    softened, so the halo's strength follows the bulb's peak, not the width of its core (a plain blur
+    of a narrow dot is too faint)."""
+    peak = np.clip(light, 0, 255).astype(np.float32)
+    disk = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r + 1, 2 * r + 1))
+    return peak, HALO_GAIN * cv2.GaussianBlur(cv2.dilate(peak, disk), (0, 0), r / 2)
+
+
+def bulb_bgr(light: np.ndarray, background: np.ndarray | None = None, red: np.ndarray | None = None) -> np.ndarray:
+    """uint8 BGR frame of green bulb light and optional red bulb light (float (H, W), sums of _add_dot)
+    over a neutral gray background."""
     h, w = light.shape
     r = max(1, round(HALO_PX * min(h, w) / 1080))
-    peak = np.clip(light, 0, 255).astype(np.float32)
-    # each bulb's peak spread over a disk of radius r, then softened: a halo whose strength follows
-    # the bulb's peak, not the width of its core (a plain blur of a narrow dot is too faint)
-    disk = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r + 1, 2 * r + 1))
-    halo = HALO_GAIN * cv2.GaussianBlur(cv2.dilate(peak, disk), (0, 0), r / 2)
     bg = np.zeros((h, w)) if background is None else background
-    # R and B leak from the clipped green response: an overexposed bulb's ring stays green (spike, real frame 1050)
-    g, rb = bg + light + halo, bg + CORE_RB * peak
-    return np.clip(np.rint(np.stack([rb, g, rb], -1)), 0, 255).astype(np.uint8)
+    # the other channels leak from a clipped core: an overexposed bulb's ring keeps its colour (spike, real frame 1050)
+    peak, halo = _glow(light, r)
+    b, g, rr = bg + CORE_RB * peak, bg + light + halo, bg + CORE_RB * peak
+    if red is not None:
+        peak, halo = _glow(red, r)
+        b, g, rr = b + CORE_RB * peak, g + CORE_RB * peak, rr + red + halo
+    return np.clip(np.rint(np.stack([b, g, rr], -1)), 0, 255).astype(np.uint8)
 
 
 def render_video(scene: Scene, path, distractor=True, mirror=False, room=False) -> None:

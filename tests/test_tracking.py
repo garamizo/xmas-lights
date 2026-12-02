@@ -61,25 +61,31 @@ def test_read_frames_missing_file(tmp_path):
         list(read_frames(tmp_path / "nope.mp4"))
 
 
+@pytest.mark.parametrize("colour", ["green", "red"])
 @pytest.mark.parametrize("shape, amp, sigma", [
     ((540, 960), 230, 1.5), ((1080, 1920), 150, 1.2), ((1080, 1920), 150, 2), ((1080, 1920), 100, 1.5),
     ((1080, 1920), 1600, 3.5), ((1080, 1920), 2000, 4)])
-def test_bulb_bgr_ring_is_green(shape, amp, sigma):
-    """Every bulb shape the detector tests use has a green glow ring, like the sketch's CODE_COLOR on camera."""
+def test_bulb_bgr_ring_colour(shape, amp, sigma, colour):
+    """Every bulb shape the detector tests use has a glow ring in its code colour (green 1, red 0), as on camera."""
     h, w = shape
     light = np.zeros(shape)
     _add_dot(light, w / 2, h / 2, amp, sigma)
-    bgr = bulb_bgr(light, background=np.full(shape, 40.0))
+    bg = np.full(shape, 40.0)
+    bgr = bulb_bgr(light, background=bg) if colour == "green" else bulb_bgr(np.zeros(shape), background=bg, red=light)
     assert bgr.shape == (h, w, 3) and bgr.dtype == np.uint8
     a = min(h, w) / 1080
     ys, xs = np.mgrid[:h, :w]
     r = np.hypot(xs - w / 2, ys - h / 2)
     ring = (r >= 3 * a) & (r <= 7 * a)
-    g, red = bgr[..., 1][ring].astype(float), bgr[..., 2][ring].astype(float)
-    assert g.mean() - red.mean() >= 25, g.mean() - red.mean()  # above the detector's COLOUR_MIN 20
+    b, g, red = (bgr[..., i][ring].astype(float).mean() for i in range(3))
+    if colour == "green":
+        assert g - red >= 25, g - red  # above the detector's COLOUR_MIN 20
+    else:
+        # a neutral background adds to R and G alike, so the ratio is lower than G - R suggests
+        assert (red - max(g, b)) / red >= 0.4, (red, g, b)  # above the detector's RED_MIN 0.35
     assert bgr[h // 2, w // 2 + 40].tolist() == [40, 40, 40]
     if shape == (540, 960):
-        assert bgr[h // 2, w // 2, 1] >= 200
+        assert bgr[h // 2, w // 2, 1 if colour == "green" else 2] >= 200
 
 
 def _frame(dots, shape=(1080, 1920), background=None, neutral=()):
