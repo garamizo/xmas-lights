@@ -46,8 +46,6 @@ GATE_PX, GATE_GROWTH_PX = 6, 2  # gate radius, plus this per coasted frame
 MIN_NEIGHBORS = 1  # a track counts as its own neighbour: LK corners (background) suffer parallax
 MIN_RING_LIGHT = 40  # ring mean G + R below this: too dark to read a colour. provisional: replaced from the test_strips clip (plan Task 8)
 MAX_COAST_MS = 3 * SLOT_MS
-MAX_ON_MS = 5 * SLOT_MS  # a bulb is never ON longer than 4 slots; a light seen longer is steady
-MIN_OFF_MS = 0.75 * SLOT_MS  # a shorter gap between detections is a dropout, not a blink
 
 
 def read_frames(path: str | Path, max_side: int = 1080) -> Iterator[tuple[int, float, np.ndarray]]:
@@ -270,8 +268,6 @@ class _Live:
         self.add(k, t, xy, True)
 
     def add(self, k, t, xy, det):
-        if det and (self.n_det is None or t - self.t_det >= MIN_OFF_MS):  # first detection or back from OFF
-            self.on_since = t
         self.frames.append(k)
         self.t.append(t)
         self.xy.append(np.asarray(xy, float))
@@ -335,17 +331,15 @@ def _lk_flow(prev, gray, s, pts):
 def _predict(live, prev_gray, gray, s, corners):
     """Predicted track positions, and the LK corners in gray if LK ran (else None)."""
     pos = np.array([tr.xy[-1] for tr in live]).reshape(-1, 2)
-    # detections matched in both of the last two frames give local displacements. Not steady lights (lamps,
-    # monitors): they sit at other depths, and in an all-OFF slot, as a coasting bulb's only anchors, they
-    # drift it onto a neighbouring bulb. Lights seen only in that slot still anchor: requiring a blink first
-    # disqualified too many young bulb tracks on a real video (tracks lasting a word 94 -> 64)
-    moved = [tr for tr in live if len(tr.det) >= 2 and tr.det[-1] and tr.det[-2]
-             and tr.t[-1] - tr.on_since <= MAX_ON_MS]
+    # detections matched in both of the last two frames give local displacements. Bulbs are always lit, so
+    # nearby bulbs anchor a track that coasts (blur, occlusion, a colour switch mid-exposure); a steady lamp
+    # at another depth is one anchor among many
+    moved = [tr for tr in live if len(tr.det) >= 2 and tr.det[-1] and tr.det[-2]]
     anchors = np.array([tr.xy[-1] for tr in moved]).reshape(-1, 2)
     disp = np.array([tr.xy[-1] - tr.xy[-2] for tr in moved]).reshape(-1, 2)
     motion = _local_motion(pos, anchors, disp, NEIGHBOR_PX * s)
     lost, nxt = np.isnan(motion[:, 0]), None
-    # no anchors (e.g. preamble slot 3, all OFF): background LK median can jump tracks onto neighbours
+    # no anchors (e.g. every bulb nearby yellow at a colour switch): background LK median can jump tracks onto neighbours
     vel = np.array([np.full(2, np.nan) if tr.vel is None else tr.vel for tr in live]).reshape(-1, 2)
     motion[lost] = vel[lost]
     lost = np.isnan(motion[:, 0])

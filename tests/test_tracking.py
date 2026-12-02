@@ -348,32 +348,36 @@ def test_reappearing_bulb_outside_coast_gate_stays_one_track(tmp_path):
 
 @pytest.mark.parametrize("lamp_on", [
     lambda k: True,  # steady
-    lambda k: k != 12,  # steady, one missed detection: a dropout is not a blink
+    lambda k: k != 12,  # steady, one missed detection
 ], ids=["steady", "dropout"])
-def test_coast_through_all_off_ignores_lamp_at_other_depth(tmp_path, lamp_on):
-    # Two bulbs 20 px apart move left 1 px/frame, OFF together in frames 20-26 (an all-OFF slot); a lamp
-    # 15 px below them (another depth) moves right. Following the lamp while coasting put bulb A's
-    # prediction next to bulb B when both came back ON, and A's track took over B.
+def test_synchronized_switch_ignores_lamp_at_other_depth(tmp_path, lamp_on):
+    # Two always-lit bulbs 20 px apart move left 1 px/frame, green until frame 19, red from frame 21, and
+    # yellow in frame 20 (the preamble's green->red edge: every bulb switches at once, so none is detected);
+    # a steady green lamp 15 px below them (another depth) moves right. Following the lamp through the
+    # yellow frame must not put bulb A's prediction next to bulb B.
     out = cv2.VideoWriter(str(tmp_path / "v.mp4"), cv2.VideoWriter_fourcc(*"mp4v"), 30, (960, 540))
-    ys, xs = np.mgrid[:540, :960]
 
     def where(k):  # (A, B, lamp) xy in frame k
         return np.array([[300 - k, 200], [320 - k, 200], [280 + 0.85 * k, 215]])
 
     for k in range(40):
-        img = np.zeros((540, 960, 3), np.uint8)
+        green, red = np.zeros((540, 960)), np.zeros((540, 960))
+        g = 1.0 if k < 20 else 0.5 if k == 20 else 0.0
         for n, (x, y) in enumerate(where(k)):
-            if lamp_on(k) if n == 2 else not 20 <= k <= 26:
-                g = 230 * np.exp(-((xs - x) ** 2 + (ys - y) ** 2) / (2 * 2.5 ** 2))
-                img[..., 1] = np.maximum(img[..., 1], g.astype(np.uint8))
-        out.write(img)
+            if n == 2:
+                if lamp_on(k):
+                    _add_dot(green, x, y, 230, 2.5)
+            else:
+                _add_dot(green, x, y, 230 * g, 2.5)
+                _add_dot(red, x, y, 230 * (1 - g), 2.5)
+        out.write(bulb_bgr(green, red=red))
     out.release()
     scan = scan_video(tmp_path / "v.mp4", tmp_path / "kf", n_keyframes=2)
     for tr in scan.tracks:
         det = zip(tr.frames[tr.detected], tr.xy[tr.detected])
         who = {int(np.linalg.norm(where(k) - xy, axis=1).argmin()) for k, xy in det}
         assert len(who) == 1, (tr.frames[tr.detected], who)
-    assert sum(tr.detected.sum() for tr in scan.tracks) == 2 * 33 + sum(map(lamp_on, range(40)))
+    assert sum(tr.detected.sum() for tr in scan.tracks) == 2 * 39 + sum(map(lamp_on, range(40)))
 
 
 def match_tracks(scene, tracks):
