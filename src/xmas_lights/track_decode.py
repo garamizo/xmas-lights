@@ -44,6 +44,14 @@ RED_MIN = 0.35  # provisional: replaced from the test_strips clip (plan Task 8)
 SATURATED = 250  # blurred max(R, G) at the peak
 NEIGHBOR_PX = 80
 GATE_PX, GATE_GROWTH_PX = 6, 2  # gate radius, plus this per coasted frame
+# a detection in two gates goes to the track whose cost (distance / gate) is at most WIN_RATIO x the other's;
+# a coasting track's cost is raised by COAST_PENALTY, so a detected neighbour keeps its bulb. Only near-ties end both
+WIN_RATIO, COAST_PENALTY = 0.5, 0.5
+# this frame's motion: track-detection pairs within this of the prediction, each the other's nearest
+REPREDICT_PX = 12
+# a missing data slot is filled from its Manchester partner only if the partner is at least this fraction of the
+# way from the threshold to its colour's preamble level: two overlapping bulbs blend near the threshold
+FILL_MARGIN = 0.5
 MIN_NEIGHBORS = 1  # a track counts as its own neighbour: LK corners (background) suffer parallax
 MIN_RING_LIGHT = 40  # ring mean G + R below this: too dark to read a colour. provisional: replaced from the test_strips clip (plan Task 8)
 MAX_COAST_MS = 3 * SLOT_MS
@@ -385,12 +393,42 @@ def _predict(live, prev_gray, gray, s, corners):
     return pos + np.nan_to_num(motion), nxt
 
 
-def _associate(pred, gates, dets):
-    """Return (pairs, ended track indices). Ambiguous associations end tracks instead of guessing."""
+def _repredict(live, pred, dets, s):
+    """Predictions moved by this frame's motion. Handheld shake changes the motion between frames, so last
+    frame's misses by several px: pairs of a track detected last frame and a detection within REPREDICT_PX of
+    its prediction, each the other's nearest, measure the motion now, and the local median moves every track."""
+    if len(live) < 3 or len(dets) < 3:
+        return pred
+    d, j = cKDTree(dets).query(pred)
+    back = cKDTree(pred).query(dets)[1]
+    last = np.array([tr.xy[-1] for tr in live])
+    ok = (d < REPREDICT_PX * s) & (back[j] == np.arange(len(live))) & np.array([tr.det[-1] for tr in live])
+    if ok.sum() < 3:  # too few to trust: one wrong pair would move a whole neighbourhood
+        return pred
+    motion = _local_motion(last, last[ok], dets[j[ok]] - last[ok], NEIGHBOR_PX * s)
+    good = np.isfinite(motion[:, 0])
+    out = pred.copy()
+    out[good] = last[good] + motion[good]
+    return out
+
+
+def _associate(pred, gates, dets, coasting):
+    """Return (pairs, ended track indices). A detection in several gates goes to a clear winner (WIN_RATIO,
+    COAST_PENALTY); ambiguous associations end tracks instead of guessing."""
     i, j, d = _near_pairs(pred, dets, gates)
     cost = d / gates[i]
     inside = cost <= 1
     i, j, cost = i[inside], j[inside], cost[inside]
+    shared = np.bincount(j, minlength=len(dets))[j] >= 2
+    if shared.any():  # the losers lose only this detection, and may still take their own
+        lose = np.zeros(len(i), bool)
+        for b in np.unique(j[shared]):
+            idx = np.flatnonzero(j == b)
+            c = cost[idx] + COAST_PENALTY * coasting[i[idx]]
+            o = np.argsort(c, kind="stable")
+            if c[o[0]] <= WIN_RATIO * c[o[1]]:
+                lose[idx[o[1:]]] = True
+        i, j, cost = i[~lose], j[~lose], cost[~lose]
     order = np.lexsort((cost, i))  # by track, cheapest detection first
     i, j, cost = i[order], j[order], cost[order]
     # a detection inside two gates ends both tracks
@@ -489,8 +527,9 @@ def scan_video(path, keyframe_dir: Path, n_keyframes: int = 250, seed: int = 0) 
         dets, merged, colour = _detect_blobs(bgr)
         n_det, n_merged = n_det + len(dets), n_merged + merged.sum()
         pred, corners = _predict(live, prev_gray, gray, s, corners)
+        pred = _repredict(live, pred, dets, s)
         gates = np.array([(GATE_PX + GATE_GROWTH_PX * tr.coasted()) * s for tr in live])
-        pairs, ended = _associate(pred, gates, dets)
+        pairs, ended = _associate(pred, gates, dets, np.array([not tr.det[-1] for tr in live], bool))
         matched = dict(pairs)
         survivors, det_of = [], []  # det_of: this frame's detection index of each live track, -1 if coasting
         for i, tr in enumerate(live):
@@ -671,11 +710,28 @@ def decode_track(track: Track, clock: Clock) -> list[tuple[int, int | None]]:
         # a bulb's word repeats, so rotating by the clock phase puts the preamble first
         word[(s0 + np.arange(WORD_SLOTS)) % WORD_SLOTS] = [
             np.median(v_ok[a:b]) if b > a else np.nan for a, b in zip(edges[:-1], edges[1:])]
-        if np.isnan(word).any():
-            out.append((s0, None))
-            continue
-        out.append((s0, decode(word > (word[:3].mean() + word[3]) / 2)))
+        out.append((s0, _decode_with_gaps(word)))
     return out
+
+
+def _decode_with_gaps(word: np.ndarray) -> int | None:
+    """decode() of a word of slot values (24,), NaN = no sample in that slot (the bulb was not detected for
+    ~50 ms). A missing preamble slot takes its known value; a missing data slot is the complement of its
+    Manchester partner, if that partner is clear (FILL_MARGIN). None if both slots of a bit are missing, the
+    partner is unclear, or the threshold has no reference (slot 3, or all of slots 0-2)."""
+    green = word[:3][np.isfinite(word[:3])]
+    if not len(green) or np.isnan(word[3]):
+        return None
+    thr, half = (green.mean() + word[3]) / 2, (green.mean() - word[3]) / 2
+    bits = word > thr
+    gap = np.isnan(word)
+    bits[:3][gap[:3]] = True
+    data = np.flatnonzero(gap[4:]) + 4
+    partner = data ^ 1  # data slots pair as (4, 5), (6, 7), ...
+    if gap[partner].any() or (np.abs(word[partner] - thr) < FILL_MARGIN * abs(half)).any():
+        return None
+    bits[data] = ~bits[partner]
+    return decode(bits)
 
 
 @dataclass

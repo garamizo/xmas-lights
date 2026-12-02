@@ -8,7 +8,7 @@ from scipy.optimize import linear_sum_assignment
 from synth import _add_dot, bulb_bgr, bulb_green, make_scene, project, render_video
 from xmas_lights import CalibrationError
 from xmas_lights.blinkcode import SLOT_MS, WORD_SLOTS
-from xmas_lights.track_decode import (MIN_NEIGHBORS, _associate, _colour_sample, _detect_blobs, _local_motion,
+from xmas_lights.track_decode import (COAST_PENALTY, MIN_NEIGHBORS, WIN_RATIO, _associate, _colour_sample, _detect_blobs, _local_motion,
                                      detect_blobs, read_frames, scan_video)
 
 
@@ -317,11 +317,27 @@ def test_associate_ends_ambiguous_tracks():
     gates = np.array([6.0, 6, 6])
     # detection 0 sits in the gates of tracks 0 and 1; track 2 holds two near-equal detections
     dets = np.array([[5.0, 0], [50, 3], [50, -3.2], [100, 0]])
-    pairs, ended = _associate(pred, gates, dets)
+    pairs, ended = _associate(pred, gates, dets, np.zeros(3, bool))
     assert pairs == [] and ended == {0, 1, 2}
     # a clearly better detection in one gate is not ambiguous
-    pairs, ended = _associate(pred[2:], gates[2:], np.array([[50, 1.0], [50, -5]]))
+    pairs, ended = _associate(pred[2:], gates[2:], np.array([[50, 1.0], [50, -5]]), np.zeros(1, bool))
     assert pairs == [(0, 0)] and ended == set()
+
+
+def test_associate_shared_detection_goes_to_clear_winner():
+    """A detection in two gates goes to the track it is clearly closer to (cost at most half the other's, a
+    coasting track paying COAST_PENALTY); the loser keeps coasting. Only a near-tie ends both tracks."""
+    pred, gates = np.array([[0.0, 0], [10, 0]]), np.array([10.0, 10])
+    detected = np.zeros(2, bool)
+    assert _associate(pred, gates, np.array([[2.0, 0]]), detected) == ([(0, 0)], set())
+    assert _associate(pred, gates, np.array([[5.0, 0]]), detected) == ([], {0, 1})  # a tie
+    # the loser still takes its own detection
+    assert _associate(pred, gates, np.array([[2.0, 0], [11, 0]]), detected) == ([(0, 0), (1, 1)], set())
+    # detected beats coasting: 1.5/6 = 0.25 against 6.5/14 = 0.46 is a tie, unless the coaster pays
+    pred, gates = np.array([[0.0, 0], [8, 0]]), np.array([6.0, 14])
+    det = np.array([[1.5, 0]])
+    assert _associate(pred, gates, det, np.array([False, False])) == ([], {0, 1})
+    assert _associate(pred, gates, det, np.array([False, True])) == ([(0, 0)], set())
 
 
 def test_kdtree_paths_match_dense_reference():
@@ -339,12 +355,19 @@ def test_kdtree_paths_match_dense_reference():
         assert np.array_equal(_local_motion(pos, anchors, disp, 5.0), want, equal_nan=True)
 
         gates = rng.choice([1.0, 2.0, 3.5], len(pos))
-        pairs, ended = _associate(pos, gates, anchors)
+        coasting = rng.random(len(pos)) < 0.3
+        pairs, ended = _associate(pos, gates, anchors, coasting)
         if not len(pos) or not len(anchors):
             assert (pairs, ended) == ([], set())
             continue
         cost = np.linalg.norm(pos[:, None] - anchors[None], axis=2) / gates[:, None]
         inside = cost <= 1
+        for j in np.flatnonzero(inside.sum(0) >= 2):  # a clear winner keeps a shared detection
+            rows = np.flatnonzero(inside[:, j])
+            c = cost[rows, j] + COAST_PENALTY * coasting[rows]
+            o = np.argsort(c, kind="stable")
+            if c[o[0]] <= WIN_RATIO * c[o[1]]:
+                inside[rows[o[1:]], j] = False
         want_ended = set(np.flatnonzero(inside[:, inside.sum(0) >= 2].any(1)).tolist())
         for i in np.flatnonzero(inside.sum(1) >= 2):
             c = np.sort(cost[i][inside[i]])
@@ -356,6 +379,23 @@ def test_kdtree_paths_match_dense_reference():
         assert ended == want_ended
         assert pairs == [(int(r), int(c)) for r, c in zip(rows, cols) if ok[r, c]]
 
+
+
+def test_sudden_camera_jerk_keeps_every_track(tmp_path):
+    """Handheld shake: the scene's motion jumps from 2 to 7 px per frame. Last frame's motion predicts 5 px
+    short of every bulb, outside the 3 px gate (540p); this frame's unambiguous matches re-predict them."""
+    out = cv2.VideoWriter(str(tmp_path / "v.mp4"), cv2.VideoWriter_fourcc(*"mp4v"), 30, (960, 540))
+    for k in range(30):
+        shift = 2 * k if k < 15 else 28 + 7 * (k - 14)
+        light = np.zeros((540, 960))
+        for gx in range(4):
+            for gy in range(3):
+                _add_dot(light, 200 + 80 * gx + shift, 150 + 80 * gy, 230, 1.5)
+        out.write(bulb_bgr(light))
+    out.release()
+    scan = scan_video(tmp_path / "v.mp4", tmp_path / "kf", n_keyframes=2)
+    assert len(scan.tracks) == 12
+    assert all(tr.frames[0] == 0 and tr.frames[-1] == 29 and tr.detected.all() for tr in scan.tracks)
 
 
 def test_reappearing_bulb_outside_coast_gate_stays_one_track(tmp_path):

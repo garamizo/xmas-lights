@@ -118,8 +118,51 @@ def test_decode_track_parity_and_erasure():
     tr.intensity[flip] = 230 - tr.intensity[flip]
     assert decode_track(tr, CLOCK) == [(0, 42), (24, None)]
     tr = make_track(42, t)
-    tr.intensity[CLOCK.slot_of(t) == 10] = np.nan
+    tr.intensity[np.isin(CLOCK.slot_of(t), [10, 11])] = np.nan  # both slots of one bit: unrecoverable
     assert decode_track(tr, CLOCK) == [(0, None), (24, 42)]
+
+
+@pytest.mark.parametrize("missing, want", [
+    ([10], 42),  # a data slot: its Manchester partner (11) gives the bit
+    ([11, 14, 21], 42),  # one slot of three different bits
+    ([1], 42),  # a preamble slot: its value is known
+    ([0, 2], 42),
+    ([10, 11], None),  # both slots of one bit
+    ([3], None),  # the preamble's red slot: no reference for the threshold
+    ([0, 1, 2], None),  # no green reference
+])
+def test_decode_track_fills_missing_slots(missing, want):
+    """A slot without a mid-slot sample (the bulb not detected for ~50 ms) no longer voids the word: the
+    code fixes the preamble, and each data bit is sent twice (Manchester)."""
+    tr = make_track(42, T2W)
+    tr.intensity[np.isin(CLOCK.slot_of(T2W), missing)] = np.nan
+    assert decode_track(tr, CLOCK) == [(0, want), (24, 42)]
+
+
+def test_decode_track_fills_only_from_a_clear_partner():
+    """Two overlapping bulbs whose codes differ in one bit blend there: the slots read near the threshold. A
+    missing slot filled from such a partner made up a word (the dense scene read bulb 54 as 53); a partner
+    less than FILL_MARGIN of the way from the threshold to its colour's level fills nothing. Read directly,
+    the same faint partner still decodes."""
+    tr = make_track(42, T2W, noise=0.0)
+    slot = CLOCK.slot_of(T2W)
+    thr, half = (200 + 30) / 2, (200 - 30) / 2
+    side = np.sign(tr.intensity[slot == 11][0] - thr)
+    tr.intensity[slot == 11] = thr + side * 0.3 * half  # right colour, but 30% of the way
+    assert decode_track(tr, CLOCK)[0] == (0, 42)
+    tr.intensity[slot == 10] = np.nan
+    assert decode_track(tr, CLOCK)[0] == (0, None)
+    tr.intensity[slot == 11] = thr + side * 0.7 * half
+    assert decode_track(tr, CLOCK)[0] == (0, 42)
+
+
+def test_decode_track_filled_slot_does_not_hide_a_misread():
+    """A filled bit copies its partner, so a misread partner flips it; parity still catches one such error."""
+    tr = make_track(42, T2W)
+    slot = CLOCK.slot_of(T2W)
+    tr.intensity[slot == 10] = np.nan
+    tr.intensity[slot == 11] = 230 - tr.intensity[slot == 11]
+    assert decode_track(tr, CLOCK)[0] == (0, None)
 
 
 def test_assign_ids_rules():

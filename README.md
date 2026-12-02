@@ -113,7 +113,10 @@ so each bit has one green slot. Bulbs are always lit, so the tracker never loses
 slot. The video pass detects green or red bulbs in each frame, tracks them while the camera moves,
 reads each bulb's colour from the glow around its (often overexposed, white) core at the slot rate
 and decodes the word, so each track carries a bulb index. The slot value is a colour, not a
-brightness, so distance and exposure do not change it.
+brightness, so distance and exposure do not change it. Tracking predicts each bulb from the motion of
+its neighbours in the current frame, which follows handheld shake, and a detection between two tracks
+goes to the clearly closer one. A slot the bulb was not detected in can still be read: preamble
+slots are known, and each data bit is sent twice, so one slot of a bit is enough.
 
 ### B) Camera poses (Structure-from-Motion)
 
