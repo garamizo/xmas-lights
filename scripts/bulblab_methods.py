@@ -146,7 +146,8 @@ def colour_map(frame, p, ctx):
                                   "red px": int((bright & ~clipped & (c < 0)).sum())})
 
 
-@method("detect", "Current detector", params=[])
+@method("detect", "Current detector", params=[Range("marker", "Marker size", 4, 40, 1, 14,
+                                                     "box half-size in screen pixels: large enough to frame the glow, not cover it")])
 def current(frame, p, ctx):
     """track_decode.detect_blobs: peaks on max(R, G), green or red ring test, per-colour brightness floor, 16 px
     suppression with valley test. Split by the colour value c the tracker reads (ring (G - R) / (G + R))."""
@@ -158,9 +159,11 @@ def current(frame, p, ctx):
                      + (" clipped" if k.max() >= T.SATURATED else "") for (x, y), v, k in zip(xy, c, core)])
     g, r = c > 0, c < 0
     unread = ~(g | r)
-    layers = [boxes("green (bit 1)", xy[g], "#33ff66", info=list(info[g])), boxes("red (bit 0)", xy[r], "#ff4444", info=list(info[r]))]
+    m = int(p["marker"])
+    layers = [boxes("green (bit 1)", xy[g], "#33ff66", info=list(info[g]), size=m),
+              boxes("red (bit 0)", xy[r], "#ff4444", info=list(info[r]), size=m)]
     if unread.any():
-        layers.append(boxes("colour unreadable", xy[unread], "#ffffff", info=list(info[unread])))
+        layers.append(boxes("colour unreadable", xy[unread], "#ffffff", info=list(info[unread]), size=m))
     return dict(layers=layers, stats={"detections": len(xy), "green": int(g.sum()), "red": int(r.sum()),
                                       "unreadable": int(unread.sum()),
                                       "median |c|": float(np.median(np.abs(c[~unread]))) if (~unread).any() else 0.0})
