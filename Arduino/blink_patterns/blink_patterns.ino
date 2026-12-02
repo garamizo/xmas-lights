@@ -1,0 +1,58 @@
+// Generic tree lights that need no calibration: patterns follow the bulb index only, not
+// bulb positions. Cycles twinkle -> rainbow -> red/green blink -> candy-cane chase, each for
+// PATTERN_S seconds.
+#include <FastLED.h>
+
+#ifndef LED_PIN
+#define LED_PIN 13  // override with -DLED_PIN=N
+#endif
+#ifndef LED_COUNT
+#define LED_COUNT 400  // override with -DLED_COUNT=N
+#endif
+#ifndef LED_BRIGHTNESS
+#define LED_BRIGHTNESS 128  // half: candy cane lights 200 bulbs full white for hours; -DLED_BRIGHTNESS=1..255
+#endif
+static_assert(LED_COUNT > 0, "LED_COUNT must be positive");
+static_assert(LED_BRIGHTNESS >= 1 && LED_BRIGHTNESS <= 255, "LED_BRIGHTNESS must be 1..255");
+
+#define PATTERN_S 30
+#define FRAME_MS 20
+
+CRGB leds[LED_COUNT];
+uint8_t frame = 0;  // wraps; drives the moving patterns
+
+// Random bulbs flash a random colour and fade back to a dim warm glow.
+void twinkle() {
+  for (auto &c : leds) c.nscale8(240) += CRGB(2, 1, 0);  // settles near (34, 17, 0)
+  if (random8() < 160) leds[random16(LED_COUNT)] = CHSV(random8(), 200, 255);
+}
+
+void rainbow() { fill_rainbow(leds, LED_COUNT, frame, 3); }
+
+// Every other bulb red / green, swapping once a second.
+void red_green() {
+  bool swap = (millis() / 1000) & 1;
+  for (int i = 0; i < LED_COUNT; i++) leds[i] = ((i & 1) ^ swap) ? CRGB::Red : CRGB::Green;
+}
+
+// Stripes of 5 red, 5 white, moving along the string.
+void candy_cane() {
+  int shift = (millis() / 150) % 10;
+  for (int i = 0; i < LED_COUNT; i++) leds[i] = ((i + shift) % 10 < 5) ? CRGB::Red : CRGB::White;
+}
+
+void (*const PATTERNS[])() = {twinkle, rainbow, red_green, candy_cane};
+const int NUM_PATTERNS = sizeof(PATTERNS) / sizeof(PATTERNS[0]);
+
+void setup() {
+  FastLED.addLeds<WS2811, LED_PIN, RGB>(leds, LED_COUNT).setCorrection(TypicalLEDStrip);
+  FastLED.setBrightness(LED_BRIGHTNESS);
+  random16_add_entropy(esp_random());
+}
+
+void loop() {
+  PATTERNS[(millis() / 1000 / PATTERN_S) % NUM_PATTERNS]();
+  FastLED.show();
+  frame++;
+  delay(FRAME_MS);
+}

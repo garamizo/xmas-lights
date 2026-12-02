@@ -29,8 +29,31 @@ synth *args:
 calibrate video *flags:
     .env/bin/xmas-calibrate --header {{header}} "$@"
 
-# Compile and upload an arduino-cli sketch from Arduino/ (colorCode, pulsing, test_blink): `just flash <port> <sketch>`
-flash port sketch:
+# Upload any firmware in Arduino/: `just flash <port> <sketch> [-D flags]`; alone it lists ports and firmwares. PlatformIO sketches go through `just pio`, legacy ones through arduino-cli
+flash *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    usage() {
+      echo "usage: just flash <port> <sketch> [flags]"
+      echo "ports:"
+      shopt -s nullglob; ports=(/dev/ttyUSB* /dev/ttyACM*)
+      if (( ${#ports[@]} )); then printf '  %s\n' "${ports[@]}"; else echo "  none found (board plugged in?)"; fi
+      echo "firmwares:"
+      for d in Arduino/*/; do d=${d%/}
+        if [[ -f $d/platformio.ini ]]; then echo "  ${d#Arduino/}"; else echo "  ${d#Arduino/} (legacy arduino-cli, no flags)"; fi
+      done
+      echo "flags: run \`just pio\` for the -D flags of the PlatformIO firmwares"
+    }
+    if [[ $# -eq 0 ]]; then usage; exit 0; fi
+    if [[ -f "Arduino/${2-}/platformio.ini" ]]; then exec {{just_executable()}} pio "$@"; fi
+    err() { { echo "error: $1"; usage; } >&2; exit 1; }
+    if [[ $# -eq 1 ]]; then
+      [[ -d "Arduino/$1" ]] && err "missing port (the port comes first)"
+      err "missing firmware"
+    fi
+    [[ -n "$2" && -d "Arduino/$2" ]] || err "no firmware '$2'"
+    [[ $# -eq 2 ]] || err "legacy firmware '$2' takes no flags"
+    [[ -c "$1" ]] || err "no serial port '$1' (board unplugged? the port comes first)"
     arduino-cli compile --upload -b {{fqbn}} -p "$1" "Arduino/$2"
 
 # Build and upload a PlatformIO sketch: `just pio <port> <sketch> [-D flags]`; alone it lists ports, sketches and flags
@@ -47,8 +70,8 @@ pio *args:
       echo "  (xmas_light_alexa needs Arduino/xmas_light_alexa/credentials.h)"
       echo "flags:"
       echo "  -DLED_PIN=N         data GPIO (default 13)"
-      echo "  -DLED_COUNT=N       bulb count, test_strips only (default 400; calibration uses code_table.h)"
-      echo "  -DLED_BRIGHTNESS=N  1-255, calibrate_xmas_tree_binary only (default 255)"
+      echo "  -DLED_COUNT=N       bulb count, test_strips and blink_patterns (default 400; calibration uses code_table.h)"
+      echo "  -DLED_BRIGHTNESS=N  1-255, calibrate_xmas_tree_binary (default 255) and blink_patterns (default 128)"
     }
     if [[ $# -eq 0 ]]; then usage; exit 0; fi
     port="$1"; sketch="${2-}"; shift; shift || true
@@ -60,6 +83,13 @@ pio *args:
       { echo "error: $msg"; usage; } >&2; exit 1
     fi
     PLATFORMIO_BUILD_FLAGS="$*" pio run -d "Arduino/$sketch" -t upload --upload-port "$port"
+
+# Flash the calibration-free patterns (twinkle, rainbow, red/green, candy cane): `just blink <port> [-D flags]`
+blink *args:
+    #!/usr/bin/env bash
+    if [[ $# -eq 0 ]]; then exec {{just_executable()}} pio; fi
+    port="$1"; shift
+    exec {{just_executable()}} pio "$port" blink_patterns "$@"
 
 # All tests (the real-SfM one is slow, ~13 min); pass pytest args, e.g. `just test -m "not slow"`
 test *args:
