@@ -56,8 +56,7 @@ bulb's known code) is a separate follow-up project, not part of this one.
   that (Manchester), with the same peak in the three all-ON preamble slots. The supply must carry the
   preamble load continuously at the chosen `LED_BRIGHTNESS`; the README says so.
 - Camera auto white balance: the preamble lights every bulb green for 3 slots, then red for 1. A
-  balance that drifts with the scene must not flip slot values; per-track thresholds (below) absorb
-  slow drift.
+  balance that drifts with the scene must not flip slot values (requirement in section 4).
 - Strips are driven as `WS2811, RGB` with `TypicalLEDStrip` correction (both sketches).
 - Pixel constants are for 1080p and scale with the shorter image side, as now.
 
@@ -78,11 +77,15 @@ bulb's known code) is a separate follow-up project, not part of this one.
 
 ### 0. Measure first (one recording, before any constants are fixed)
 
-The owner records about 20 s of the existing `test_strips` sketch (one 50-bulb block per second,
-cycling red, green, blue, white) in the calibration room, with the camera used for calibration, the
-tree filling about half the frame, at the `LED_BRIGHTNESS` they calibrate with (`test_strips` uses
-255: build it with the same brightness for this clip, e.g. a `-DBRIGHTNESS` override or a temporary
-edit, the builder's call).
+The owner records the existing `test_strips` sketch in the calibration room, with the camera used
+for calibration and the tree filling about half the frame. `test_strips` lights one 50-bulb block
+per second and changes colour after each pass, so with 400 bulbs each colour lasts 8 s: the clip
+must cover one full 32 s cycle (red, green, blue, white), starting before the sketch's first block
+so the phase is known. Its brightness must be the one used for calibration: `test_strips` hard-codes
+`#define BRIGHTNESS 255`, so this branch makes it `LED_BRIGHTNESS` with an `#ifndef` default, as in the
+calibration sketch, and the clip is built with `-DLED_BRIGHTNESS=<calibration level>`. One block is lit at a time, so the clip does not show the
+all-bulb load (README notes this); the chosen constants are re-checked on the first red/green
+walk-around (Acceptance).
 
 A throwaway analysis script (scratch, not shipped) reports, per colour: glow-ring mean R, G, B;
 blurred core peak per channel and on gray; how often the core clips. From it:
@@ -108,8 +111,14 @@ The numbers go into the spec's acceptance section and the code comments.
 - Candidates: local maxima of the lightly blurred **max(R, G)** channel instead of G, with the same
   margin, floor and radius rules. A red bulb is a maximum in R, a green one in G.
 - Colour test per candidate on the existing glow ring and quadrants (`_ring`): a green score G - R
-  (as now) and a red score R - max(G, B). A candidate passes when the second-least quadrant of either
-  score reaches its threshold. R - max(G, B) rejects warm-white and yellow light (G close to R).
+  (as now) and a red score (R - max(G, B)) / R, a ratio so a bright warm lamp does not pass by being
+  bright. A candidate passes when the second-least quadrant of either score reaches its threshold
+  (thresholds from step 0). Warm-white and yellow light (G close to R) fail both.
+- A bulb caught by the exposure while switching colour looks yellow and fails both tests: it is
+  missed for about one frame and its track coasts through it (accepted; the slot value is read from
+  the middle half of the slot anyway). Steady red lights (standby LEDs, ornaments) that pass are steady
+  lights: they never decode. The floor below is a 99th percentile per class, so one or two such
+  lights among a few hundred bulbs do not raise it.
   The close-up retry (`SATURATED`, rings at 2x and 4x) applies to both scores.
 - Brightness floor: computed per colour class, each against its own class's FLOOR_PCTL reference
   (green-passing peaks vs green, red vs red), so a dimmer colour on camera is not cut by the
@@ -133,20 +142,42 @@ gates, `MAX_COAST_MS` and ambiguity handling are unchanged: tracks now coast onl
 updating all users): c = (G - R) / (G + R) of the bulb's glow ring at the track position, green
 positive, red negative, independent of overall brightness.
 
-- Read from the ring, not the core: both colours clip to white at the core.
+- Read from the ring, not the core: both colours clip to white at the core. The ring is chosen as
+  the detector chooses it: the normal ring, then 2x and 4x when the core is saturated and fills it
+  (`SATURATED`), off-image pixels not voting. When no ring gives a usable value the sample is NaN.
+  The sampler and the detector share this ring selection (one function), so a close-up bulb that
+  is detected is also read.
 - Robust to a neighbour's glow in one quadrant (as the colour test is), e.g. a quadrant median.
 - Detected frames only. A coasting frame gets NaN: with no dark state, a value read at a predicted
   position could only come from the wrong place (missing is better than wrong). The erasure rules for
-  coasted windows go with it; the merged-blob erasure stays.
+  coasted windows go with it.
+- Colour validity and position validity are separate. Today `observations`
+  (`sfm_triangulate.py:91`) drops a detection whose intensity is NaN, because NaN meant "merged blob,
+  centroid between two bulbs". After this change a NaN colour only means "colour unreadable": the
+  position stays valid for triangulation. `Track` gets an explicit per-frame merged flag (all False
+  while the detector's merged flag is disabled) and `observations` uses it instead of the NaN test.
+  A test covers a detected frame with a valid centroid and an unusable colour: it is still an
+  observation.
 - Background subtraction is not needed in the ratio for decoding to work (a neutral background adds
   equally to G and R and only shrinks |c|), but the ring's G + R must be well above the background
   for the value to be meaningful; samples where it is not are NaN. The builder sets the cut from the
   step-0 clip.
 
-`track_levels`, `fit_clock`, `decode_track` and `assign_ids` keep their logic on this scalar: two-class
-levels per track, slot medians, preamble threshold. Bit 1 = green = the high level, so `decode` and the
-preamble template (1110) need no change. `min_contrast` (6) is re-checked on synthetic and real tracks
-and kept unless the measurement says otherwise.
+`decode_track` keeps its logic: slot medians and a threshold from each word's own preamble
+(`(word[:3].mean() + word[3]) / 2`), so a word is read against levels from that same word. Bit 1 =
+green = the high level, so `decode` and the preamble template (1110) need no change.
+
+The gates before it are whole-track: `track_levels` computes one pair of levels and one pooled noise
+over the entire track, and `fit_clock` and `assign_ids` reject tracks below `min_contrast` (6). Slow
+change of c along a track counts as noise there: a correctly signed, noiseless signal whose
+magnitude ramps from 0.2 to 0.8 scores 5.77 and is rejected although its word decodes (Codex probe).
+Requirement: tracks decode and pass the gates through
+- a brightness change of 4x along the track (bulb approaching the camera, with a neutral background
+  of up to 30 levels behind the ring), and
+- a white-balance drift of +-15% in the R/G gain over the track.
+The builder may change how the gates measure contrast (e.g. per word window, or on the signal with
+slow drift removed) to meet this; the property tested is the decode through the image-to-colour
+sampler (rendered frames in, ID out), for both `fit_clock` and `assign_ids`.
 
 ### 5. Synthetic videos (`tests/synth.py`)
 
@@ -154,6 +185,8 @@ and kept unless the measurement says otherwise.
   each with its glow halo in its own colour and the core clip leak into the other channels
   (`CORE_RB` generalised to the bulb's colour).
 - Brightness of the two colours follows the balance from step 0 (equal on the candidate channel).
+- A frame whose exposure (half a frame interval) spans a colour switch blends the two colours by
+  time, as a real exposure does, so transition frames exist in the tests.
 - Distractors: the existing constant lamp stays a steady green light (never decodes); add a steady
   warm-white lamp that the colour test must reject, and keep the mirror (reflections of bulbs 0..9,
   now in both colours).
@@ -165,7 +198,9 @@ Existing tests are updated to the new code (renderer, detector colour tests, tra
 decode). New tests:
 
 - a red bulb is detected; a warm-white and a yellow peak are not;
-- with a static camera every bulb's track is detected in every frame (no coasting at bit changes);
+- with a static camera every bulb's track is detected in every frame whose exposure does not span a
+  colour switch (no coasting at bit changes);
+- a close-up bulb whose white core fills the normal ring is detected and decodes (red and green);
 - decoding is unchanged by a brightness ramp along a track (bulb getting closer) and by an overall
   colour cast within the auto-white-balance range;
 - the CLI full-orbit gate passes on red/green synthetic video.
