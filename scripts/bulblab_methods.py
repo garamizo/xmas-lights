@@ -6,7 +6,8 @@ videos: 0.0005 = 1 px). Run: PY ~/.claude/skills/exploring-processing-pipelines/
 """
 import numpy as np, cv2
 from scipy.spatial import cKDTree
-from spikelab import stage, method, Range, Bool, points, crosses, circles, polygons, labels, boxes
+import threading
+from spikelab import stage, method, Range, Bool, Choice, points, crosses, circles, polygons, labels, boxes
 from xmas_lights import track_decode as T
 
 stage("pre", "1 Preprocess")
@@ -118,6 +119,25 @@ def tophat(frame, p, ctx):
                 stats={"pixels above 0.157": int((top >= 40).sum())})
 
 
+CHANNELS = {"G (green bulbs)": lambda f: f[..., 1], "R (red bulbs)": lambda f: f[..., 2],
+            "max(R, G): where bulbs are found": lambda f: np.maximum(f[..., 1], f[..., 2]),
+            "brightness (gray): the floor's measure": lambda f: cv2.cvtColor(f, cv2.COLOR_BGR2GRAY)}
+
+
+@method("pre", "Channels the detector uses", params=[
+    Choice("channel", "Channel", list(CHANNELS), "max(R, G): where bulbs are found",
+           "blurred as the detector blurs it (1 px at 1080p); bulbs are peaks in max(R, G), the brightness floor reads gray"),
+    Range("gain", "Display gain", 1, 8, 0.5, 1)])
+def channels(frame, p, ctx):
+    """The single-channel images behind the detector: G and R (a bulb's own channel), max(R, G) (candidate
+    peaks), and gray (the per-colour brightness floor)."""
+    a = _a(frame)
+    img = cv2.GaussianBlur(np.ascontiguousarray(CHANNELS[p["channel"]](frame)), (0, 0), max(0.5, a))
+    return dict(image=np.clip(img.astype(np.float32) * p["gain"], 0, 255).astype(np.uint8),
+                stats={"p50": float(np.percentile(img, 50)) / 255, "p99": float(np.percentile(img, 99)) / 255,
+                       "pixels >= 250": int((img >= T.SATURATED).sum())})
+
+
 @method("pre", "Colour map (G - R) / (G + R)", params=[
     Range("clip", "Clipped at", 0.8, 1, 1 / 255, T.SATURATED / 255, "any channel at or above this is clipped (grey); 0.98 = 250"),
     Range("dark", "Too dark below (G + R)", 0, 0.5, 1 / 255, T.MIN_RING_LIGHT / 255,
@@ -146,12 +166,29 @@ def colour_map(frame, p, ctx):
                                   "red px": int((bright & ~clipped & (c < 0)).sum())})
 
 
-@method("detect", "Current detector", params=[Range("marker", "Marker size", 4, 40, 1, 14,
+_CONST_LOCK = threading.Lock()  # the server is threaded; the detector reads module constants
+
+
+@method("detect", "Current detector", params=[
+    Range("spacing", "Min spacing (px at 1080p)", 2, 40, 1, T.NMS_PX,
+          "the detector's NMS_PX, in pixels of a 1080-px short side (scaled with the video): a weaker peak this close "
+          "to a kept one is dropped unless a dip (Valley) separates them"),
+    Range("valley", "Valley", 0, 1, 0.05, T.VALLEY,
+          "two peaks are one object when the line between them stays above this x the weaker one; 1 = always split"),
+    Range("marker", "Marker size", 4, 40, 1, 14,
                                                      "box half-size in screen pixels: large enough to frame the glow, not cover it")])
 def current(frame, p, ctx):
     """track_decode.detect_blobs: peaks on max(R, G), green or red ring test, per-colour brightness floor, 16 px
     suppression with valley test. Split by the colour value c the tracker reads (ring (G - R) / (G + R))."""
-    xy = T.detect_blobs(frame); B = _gray(frame, PX)
+    nms = p["spacing"]  # the detector scales NMS_PX by the short side itself
+    with _CONST_LOCK:
+        saved = T.NMS_PX, T.VALLEY
+        T.NMS_PX, T.VALLEY = nms, p["valley"]
+        try:
+            xy = T.detect_blobs(frame)
+        finally:
+            T.NMS_PX, T.VALLEY = saved
+    B = _gray(frame, PX)
     c = T._colour_sample(frame, xy, _a(frame)) if len(xy) else np.zeros(0)
     blur = cv2.GaussianBlur(frame, (0, 0), max(0.5, _a(frame)))
     core = [blur[int(round(y)), int(round(x))] for x, y in xy]  # B, G, R
