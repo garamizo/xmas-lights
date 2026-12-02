@@ -6,8 +6,9 @@ position of every bulb, so the patterns can depend on space.
 ## Installation
 
 Needs Linux, Python 3, [just](https://github.com/casey/just) and, for flashing,
-[PlatformIO](https://platformio.org/) (`just pio`: production, calibration and test firmware).
-[arduino-cli](https://arduino.github.io/arduino-cli/) is only for the legacy sketches (`just flash`).
+[PlatformIO](https://platformio.org/) (`just pio`: production, calibration, test and pattern firmware).
+[arduino-cli](https://arduino.github.io/arduino-cli/) is only for the legacy sketches. `just flash` uploads either
+kind (PlatformIO ones via `just pio`); `just flash` alone lists the serial ports and every firmware.
 
 ```
 git clone https://github.com/garamizo/xmas-lights.git
@@ -65,6 +66,13 @@ serial log with `pio device monitor -d Arduino/test_strips` (`block 3: bulbs 150
   light nothing.
 - Fading: in the white pass, the far end of a block should not turn yellow or dim. Only 50 bulbs
   are lit at once, so this is not the calibration's all-on load.
+
+### Lights without calibration
+
+Until the calibration is done, `just blink /dev/ttyUSB0` flashes `Arduino/blink_patterns`:
+twinkle, rainbow, red/green blink and a candy-cane chase, 30 s each, all following the bulb
+index only. Takes the same `-DLED_PIN`, `-DLED_COUNT` and `-DLED_BRIGHTNESS` flags as `just pio`;
+brightness defaults to 128 because candy cane lights half the bulbs full white.
 
 ### Synthetic video
 
