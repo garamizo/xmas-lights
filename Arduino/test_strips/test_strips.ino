@@ -14,7 +14,10 @@ static_assert(LED_COUNT > 0, "LED_COUNT must be positive");
 
 #define BLOCK 50
 #define BLOCK_MS 1000
-#define BRIGHTNESS 255
+#ifndef LED_BRIGHTNESS
+#define LED_BRIGHTNESS 255  // 1-255; build with the calibration level for the colour clip
+#endif
+static_assert(LED_BRIGHTNESS >= 1 && LED_BRIGHTNESS <= 255, "LED_BRIGHTNESS must be 1-255");
 #define NUM_BLOCKS ((LED_COUNT + BLOCK - 1) / BLOCK)
 
 CRGB leds[LED_COUNT];
@@ -24,7 +27,7 @@ const char *NAMES[] = {"red", "green", "blue", "white"};
 void setup() {
   Serial.begin(115200);
   FastLED.addLeds<WS2811, LED_PIN, RGB>(leds, LED_COUNT).setCorrection( TypicalLEDStrip );
-  FastLED.setBrightness(BRIGHTNESS);
+  FastLED.setBrightness(LED_BRIGHTNESS);
 }
 
 void loop() {

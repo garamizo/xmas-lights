@@ -66,6 +66,11 @@ serial log with `pio device monitor -d Arduino/test_strips` (`block 3: bulbs 150
   light nothing.
 - Fading: in the white pass, the far end of a block should not turn yellow or dim. Only 50 bulbs
   are lit at once, so this is not the calibration's all-on load.
+- Colour clip (for tuning the calibration colours): build with the calibration brightness,
+  `just pio /dev/ttyUSB0 test_strips -DLED_BRIGHTNESS=N`, and film one full 32 s cycle (red,
+  green, blue, white) from before the first block, camera resting still, room lit as for
+  calibration, tree about half the frame. One block is lit at a time, so it does not show the
+  all-bulb load either.
 
 ### Lights without calibration
 
