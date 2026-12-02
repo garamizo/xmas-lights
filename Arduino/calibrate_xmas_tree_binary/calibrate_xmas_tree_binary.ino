@@ -11,11 +11,21 @@
 #endif
 static_assert(LED_BRIGHTNESS >= 1 && LED_BRIGHTNESS <= 255, "LED_BRIGHTNESS must be 1-255");
 
-// Green, not white: the all-ON preamble lights every bulb at once, and one
-// channel draws about a third of the current of white. The calibration's bulb
-// detector also relies on it: it keeps only peaks with a green glow ring
-// (COLOUR_MIN in src/xmas_lights/track_decode.py); change both together.
-#define CODE_COLOR CRGB(0, 255, 0)
+// Bit 1 green, bit 0 red: every bulb is lit in every slot, so the camera never loses it, and the
+// calibration reads each slot as the bulb's colour (red vs green), not its brightness. One channel
+// per bulb at all times: the supply carries all bulbs lit on one channel continuously (the old
+// all-ON preamble load). The levels balance the two colours on camera; the detector's colour test
+// (COLOUR_MIN, RED_MIN in src/xmas_lights/track_decode.py) depends on them: change both together.
+#ifndef LED_GREEN
+#define LED_GREEN 255  // provisional: replaced from the test_strips clip (plan Task 8)
+#endif
+#ifndef LED_RED
+#define LED_RED 255  // provisional: replaced from the test_strips clip (plan Task 8)
+#endif
+static_assert(LED_GREEN >= 1 && LED_GREEN <= 255, "LED_GREEN must be 1-255");
+static_assert(LED_RED >= 1 && LED_RED <= 255, "LED_RED must be 1-255");
+#define ONE_COLOR CRGB(0, LED_GREEN, 0)
+#define ZERO_COLOR CRGB(LED_RED, 0, 0)
 
 CRGB leds[NUM_LEDS];
 
@@ -31,6 +41,6 @@ void loop()
   if (slot == last) return;
   last = slot;
   for (int i = 0; i < NUM_LEDS; i++)
-    leds[i] = ((CODE_TABLE[i][slot >> 3] >> (slot & 7)) & 1) ? CODE_COLOR : CRGB::Black;
+    leds[i] = ((CODE_TABLE[i][slot >> 3] >> (slot & 7)) & 1) ? ONE_COLOR : ZERO_COLOR;
   FastLED.show();
 }

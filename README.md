@@ -25,7 +25,8 @@ it (or absolute).
 ## Usage
 
 0. Check the hardware with `just pio /dev/ttyUSB0 test_strips` (see "Strip test" below).
-1. `just pio /dev/ttyUSB0 calibrate_xmas_tree_binary` (green on, 100 ms slots, 24-slot word per bulb). A
+1. `just pio /dev/ttyUSB0 calibrate_xmas_tree_binary` (every bulb always lit, green = 1, red = 0,
+   100 ms slots, 24-slot word per bulb). A
    PlatformIO project (`platformio.ini` in the sketch folder); build flags go after the sketch
    name, e.g. `just pio /dev/ttyUSB0 calibrate_xmas_tree_binary -DLED_PIN=5` (default pin 13).
    `just pio` alone lists the serial ports, the PlatformIO sketches and the flags.
@@ -83,8 +84,8 @@ brightness defaults to 128 because candy cane lights half the bulbs full white.
 
 `just synth` renders a walk-around video of a blinking tree with known geometry
 (`data/synth/tree.mp4`). Override any of `out=`, `bulbs=`, `seconds=`, `orbit=` (degrees), e.g.
-`just synth seconds=60 orbit=270`. It renders brightness only (grayscale), which is what the decoder
-reads. Calibrate it with the CLI above, since `just calibrate` would overwrite the real header. Without
+`just synth seconds=60 orbit=270`. It renders the bulbs in the code colours (green = 1, red = 0) with a
+glow halo, which is what the decoder reads. Calibrate it with the CLI above, since `just calibrate` would overwrite the real header. Without
 `--header` the CLI assumes 400 bulbs, so other `bulbs=` counts always fail the reconstructed gate.
 
 ### Recording guide
@@ -95,7 +96,10 @@ lap at a different height. If the phone allows: 60 fps, video stabilization off,
 focus locked. Avoid mirrors or glass doors facing the tree. If lit bulbs bloom into each other
 or light up nearby ornaments, flash at lower brightness, e.g.
 `just pio /dev/ttyUSB0 calibrate_xmas_tree_binary -DLED_BRIGHTNESS=96` (1-255, default 255);
-too dim and far bulbs drop below the detector's contrast margin.
+too dim and far bulbs drop below the detector's contrast margin. `-DLED_GREEN=N` and `-DLED_RED=N`
+(1-255, default 255) set the two code colours, so they look about equally bright on camera. Every
+bulb is lit on one channel all the time: the supply must carry that load continuously at the chosen
+brightness. Videos recorded with the older green/off sketch must be recorded again.
 
 ## How the calibration works
 
@@ -103,11 +107,13 @@ Code: `src/xmas_lights/` (`track_decode.py`, `blinkcode.py`, `sfm_triangulate.py
 
 ### A) Identifying bulbs (correspondence)
 
-Every bulb repeats a 24-slot word of 100 ms slots, green or off: a 4-slot preamble, then its 9-bit
-index and a parity bit, Manchester coded (1 = on-off, 0 = off-on), so each bit has one lit slot
-and the brightness stays balanced. The video pass detects bright blobs in each frame, tracks
-them while the camera moves, samples their brightness at the slot rate and decodes the word, so
-each track carries a bulb index. The tree color does not matter: the decoder reads brightness.
+Every bulb repeats a 24-slot word of 100 ms slots, each slot green (1) or red (0): a 4-slot
+preamble, then its 9-bit index and a parity bit, Manchester coded (1 = green-red, 0 = red-green),
+so each bit has one green slot. Bulbs are always lit, so the tracker never loses them in a dark
+slot. The video pass detects green or red bulbs in each frame, tracks them while the camera moves,
+reads each bulb's colour from the glow around its (often overexposed, white) core at the slot rate
+and decodes the word, so each track carries a bulb index. The slot value is a colour, not a
+brightness, so distance and exposure do not change it.
 
 ### B) Camera poses (Structure-from-Motion)
 

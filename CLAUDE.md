@@ -6,10 +6,10 @@ of every bulb, so the firmware can draw space-dependent patterns.
 ## Layout
 
 - `Arduino/` — ESP32 (FastLED, WS2811) sketches.
-  - `calibrate_xmas_tree_binary/` — moving-camera calibration blinker: green ON, `SLOT_MS`
-    100, 24-slot Manchester word per bulb. PlatformIO project (`platformio.ini` with
+  - `calibrate_xmas_tree_binary/` — moving-camera calibration blinker: always lit, green = 1 /
+    red = 0, `SLOT_MS` 100, 24-slot Manchester word per bulb. PlatformIO project (`platformio.ini` with
     `src_dir = .`, so `code_table.h` stays here); `just pio <port> calibrate_xmas_tree_binary
-    [-DLED_PIN=N] [-DLED_BRIGHTNESS=1..255]` (default 255). `xmas_light_alexa`, `test_strips` and `blink_patterns` are PlatformIO too; the legacy sketches stay on arduino-cli. `just flash <port> <sketch> [flags]` uploads either kind
+    [-DLED_PIN=N] [-DLED_BRIGHTNESS=1..255] [-DLED_GREEN=1..255] [-DLED_RED=1..255]` (default 255). `xmas_light_alexa`, `test_strips` and `blink_patterns` are PlatformIO too; the legacy sketches stay on arduino-cli. `just flash <port> <sketch> [flags]` uploads either kind
     (PlatformIO via `just pio`); `just flash` alone lists ports and firmwares. `code_table.h` is generated:
     `python -m xmas_lights.blinkcode Arduino/calibrate_xmas_tree_binary/code_table.h 400`.
   - `calibrate_xmas_tree_colorCode/` — legacy static-camera blinker: each bulb shows its index as
