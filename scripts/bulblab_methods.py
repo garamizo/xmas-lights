@@ -140,8 +140,9 @@ def min_separation(frame, p, ctx):
         for k in np.argsort(-b, kind="stable"):
             if not gone[k]:
                 kept[k] = True; gone[tree.query_ball_point(xy[k] / S, p["sep"])] = True
-    info = [f"brightness {v:.3f}" for v in b]
-    return dict(layers=[
+    ij = np.rint(xy).astype(int)
+    info = [f"brightness {v:.3f}, green {gv / 255:.3f}" for v, gv in zip(b, g[ij[:, 1], ij[:, 0]])]
+    return dict(image=g, layers=[
         circles("separation radius", np.c_[xy[kept], np.full(kept.sum(), p["sep"] * S)], "#ffd40099", on=False),
         crosses("dropped", xy[~kept], DROPPED, info=[s for s, k in zip(info, kept) if not k]),
         points("kept", xy[kept], KEPT, info=[s for s, k in zip(info, kept) if k])],
