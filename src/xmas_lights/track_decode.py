@@ -536,6 +536,24 @@ def track_levels(intensity: np.ndarray) -> tuple[float, float, float]:
     return float(m0[i]), float(m1[i]), float((m1[i] - m0[i]) / noise) if noise > 0 else np.inf
 
 
+def _word_normalise(t_ms: np.ndarray, v: np.ndarray) -> np.ndarray:
+    """(v - m) / s, with m and s the mean and std of the finite samples within half a word of each sample.
+
+    Every Manchester word has exactly 13 green slots of 24 (3 preamble + one per bit), so a whole-word window
+    holds the same mix at any phase: m and s follow only slow drift (distance, exposure, white balance),
+    which whole-track contrast would count as noise. NaN where the window holds < 2 samples or no spread."""
+    ok = np.isfinite(v)
+    tf, vf = t_ms[ok], v[ok]
+    half = WORD_SLOTS * SLOT_MS / 2
+    lo, hi = np.searchsorted(tf, t_ms - half, "left"), np.searchsorted(tf, t_ms + half, "right")
+    c1, c2 = np.r_[0, np.cumsum(vf)], np.r_[0, np.cumsum(vf * vf)]
+    n = hi - lo
+    with np.errstate(invalid="ignore", divide="ignore"):
+        m = (c1[hi] - c1[lo]) / n
+        sd = np.sqrt(np.maximum((c2[hi] - c2[lo]) / n - m * m, 0))
+        return np.where((n >= 2) & (sd > 1e-9), (v - m) / sd, np.nan)
+
+
 def _phase_scores(t, on_frac, period):
     """Preamble agreement for each word phase on a ~1 ms grid; phase j puts slot 0 at j * word / nb."""
     word = WORD_SLOTS * period
@@ -563,12 +581,13 @@ def _plateau_center(sc, i, cyclic):
 def fit_clock(tracks: list[Track], min_contrast: float = 6.0) -> Clock:
     fr, ts, on = [], [], []
     for tr in tracks:
-        off, hi, contrast = track_levels(tr.intensity)
-        ok = np.isfinite(tr.intensity)
+        v = _word_normalise(tr.t_ms, tr.intensity)
+        off, hi, contrast = track_levels(v)
+        ok = np.isfinite(v)
         if contrast >= min_contrast:
             fr.append(tr.frames[ok])
             ts.append(tr.t_ms[ok])
-            on.append(tr.intensity[ok] > (off + hi) / 2)
+            on.append(v[ok] > (off + hi) / 2)
     if not fr:
         raise CalibrationError("clock not found: no track blinks clearly; check focus and exposure")
     fr = np.concatenate(fr)
@@ -641,7 +660,7 @@ class DecodedTrack:
 def assign_ids(tracks: list[Track], clock: Clock, num_bulbs: int, min_contrast: float = 6.0) -> list[DecodedTrack]:
     out = []
     for tr in tracks:
-        if track_levels(tr.intensity)[2] < min_contrast:
+        if track_levels(_word_normalise(tr.t_ms, tr.intensity))[2] < min_contrast:
             continue
         valid = [(s, i) for s, i in decode_track(tr, clock) if i is not None]
         ids = {i for _, i in valid}

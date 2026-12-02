@@ -272,3 +272,40 @@ def test_parked_overlap_never_decodes_wrong_id(tmp_path):
             hits.append(d.bulb_id in ({A, B} if parked_pair(t, xy) else {nearest}))
         assert np.mean(hits) > 0.5, (d.bulb_id, np.mean(hits))
     assert set(statics) <= {d.bulb_id for d in decoded}
+
+
+def test_contrast_survives_colour_ramp():
+    """A correctly signed, noiseless colour whose magnitude ramps 0.2 -> 0.8 along the track (a bulb
+    approaching the camera): whole-track contrast scored it 5.77 < 6 and rejected a decodable word."""
+    t = np.arange(0, 3 * WORD_MS, 1000 / 30) + 7
+    on = encode(137)[CLOCK.slot_of(t) % WORD_SLOTS]
+    tr = Track(np.arange(len(t)), t, np.zeros((len(t), 2)), np.ones(len(t), bool),
+               np.where(on, 1.0, -1.0) * np.linspace(0.2, 0.8, len(t)), np.zeros(len(t), bool))
+    out = assign_ids([tr], CLOCK, num_bulbs=400)
+    assert [d.bulb_id for d in out] == [137]
+
+
+@pytest.mark.parametrize("drift", ["brightness", "white_balance"])
+def test_decode_through_drift_from_frames(tmp_path, drift):
+    """Rendered frames in, IDs out: a 4x brightness ramp over a neutral background of 30, or a +-15 % drift
+    of the camera's red gain, must not stop fit_clock or assign_ids."""
+    ids = [3, 77, 140, 255, 301, 399]
+    fps, w, h, sigma = 30, 960, 540, 1.5
+    offset = float(np.random.default_rng(7).uniform(0, WORD_MS))
+    t_ms = np.arange(10 * fps) * 1000 / fps
+    out = cv2.VideoWriter(str(tmp_path / "v.mp4"), cv2.VideoWriter_fourcc(*"mp4v"), fps, (w, h))
+    for k, t in enumerate(t_ms):
+        u = k / (len(t_ms) - 1)
+        amp = 60 + 180 * u if drift == "brightness" else 230
+        light, red = np.zeros((h, w), np.float32), np.zeros((h, w), np.float32)
+        for n, i in enumerate(ids):
+            bit = encode(i)[int(np.floor((t - offset) / SLOT_MS)) % WORD_SLOTS]
+            _add_dot(light if bit else red, 150 + 130 * n, 270, amp, sigma)
+        frame = bulb_bgr(light, np.full((h, w), 30.0), red=red).astype(np.float32)
+        if drift == "white_balance":
+            frame[..., 2] *= 0.85 + 0.3 * u
+        out.write(np.clip(frame, 0, 255).astype(np.uint8))
+    out.release()
+    scan = scan_video(tmp_path / "v.mp4", tmp_path / "kf", n_keyframes=2)
+    clock = fit_clock(scan.tracks)
+    assert {d.bulb_id for d in assign_ids(scan.tracks, clock, num_bulbs=400)} == set(ids)
