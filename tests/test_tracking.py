@@ -8,7 +8,7 @@ from scipy.optimize import linear_sum_assignment
 from synth import _add_dot, bulb_bgr, bulb_green, make_scene, project, render_video
 from xmas_lights import CalibrationError
 from xmas_lights.blinkcode import SLOT_MS, WORD_SLOTS
-from xmas_lights.track_decode import (COAST_PENALTY, MIN_NEIGHBORS, WIN_RATIO, _associate, _colour_sample, _detect_blobs, _local_motion,
+from xmas_lights.track_decode import (COAST_PENALTY, MIN_NEIGHBORS, WIN_RATIO, _associate, _colour_sample, _detect_blobs, _local_motion, _refine,
                                      detect_blobs, read_frames, scan_video)
 
 
@@ -208,7 +208,8 @@ def test_detect_blobs_colour():
     neutral = [(400, 400, 230, 2), (1200, 600, 230, 2), (1500, 600, 230, 2)]
     found = detect_blobs(_frame(green, neutral=neutral))
     d_found, d_truth = _nearest(found, [(x, y) for x, y, _, _ in green])
-    assert len(found) == 3 and d_truth.max() < 2, found
+    # the light 6 px away is joined to the bulb's core and pulls its centroid (see _refine); 12 px away it is not
+    assert len(found) == 3 and d_truth[:2].max() < 1 and d_truth[2] < 4.5, found
 
 
 def test_detect_blobs_cap_tip_single():
@@ -230,6 +231,35 @@ def test_detect_blobs_saturated_plateau():
     dots = [(960, 540, 2000, 4)] + [d for d in normal if np.hypot(d[0] - 960, d[1] - 540) > 80]
     xy, merged, _ = _detect_blobs(_frame(dots))
     assert len(xy) == len(dots) and not merged.any(), (len(xy), len(dots), merged)
+
+
+def _streak(top, x0, x1, y, v0, v1, half_h=3):
+    """A motion-blurred core: a band from x0 to x1, brightness falling linearly from v0 to v1."""
+    for x in range(x0, x1 + 1):
+        top[y - half_h:y + half_h + 1, x] = v0 + (v1 - v0) * (x - x0) / (x1 - x0)
+
+
+def test_refine_centroid_of_whole_core():
+    """A streaked core brightest at one end: the position is its whole core's centroid, not the peak's
+    neighbourhood (a small window around the peak jitters as the brightest pixel moves along the streak)."""
+    top = np.zeros((200, 200), np.uint8)
+    _streak(top, 92, 108, 100, 120, 80)  # within the NMS_PX window of its peak
+    thr = 120 / 2
+    ys, xs = np.nonzero(top >= thr)
+    wt = top[ys, xs].astype(float) - thr + 1
+    want = [(wt @ xs) / wt.sum(), (wt @ ys) / wt.sum()]
+    assert np.abs(_refine(top, np.array([[92.0, 100.0]]), 1.0)[0] - want).max() < 0.05
+
+
+def test_refine_two_peaks_in_one_core_stay_apart():
+    """Two kept peaks joined by one core: each takes the pixels nearer to it, so they never collapse onto
+    one position (one bulb would then have two tracks sharing every detection)."""
+    top = np.zeros((200, 200), np.uint8)
+    _streak(top, 80, 100, 100, 120, 120)
+    _streak(top, 101, 121, 100, 118, 118)
+    out = _refine(top, np.array([[86.0, 100.0], [115.0, 100.0]]), 1.0)
+    assert np.linalg.norm(out[0] - out[1]) > 15, out
+    assert abs(out[0, 0] - 90.5) < 1 and abs(out[1, 0] - 110.5) < 1, out
 
 
 def _close_up(core_px, colour):

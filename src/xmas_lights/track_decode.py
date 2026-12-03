@@ -30,7 +30,6 @@ PEAK_FLOOR = 40  # max(R, G) level, absolute minimum
 # frame, so it needs no history. Per class: a red bulb is dimmer on gray than a green one. Colour-passing
 # peaks only: a bright lamp must not raise it. A class with at most FLOOR_SKIP peaks gets no floor.
 FLOOR_FRAC, FLOOR_PCTL, FLOOR_SKIP = 0.7, 99, 4
-CENTROID_PX = 5  # sub-pixel position: weighted centroid of the core within this radius of the peak
 NMS_PX = 16  # one detection per bulb: a lit cap tip or split saturated plateau is a weaker peak nearby
 VALLEY = 0.75  # ...joined to the bulb without a real dip: cap tip 0.85, separate bulbs 6-12 px apart 0.4-0.6
 # The calibration sketch lights bulbs green (bit 1, LED_GREEN) or red (bit 0, LED_RED): on camera the core
@@ -214,28 +213,34 @@ def _suppress(xy, key, radius, g):
 
 
 def _refine(top, xy, a):
-    """Sub-pixel positions: the top-hat-weighted centroid of each peak's core (pixels connected to it with
-    top-hat >= half its own) within CENTROID_PX of the estimate, re-centred three times so the window does
-    not pull it to the peak pixel. Pixels brighter than the peak belong to a brighter neighbour: no weight."""
+    """Sub-pixel positions: the top-hat-weighted centroid of each peak's whole core (pixels connected to it
+    with top-hat >= half its own) within NMS_PX. The whole core, not a window around the peak: the brightest
+    pixel wanders over a clipped or streaked core, so a small window jitters with it. Another kept peak in
+    the same core owns the pixels nearer to it, so two peaks never collapse onto one position. A brighter
+    light touching the bulb is part of its core and pulls it: that looks the same as a white clipped core
+    beside a bulb-lit leaf, which is far more common, and cutting it out brings the jitter back."""
     h, w = top.shape
     half = max(1, round(NMS_PX * a))
-    rc = max(2.0, CENTROID_PX * a)
-    fine = np.array(xy, float).reshape(-1, 2)
-    for i, (x, y) in enumerate(np.rint(xy).astype(int)):
+    pts = np.array(xy, float).reshape(-1, 2)
+    fine = pts.copy()
+    for i, (x, y) in enumerate(np.rint(pts).astype(int)):
         y0, x0 = max(y - half, 0), max(x - half, 0)
-        win = top[y0:min(y + half + 1, h), x0:min(x + half + 1, w)]
-        thr = max(1, int(top[y, x]) / 2)
-        n, lab = cv2.connectedComponents((win >= thr).astype(np.uint8))
+        win = top[y0:min(y + half + 1, h), x0:min(x + half + 1, w)].astype(float)
+        thr = max(1, top[y, x] / 2)
+        lab = cv2.connectedComponents((win >= thr).astype(np.uint8))[1]
         c = lab[y - y0, x - x0]
         if c == 0:
             continue
-        ys, xs = np.nonzero(lab == c)
-        v = win[ys, xs].astype(float)
-        wt_all = np.where(v <= int(top[y, x]), v - thr + 1, 0)
-        for _ in range(3):
-            near = np.hypot(xs + x0 - fine[i, 0], ys + y0 - fine[i, 1]) <= rc
-            wt = wt_all[near]
-            fine[i] = (wt @ (xs[near] + x0)) / wt.sum(), (wt @ (ys[near] + y0)) / wt.sum()
+        core = lab == c
+        others = pts[(np.abs(pts - (x, y)).max(1) <= 2 * half) & (np.arange(len(pts)) != i)]
+        if len(others):
+            gy, gx = np.mgrid[y0:y0 + win.shape[0], x0:x0 + win.shape[1]]
+            mine = (gx - x) ** 2 + (gy - y) ** 2
+            for q in others:
+                core &= mine <= (gx - q[0]) ** 2 + (gy - q[1]) ** 2
+        ys, xs = np.nonzero(core)
+        wt = win[ys, xs] - thr + 1
+        fine[i] = (wt @ (xs + x0)) / wt.sum(), (wt @ (ys + y0)) / wt.sum()
     return fine
 
 
