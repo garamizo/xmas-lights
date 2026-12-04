@@ -17,6 +17,7 @@ static void alexa_apply() { FastLED.setBrightness(alexa_power ? map(alexa_level,
 
 static bool alexa_on_power(const String &, bool &state) {
   alexa_power = state;
+  if (state && alexa_level == 0) alexa_level = 100;  // "turn on" after dimming to 0 must light up
   alexa_apply();
   return true;
 }
