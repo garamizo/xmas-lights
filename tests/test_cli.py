@@ -78,7 +78,8 @@ def test_cli_full_orbit_writes_header(full_orbit, tmp_path, monkeypatch):
     assert cli.main([str(video), "--header", str(h)]) == 0
     assert h.with_suffix(".h.bak").read_text() == old
     ok = ok_mask(video)
-    assert ok.mean() >= 0.9
+    # the spiral's crowded top: touching neighbours are merged (no colour), traded for no wrong IDs
+    assert ok.mean() >= 0.85
     new = h.read_text()
     tail = old.index("class AngularPattern")
     assert new[new.index("class AngularPattern") :] == old[tail:]
