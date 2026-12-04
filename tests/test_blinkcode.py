@@ -7,7 +7,7 @@ import pytest
 
 from xmas_lights.blinkcode import MAX_BULBS, SLOT_MS, WORD_SLOTS, decode, encode
 
-FIRMWARE = Path(__file__).parents[1] / "Arduino/calibrate_xmas_tree_binary"
+FIRMWARE = Path(__file__).parents[1] / "Arduino/calibrate_blinker"
 
 
 def test_roundtrip_all_ids():

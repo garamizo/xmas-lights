@@ -35,11 +35,11 @@ def bulb_count(header: Path | None) -> int:
     n = parse_num_leds(text)
     header_spans(text)  # refuse a header we could not edit before spending a whole run
     # shortcut: reads the sketch's default LED_COUNT, so a -DLED_COUNT flash override goes unchecked
-    sketch = header.parent.parent / "calibrate_xmas_tree_binary" / "calibrate_xmas_tree_binary.ino"
+    sketch = header.parent.parent / "calibrate_blinker" / "calibrate_blinker.ino"
     if not sketch.is_file():
         raise CalibrationError(
             f"calibration sketch not found at {sketch}; --header must point into the repo's "
-            "Arduino/xmas_light_alexa/ so the sketch in Arduino/calibrate_xmas_tree_binary/ is found")
+            "Arduino/patterns_3d/ so the sketch in Arduino/calibrate_blinker/ is found")
     n_sketch = parse_num_leds(_read(sketch), "LED_COUNT")
     if n != n_sketch:
         raise CalibrationError(

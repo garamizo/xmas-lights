@@ -4,7 +4,7 @@ set positional-arguments
 # ESP32 NodeMCU-32S; upload recipes take its serial port as the first argument (no default)
 fqbn := "esp32:esp32:nodemcu-32s"
 esp32_index := "https://espressif.github.io/arduino-esp32/package_esp32_index.json"
-header := "Arduino/xmas_light_alexa/coordinates.h"
+header := "Arduino/patterns_3d/coordinates.h"
 
 default:
     @{{just_executable()}} --list
@@ -39,7 +39,7 @@ flash *args:
       shopt -s nullglob; ports=(/dev/ttyUSB* /dev/ttyACM*)
       if (( ${#ports[@]} )); then printf '  %s\n' "${ports[@]}"; else echo "  none found (board plugged in?)"; fi
       echo "firmwares:"
-      for d in Arduino/*/; do d=${d%/}
+      for d in Arduino/*/; do d=${d%/}; [[ -f $d/${d#Arduino/}.ino ]] || continue  # common/ holds shared headers
         if [[ -f $d/platformio.ini ]]; then echo "  ${d#Arduino/}"; else echo "  ${d#Arduino/} (legacy arduino-cli, no flags)"; fi
       done
       echo "flags: run \`just pio\` for the -D flags of the PlatformIO firmwares"
@@ -48,10 +48,10 @@ flash *args:
     if [[ -f "Arduino/${2-}/platformio.ini" ]]; then exec {{just_executable()}} pio "$@"; fi
     err() { { echo "error: $1"; usage; } >&2; exit 1; }
     if [[ $# -eq 1 ]]; then
-      [[ -d "Arduino/$1" ]] && err "missing port (the port comes first)"
+      [[ -f "Arduino/$1/$1.ino" ]] && err "missing port (the port comes first)"
       err "missing firmware"
     fi
-    [[ -n "$2" && -d "Arduino/$2" ]] || err "no firmware '$2'"
+    [[ -n "$2" && -f "Arduino/$2/$2.ino" ]] || err "no firmware '$2'"
     [[ $# -eq 2 ]] || err "legacy firmware '$2' takes no flags"
     [[ -c "$1" ]] || err "no serial port '$1' (board unplugged? the port comes first)"
     arduino-cli compile --upload -b {{fqbn}} -p "$1" "Arduino/$2"
@@ -67,12 +67,12 @@ pio *args:
       if (( ${#ports[@]} )); then printf '  %s\n' "${ports[@]}"; else echo "  none found (board plugged in?)"; fi
       echo "sketches:"
       for f in Arduino/*/platformio.ini; do f=${f%/platformio.ini}; echo "  ${f#Arduino/}"; done
-      echo "  (xmas_light_alexa needs Arduino/xmas_light_alexa/credentials.h)"
+      echo "  (patterns_3d and patterns_1d need Arduino/common/credentials.h)"
       echo "flags:"
       echo "  -DLED_PIN=N         data GPIO (default 13)"
-      echo "  -DLED_COUNT=N       bulb count (default 450); calibrate_xmas_tree_binary: 1-512, must match coordinates.h"
-      echo "  -DLED_BRIGHTNESS=N  1-255, calibrate_xmas_tree_binary and test_strips (default 255), blink_patterns (default 128)"
-      echo "  -DLED_GREEN=N, -DLED_RED=N  1-255, calibrate_xmas_tree_binary code colours (default 255)"
+      echo "  -DLED_COUNT=N       bulb count (default 450); calibrate_blinker: 1-512, must match coordinates.h"
+      echo "  -DLED_BRIGHTNESS=N  1-255, calibrate_blinker and strip_test (default 255), patterns_1d (default 128)"
+      echo "  -DLED_GREEN=N, -DLED_RED=N  1-255, calibrate_blinker code colours (default 255)"
     }
     if [[ $# -eq 0 ]]; then usage; exit 0; fi
     port="$1"; sketch="${2-}"; shift; shift || true
@@ -85,12 +85,19 @@ pio *args:
     fi
     PLATFORMIO_BUILD_FLAGS="$*" pio run -d "Arduino/$sketch" -t upload --upload-port "$port"
 
-# Flash the calibration-free patterns (twinkle, rainbow, red/green, candy cane): `just blink <port> [-D flags]`
-blink *args:
+# Flash the 3D patterns from the calibrated bulb positions (coordinates.h), with Alexa: `just lights-3d <port> [-D flags]`
+lights-3d *args:
     #!/usr/bin/env bash
     if [[ $# -eq 0 ]]; then exec {{just_executable()}} pio; fi
     port="$1"; shift
-    exec {{just_executable()}} pio "$port" blink_patterns "$@"
+    exec {{just_executable()}} pio "$port" patterns_3d "$@"
+
+# Flash the calibration-free patterns (twinkle, rainbow, red/green, candy cane), with Alexa: `just lights-1d <port> [-D flags]`
+lights-1d *args:
+    #!/usr/bin/env bash
+    if [[ $# -eq 0 ]]; then exec {{just_executable()}} pio; fi
+    port="$1"; shift
+    exec {{just_executable()}} pio "$port" patterns_1d "$@"
 
 # All tests (the real-SfM one is slow, ~13 min); pass pytest args, e.g. `just test -m "not slow"`
 test *args:

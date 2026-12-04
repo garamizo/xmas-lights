@@ -11,14 +11,14 @@ from xmas_lights.blinkcode import SLOT_MS, WORD_SLOTS
 from xmas_lights.export import normalize, update_header
 from xmas_lights.sfm_triangulate import Cameras
 
-HEADER = Path(__file__).parents[1] / "Arduino" / "xmas_light_alexa" / "coordinates.h"
+HEADER = Path(__file__).parents[1] / "Arduino" / "patterns_3d" / "coordinates.h"
 
 
 def make_tree(tmp, n_leds, n_sketch=None):
-    h = tmp / "Arduino" / "xmas_light_alexa" / "coordinates.h"
+    h = tmp / "Arduino" / "patterns_3d" / "coordinates.h"
     h.parent.mkdir(parents=True)
     h.write_text(HEADER.read_text().replace("#define NUM_LEDS    450", f"#define NUM_LEDS    {n_leds}"))
-    sketch = tmp / "Arduino" / "calibrate_xmas_tree_binary" / "calibrate_xmas_tree_binary.ino"
+    sketch = tmp / "Arduino" / "calibrate_blinker" / "calibrate_blinker.ino"
     sketch.parent.mkdir(parents=True)
     sketch.write_text(f"#ifndef LED_COUNT\n#define LED_COUNT {n_sketch or n_leds}\n#endif\n")
     return h
@@ -136,7 +136,7 @@ def test_cli_sketch_missing_says_where(tmp_path, capsys):
     h.write_text(HEADER.read_text())
     assert cli.main([str(tmp_path / "missing.mp4"), "--header", str(h)]) == 1
     err = capsys.readouterr().err
-    assert "calibrate_xmas_tree_binary.ino" in err and "--header must point into" in err
+    assert "calibrate_blinker.ino" in err and "--header must point into" in err
 
 
 def test_cli_header_inside_output_dir_refused(tmp_path, capsys):

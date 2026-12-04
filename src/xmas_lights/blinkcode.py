@@ -1,7 +1,7 @@
 """Binary Manchester blink code: 24 slots = 4 preamble + 10 Manchester bits.
 
 Bits b0..b8 are the bulb ID (LSB first), b9 is even parity. Bit 1 = ON OFF, bit 0 = OFF ON.
-The firmware encodes with its C++ twin, Arduino/calibrate_xmas_tree_binary/blinkcode.h.
+The firmware encodes with its C++ twin, Arduino/calibrate_blinker/blinkcode.h.
 """
 from collections.abc import Sequence
 

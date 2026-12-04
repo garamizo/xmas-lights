@@ -24,44 +24,45 @@ it (or absolute).
 
 ## Usage
 
-0. Check the hardware with `just pio /dev/ttyUSB0 test_strips` (see "Strip test" below).
-1. `just pio /dev/ttyUSB0 calibrate_xmas_tree_binary` (every bulb always lit, green = 1, red = 0,
+0. Check the hardware with `just pio /dev/ttyUSB0 strip_test` (see "Strip test" below).
+1. `just pio /dev/ttyUSB0 calibrate_blinker` (every bulb always lit, green = 1, red = 0,
    100 ms slots, 24-slot word per bulb). A
    PlatformIO project (`platformio.ini` in the sketch folder); build flags go after the sketch
-   name, e.g. `just pio /dev/ttyUSB0 calibrate_xmas_tree_binary -DLED_PIN=5` (default pin 13).
+   name, e.g. `just pio /dev/ttyUSB0 calibrate_blinker -DLED_PIN=5` (default pin 13).
    `just pio` alone lists the serial ports, the PlatformIO sketches and the flags.
 2. Record one walk-around video of the lit tree (guide below).
 3. `just calibrate video.mp4` (add `--force` to write the header despite failed gates).
 4. Get device info at the Sinric Pro website.
-5. Write `Arduino/xmas_light_alexa/credentials.h` (gitignored) with quoted-string `#define`s for
-   `WIFI_SSID`, `WIFI_PASS`, `APP_KEY`, `APP_SECRET` and `LIGHT_ID` (e.g. `#define WIFI_SSID "home"`).
-6. `just pio /dev/ttyUSB0 xmas_light_alexa` (the production firmware; `-DLED_PIN=N` works here too).
+5. Copy `Arduino/common/credentials.example.h` to `credentials.h` in the same folder
+   (gitignored) and fill in `WIFI_SSID`, `WIFI_PASS`, `APP_KEY`, `APP_SECRET` and `LIGHT_ID`.
+6. `just lights-3d /dev/ttyUSB0` (the production firmware `Arduino/patterns_3d`; `-DLED_PIN=N` works here too).
+   Alexa turns it on/off and sets the brightness; without WiFi or internet the patterns still run.
 
 The board's serial port is always the first argument of `just pio` and `just flash`; there is no
 default. Find it with `ls /dev/ttyUSB* /dev/ttyACM*` or `pio device list` (often `/dev/ttyUSB0`).
 
 `just calibrate` writes `<video-stem>_calib/` next to the video: `report.png`, `results.json`,
 `results.npz`, `coordinates_snippet.h`, `keyframes/`, `sfm/`. Check `report.png`. It replaces
-`Arduino/xmas_light_alexa/coordinates.h` only when every quality gate passes, or with `--force`
+`Arduino/patterns_3d/coordinates.h` only when every quality gate passes, or with `--force`
 (>= 90 % of bulbs reconstructed, median reprojection error < 2 px at 1080p-equivalent, >= 270 deg
 angular coverage, strand continuity). The header's `NUM_LEDS` must equal
-`LED_COUNT` in `Arduino/calibrate_xmas_tree_binary/calibrate_xmas_tree_binary.ino` (default 450).
+`LED_COUNT` in `Arduino/calibrate_blinker/calibrate_blinker.ino` (default 450).
 Exit codes: 0 ok; 2 quality gate failed (header untouched, snippet still written); 1 error.
 
 To try the calibration without touching the header, call the CLI directly without `--header`:
 `.env/bin/xmas-calibrate video.mp4`.
 
-More bulbs (up to 512): set that `LED_COUNT` and `NUM_LEDS` in `Arduino/xmas_light_alexa/coordinates.h`
+More bulbs (up to 512): set that `LED_COUNT` and `NUM_LEDS` in `Arduino/patterns_3d/coordinates.h`
 to the same number, then reflash. The firmware computes each bulb's blink word itself
 (`blinkcode.h`, the C++ twin of `src/xmas_lights/blinkcode.py`; a test checks they agree).
 
 ### Strip test
 
-`Arduino/test_strips` lights one 50-bulb block at a time for 1 s (all other bulbs off), then the
+`Arduino/strip_test` lights one 50-bulb block at a time for 1 s (all other bulbs off), then the
 next block; every pass through the blocks uses the next color (red, green, blue, white). Watch the
-serial log with `pio device monitor -d Arduino/test_strips` (`block 3: bulbs 150-199, red`).
+serial log with `pio device monitor -d Arduino/strip_test` (`block 3: bulbs 150-199, red`).
 
-- Data pin: nothing lights on a wrong pin. Try another with `just pio /dev/ttyUSB0 test_strips -DLED_PIN=5`
+- Data pin: nothing lights on a wrong pin. Try another with `just pio /dev/ttyUSB0 strip_test -DLED_PIN=5`
   (default 13); a pin that cannot drive LEDs (e.g. input-only GPIO 34-39) fails the build.
 - Bulb count: the firmware only walks the bulbs it is built for (default 450, 9 blocks), so
   check it on the tree: block 0 starts at the first bulb, the last block ends at the last
@@ -70,17 +71,20 @@ serial log with `pio device monitor -d Arduino/test_strips` (`block 3: bulbs 150
 - Fading: in the white pass, the far end of a block should not turn yellow or dim. Only 50 bulbs
   are lit at once, so this is not the calibration's all-on load.
 - Colour clip (for tuning the calibration colours): build with the calibration brightness,
-  `just pio /dev/ttyUSB0 test_strips -DLED_BRIGHTNESS=N`, and film one full 32 s cycle (red,
+  `just pio /dev/ttyUSB0 strip_test -DLED_BRIGHTNESS=N`, and film one full 32 s cycle (red,
   green, blue, white) from before the first block, camera resting still, room lit as for
   calibration, tree about half the frame. One block is lit at a time, so it does not show the
   all-bulb load either.
 
 ### Lights without calibration
 
-Until the calibration is done, `just blink /dev/ttyUSB0` flashes `Arduino/blink_patterns`:
+Until the calibration is done, `just lights-1d /dev/ttyUSB0` flashes `Arduino/patterns_1d`:
 twinkle, rainbow, red/green blink and a candy-cane chase, 30 s each, all following the bulb
 index only. Takes the same `-DLED_PIN`, `-DLED_COUNT` and `-DLED_BRIGHTNESS` flags as `just pio`;
-brightness defaults to 128 because candy cane lights half the bulbs full white.
+brightness defaults to 128 because candy cane lights half the bulbs full white. It also answers
+Alexa (on/off, brightness; Alexa's 100 % is `LED_BRIGHTNESS`) with the same Sinric Pro device and
+`Arduino/common/credentials.h` as the production firmware (steps 4–5 above), so that file
+must exist to build it. Without WiFi or internet the patterns still run.
 
 ### Synthetic video
 
@@ -97,7 +101,7 @@ the whole tree in frame. Walk slowly, about 60-90 s per lap, one full lap, ideal
 lap at a different height. If the phone allows: 60 fps, video stabilization off, exposure and
 focus locked. Avoid mirrors or glass doors facing the tree. If lit bulbs bloom into each other
 or light up nearby ornaments, flash at lower brightness, e.g.
-`just pio /dev/ttyUSB0 calibrate_xmas_tree_binary -DLED_BRIGHTNESS=96` (1-255, default 255);
+`just pio /dev/ttyUSB0 calibrate_blinker -DLED_BRIGHTNESS=96` (1-255, default 255);
 too dim and far bulbs drop below the detector's contrast margin. `-DLED_GREEN=N` and `-DLED_RED=N`
 (1-255, default 255) set the two code colours, so they look about equally bright on camera. Every
 bulb is lit on one channel all the time: the supply must carry that load continuously at the chosen
@@ -145,11 +149,11 @@ The first version used several videos from static points of view.
 (red = 0, green = 1, blue = 2), 500 ms per digit; `notebooks/bundle_adjust_tree.ipynb`
 (`core.py`, `ba.py`) decodes them, estimates view poses from essential matrices, triangulates,
 refines everything with bundle adjustment, and prints the `cartesian` array to copy into
-`Arduino/xmas_light_alexa/coordinates.h`.
+`Arduino/patterns_3d/coordinates.h`.
 
 ## Blinking Pattern
 
-The tree color hue changes over time and along the angle parameter of the cylindrical coordinate. In addition, this color hue is "masked" by a geometrical pattern that periodically alternate in shape. See `Arduino/xmas_light_alexa/coordinates.h` for the pattern classes.
+The tree color hue changes over time and along the angle parameter of the cylindrical coordinate. In addition, this color hue is "masked" by a geometrical pattern that periodically alternate in shape. See `Arduino/patterns_3d/coordinates.h` for the pattern classes.
 
 **Background Colors:**
 
