@@ -95,10 +95,22 @@ glow halo, which is what the decoder reads. Calibrate it with the CLI above, sin
 The room can be dark: camera poses come from the bulbs alone. Expose so the bulb cores keep their
 colour (green and red, not clipped white); the detector finds bulbs by hue, so overexposed white
 cores are only found by their coloured rim. Flash the binary calibration sketch. Hold the phone
-upright at 1.5-2.5 m and keep the whole tree in frame. Walk slowly, about 60-90 s per lap, one full lap, ideally a second
-lap at a different height. If the phone allows: 60 fps, video stabilization off, exposure and
-focus locked. Avoid mirrors or glass doors facing the tree. If lit bulbs bloom into each other
-or light up nearby ornaments, flash at lower brightness, e.g.
+upright at 1.5-2.5 m and keep the whole tree in frame. Walk slowly, about 60-90 s per lap, one full
+lap, ideally a second lap at a different height. Video stabilization off, focus locked.
+
+Camera settings that worked (manual / pro video mode; the detector's colour thresholds were tuned on
+this recording, `tree_calib_450.mp4`):
+
+| Setting | Value |
+|---|---|
+| ISO | 200 |
+| Shutter speed | 1/600 s |
+| White balance | 4000 K |
+| Frame rate | 60 fps |
+| Resolution | 1080p |
+| Zoom | 0.6x (ultra-wide) |
+
+Avoid mirrors or glass doors facing the tree. If lit bulbs bloom into each other or light up nearby ornaments, flash at lower brightness, e.g.
 `just pio /dev/ttyUSB0 calibrate_xmas_tree_binary -DLED_BRIGHTNESS=96` (1-255, default 255);
 too dim and far bulbs drop below the detector's brightness floor. `-DLED_GREEN=N` and `-DLED_RED=N`
 (1-255, default 255) set the two code colours, so they look about equally bright on camera. Every
