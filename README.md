@@ -36,6 +36,7 @@ it (or absolute).
 5. Copy `Arduino/xmas_light_alexa/credentials.example.h` to `credentials.h` in the same folder
    (gitignored) and fill in `WIFI_SSID`, `WIFI_PASS`, `APP_KEY`, `APP_SECRET` and `LIGHT_ID`.
 6. `just pio /dev/ttyUSB0 xmas_light_alexa` (the production firmware; `-DLED_PIN=N` works here too).
+   Alexa turns it on/off and sets the brightness; without WiFi or internet the patterns still run.
 
 The board's serial port is always the first argument of `just pio` and `just flash`; there is no
 default. Find it with `ls /dev/ttyUSB* /dev/ttyACM*` or `pio device list` (often `/dev/ttyUSB0`).
