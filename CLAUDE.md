@@ -20,7 +20,8 @@ of every bulb, so the firmware can draw space-dependent patterns.
   - `xmas_light_alexa/` — production firmware (Sinric Pro / Alexa). Reads bulb positions
     from `coordinates.h` (`NUM_LEDS`, `const int8_t cartesian[NUM_LEDS][3]`). PlatformIO (FastLED 3.10.3, SinricPro 3.5.2;
     app at ~96% of the 1.25 MB partition): `just pio <port> xmas_light_alexa [-DLED_PIN=N]`.
-    `credentials.h` (`WIFI_SSID`, `WIFI_PASS`, `APP_KEY`, `APP_SECRET`, `LIGHT_ID`) is gitignored.
+    `credentials.h` (`WIFI_SSID`, `WIFI_PASS`, `APP_KEY`, `APP_SECRET`, `LIGHT_ID`) is gitignored;
+    template `credentials.example.h`.
   - `test_strips/` — PlatformIO strip test: one 50-bulb block lit per second, color changes
     each pass; checks data pin, bulb count and fading. `just pio <port> test_strips [-DLED_PIN=N]
     [-DLED_COUNT=N]`. Override macros are `LED_PIN`/`LED_COUNT`, never `DATA_PIN`/`NUM_LEDS`:
