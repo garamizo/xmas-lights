@@ -1,8 +1,9 @@
-"""Camera poses from keyframes with pycolmap SfM, and per-bulb triangulation against them."""
+"""Camera poses from the decoded bulbs with pycolmap SfM, and per-bulb triangulation against them."""
 import logging
+from collections import defaultdict
 from collections.abc import Iterable
 from dataclasses import dataclass
-from itertools import combinations, count
+from itertools import combinations
 from pathlib import Path
 
 import numpy as np
@@ -11,10 +12,12 @@ from scipy.optimize import least_squares
 from scipy.spatial.distance import pdist
 
 from xmas_lights import CalibrationError
-from xmas_lights.track_decode import DecodedTrack
+from xmas_lights.track_decode import DecodedTrack, Track
 
 log = logging.getLogger(__name__)
-ADVICE = "not enough texture or the camera moved too fast"
+ADVICE = "too few decoded bulbs shared between keyframes: walk slower and all the way around the tree"
+ANON = 1 << 20  # keypoint labels >= ANON: an undecoded track (ANON + its index), matched only while it lives
+MIN_SHARED = 8  # labels two keyframes must share to be matched
 
 
 @dataclass
@@ -24,36 +27,79 @@ class Cameras:
     n_keyframes: int
 
 
-def run_sfm(keyframes: list[tuple[int, float, str]], image_dir: Path, work_dir: Path) -> Cameras:
+def bulb_keypoints(tracks: list[Track], decoded: list[DecodedTrack],
+                   keyframes: list[tuple[int, float, str]]) -> dict[int, dict[int, np.ndarray]]:
+    """Per keyframe index: label -> image xy of each bulb detected there. A decoded track's ID labels the whole
+    track, so keyframes outside its decoded words match too; an undecoded track in two keyframes or more gets
+    its own label (ANON + its index). A label seen twice in one keyframe is dropped there; merged blobs too."""
+    kf = np.array([k for k, _, _ in keyframes])
+    label = {id(d.track): d.bulb_id for d in decoded}
+    seen = defaultdict(lambda: defaultdict(list))
+    for i, t in enumerate(tracks):
+        sel = t.detected & ~t.merged & np.isin(t.frames, kf)
+        b = label.get(id(t), ANON + i)
+        if b >= ANON and sel.sum() < 2:
+            continue
+        for f, xy in zip(t.frames[sel], t.xy[sel]):
+            seen[int(f)][b].append(xy)
+    return {f: {b: v[0] for b, v in ids.items() if len(v) == 1} for f, ids in seen.items()}
+
+
+def run_sfm(keypoints: dict[int, dict[int, np.ndarray]], keyframes: list[tuple[int, float, str]],
+            image_dir: Path, work_dir: Path) -> Cameras:
+    """Camera poses from the bulbs alone (bulb_keypoints): keypoints are bulb centroids, matches the same label in
+    two keyframes; COLMAP verifies, maps and bundle-adjusts poses, bulbs and the focal length together. Needs no
+    room texture, so the room can be dark."""
     work_dir.mkdir(parents=True, exist_ok=True)
-    db = work_dir / "database.db"
-    db.unlink(missing_ok=True)
-    names = [name for _, _, name in keyframes]
-    pairs = work_dir / "pairs.txt"
-    pairs.write_text("".join(f"{a} {b}\n" for a, b in combinations(names[::5], 2)))
+    db_path = work_dir / "database.db"
+    db_path.unlink(missing_ok=True)
+    name = {k: n for k, _, n in keyframes}
+    frames = sorted(f for f in keypoints if f in name and len(keypoints[f]) >= 4)
     pycolmap.logging.minloglevel = 2  # warnings and errors only
-    registrations = count(1)
-
-    def on_next_image():  # also counts images of sub-models that are later dropped, and not the initial pair
-        if (n := next(registrations)) % 25 == 0:
-            log.info("SfM mapping: %d image registrations so far", n)
-
+    log.info("SfM: bulb keypoints in %d of %d keyframes", len(frames), len(keyframes))
     try:
-        log.info("SfM: features in %d keyframes", len(names))
-        pycolmap.extract_features(
-            db, image_dir, image_names=names, camera_mode=pycolmap.CameraMode.SINGLE,
-            reader_options=pycolmap.ImageReaderOptions(camera_model="SIMPLE_RADIAL"))
-        log.info("SfM: matching keyframes")
-        pycolmap.match_sequential(db, pairing_options=pycolmap.SequentialPairingOptions(overlap=10))
-        pycolmap.match_image_pairs(db, pairing_options=pycolmap.ImportedPairingOptions(match_list_path=pairs))
-        log.info("SfM: mapping camera poses (the slowest step)")
-        models = pycolmap.incremental_mapping(db, image_dir, work_dir / "sparse", next_image_callback=on_next_image)
+        pycolmap.Database.open(db_path).close()  # import_images needs the file
+        pycolmap.import_images(db_path, image_dir, camera_mode=pycolmap.CameraMode.SINGLE,
+                               image_names=[name[f] for f in frames],
+                               options=pycolmap.ImageReaderOptions(camera_model="SIMPLE_RADIAL"))
+        db = pycolmap.Database.open(db_path)
+        img_id = {im.name: im.image_id for im in db.read_all_images()}
+        order = {f: sorted(keypoints[f]) for f in frames}
+        for f in frames:  # COLMAP puts pixel centres at +0.5
+            db.write_keypoints(img_id[name[f]], np.array([keypoints[f][b] for b in order[f]], np.float32) + 0.5)
+        pairs = []
+        for f1, f2 in combinations(frames, 2):
+            i2 = {b: i for i, b in enumerate(order[f2])}
+            m = [(i, i2[b]) for i, b in enumerate(order[f1]) if b in i2]
+            if len(m) >= MIN_SHARED:
+                db.write_matches(img_id[name[f1]], img_id[name[f2]], np.array(m, np.uint32))
+                pairs.append(f"{name[f1]} {name[f2]}\n")
+        db.close()
+        log.info("SfM: %d keyframe pairs share >= %d bulbs", len(pairs), MIN_SHARED)
+        if not pairs:
+            raise CalibrationError(f"SfM: no keyframe pair shares {MIN_SHARED} bulbs: {ADVICE}")
+        (work_dir / "pairs.txt").write_text("".join(pairs))
+        tvg = pycolmap.TwoViewGeometryOptions()
+        tvg.min_num_inliers = MIN_SHARED
+        tvg.filter_stationary_matches = False  # bulbs near the image centre barely move between close keyframes
+        tvg.detect_watermark = False
+        pycolmap.verify_matches(db_path, work_dir / "pairs.txt", options=tvg)
+        opt = pycolmap.IncrementalPipelineOptions()
+        opt.min_num_matches = MIN_SHARED
+        opt.mapper.init_min_num_inliers = 20
+        opt.mapper.abs_pose_min_num_inliers = MIN_SHARED
+        opt.mapper.init_min_tri_angle = 8
+        opt.extract_colors = False
+        log.info("SfM: mapping camera poses")
+        models = pycolmap.incremental_mapping(db_path, image_dir, work_dir / "sparse", options=opt)
+    except CalibrationError:
+        raise
     except Exception as e:  # pycolmap raises plain RuntimeError/ValueError
         raise CalibrationError(f"SfM failed ({e}): {ADVICE}") from e
     if not models:
         raise CalibrationError(f"SfM found no camera model: {ADVICE}")
     rec = max(models.values(), key=lambda r: r.num_reg_images())
-    frame_of = {name: idx for idx, _, name in keyframes}
+    frame_of = {n: k for k, n in name.items()}
     poses = {frame_of[img.name]: img.cam_from_world().matrix() for img in rec.images.values() if img.has_pose}
     pct = 100 * len(poses) / len(keyframes)
     if pct < 70:

@@ -13,7 +13,7 @@ from xmas_lights.blinkcode import MAX_BULBS
 from xmas_lights.export import (
     coverage_deg, evaluate_gates, gap_fill, header_spans, normalize, orient, parse_num_leds, save_outputs, to_int8,
     tree_dims, update_header, write_header_atomic)
-from xmas_lights.sfm_triangulate import camera_centers, camera_ups, observations, run_sfm, triangulate
+from xmas_lights.sfm_triangulate import bulb_keypoints, camera_centers, camera_ups, observations, run_sfm, triangulate
 from xmas_lights.track_decode import assign_ids, fit_clock, scan_video
 
 DEFAULT_BULBS = 450  # the tree; keep equal to LED_COUNT in the calibration sketch
@@ -72,7 +72,7 @@ def run(video: Path, header: Path | None, force: bool) -> int:
     log.info("decoding %d tracks", len(scan.tracks))
     clock = fit_clock(scan.tracks)
     decoded = assign_ids(scan.tracks, clock, n)
-    cams = run_sfm(scan.keyframes, out / "keyframes", out / "sfm")
+    cams = run_sfm(bulb_keypoints(scan.tracks, decoded, scan.keyframes), scan.keyframes, out / "keyframes", out / "sfm")
     obs = observations(decoded, cams.poses)  # unfiltered: track numbers index into `decoded`
     log.info("triangulating bulbs from %d camera poses", len(cams.poses))
     points_world, fits = triangulate(obs, cams, n)

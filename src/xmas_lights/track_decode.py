@@ -1,7 +1,5 @@
 """Single streaming video pass: frames, bulb blob tracks with intensity samples, and keyframes."""
-import functools
 import logging
-import warnings
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -18,29 +16,23 @@ log = logging.getLogger(__name__)
 
 # pixel values are for 1080p and scale with the shorter image side (areas with its square)
 TOPHAT_PX = 41
-# bulb detection: local maxima of the lightly blurred max(R, G) (a green bulb peaks in G, a red one in R),
-# then a colour test, then suppression
-PEAK_R_PX = 2  # local-maximum radius: small, so a brighter neutral peak can only hide a bulb closer than this
-PEAK_MARGIN = 40  # max(R, G) levels above the top-hat background
-PEAK_FLOOR = 40  # max(R, G) level, absolute minimum
-# Bulb-lit needles take the bulbs' colour too: only brightness separates them, and gray more than one
-# channel (a bulb's core is white, a needle only coloured). Per colour class, keep peaks whose blurred gray
-# is within FLOOR_FRAC of that class's brightest peaks (their FLOOR_PCTL percentile after dropping the
-# FLOOR_SKIP brightest, so a few steady lights of bulb colour, e.g. red standby LEDs, do not raise it); per
-# frame, so it needs no history. Per class: a red bulb is dimmer on gray than a green one. Colour-passing
-# peaks only: a bright lamp must not raise it. A class with at most FLOOR_SKIP peaks gets no floor.
-FLOOR_FRAC, FLOOR_PCTL, FLOOR_SKIP = 0.7, 99, 4
-NMS_PX = 16  # one detection per bulb: a lit cap tip or split saturated plateau is a weaker peak nearby
-VALLEY = 0.75  # ...joined to the bulb without a real dip: cap tip 0.85, separate bulbs 6-12 px apart 0.4-0.6
-# The calibration sketch lights bulbs green (bit 1, LED_GREEN) or red (bit 0, LED_RED): on camera the core
-# saturates to white but the glow ring around it keeps the bulb's colour; wall, lamps and screens are
-# neutral or warm, and warm light (G close to R) fails both tests.
-RING_PX = (3, 7)
-COLOUR_MIN = 20  # green: mean G - mean R over the ring
-# red: (mean R - mean max(G, B)) / mean R over the ring, a ratio so a bright warm lamp does not pass by
-# being bright
-RED_MIN = 0.35  # provisional: replaced from the test_strips clip (plan Task 8)
-SATURATED = 250  # blurred max(R, G) at the peak
+# bulb detection: the video is exposed so bulb cores do not clip, so each bulb keeps its own hue. Pixels of a
+# code colour (green = 1, red = 0), saturated and bright enough, closed, as blobs; OpenCV HSV (H 0..180). From
+# labelled pixels of tree_calib_450.mp4 (decoded ID + clock give each bulb's colour): green cores H 83-92, red
+# 2-17, 95% of both V >= 113; warm room light and white glints are reddish but pale (S < 60).
+# shortcut: thresholds fit that one video's exposure and white balance; a clipped white core fails MIN_SAT
+# (its coloured rim still passes, centred on it); recalibrate them from labelled pixels for other recordings
+GREEN_HUE = (40, 100)  # pure green is 60; these LEDs read cyan-green (B about as high as G); 40-70 is empty on that video
+RED_HUE = (20, 170)  # red is H <= 20 or H >= 170 (hue wraps)
+MIN_SAT, MIN_VAL = 60, 80
+CLOSE_PX = 2  # closing disk radius: a needle across a bulb leaves one blob, not two
+MIN_BLOB_PX = 12  # blob area: smaller ones are lit needle tips and glints (real bulbs >= 60)
+# a green and a red blob that touch (within TOUCH_PX) are two bulbs on top of each other: a track there could
+# read either colour. Side by side with a dark gap (10-15 px apart on the real video), both are kept
+TOUCH_PX = 2
+# a blob with two V peaks at least PEAK_SEP_PX apart and a dip between them below VALLEY x the lower peak is two
+# touching bulbs of one colour (merged). A smeared or side-on bulb has no such dip: 3-5% of blobs on the real video
+PEAK_SEP_PX, VALLEY = 4, 0.6
 NEIGHBOR_PX = 80
 GATE_PX, GATE_GROWTH_PX = 6, 2  # gate radius, plus this per coasted frame
 # a detection in two gates goes to the track whose cost (distance / gate) is at most WIN_RATIO x the other's;
@@ -52,7 +44,6 @@ REPREDICT_PX = 12
 # way from the threshold to its colour's preamble level: two overlapping bulbs blend near the threshold
 FILL_MARGIN = 0.5
 MIN_NEIGHBORS = 1  # a track counts as its own neighbour: LK corners (background) suffer parallax
-MIN_RING_LIGHT = 40  # ring mean G + R below this: too dark to read a colour. provisional: replaced from the test_strips clip (plan Task 8)
 MAX_COAST_MS = 3 * SLOT_MS
 # a 100 ms slot needs a few frames in its middle half; faster videos only cost scan time (118 fps: 2x)
 MAX_SCAN_FPS = 60
@@ -99,193 +90,67 @@ def detect_blobs(bgr: np.ndarray) -> np.ndarray:
     return _detect_blobs(bgr)[0]
 
 
-@functools.lru_cache(maxsize=16)
-def _ring(a):
-    """Ring offsets (dy, dx) and their quadrant 0..3 (diagonal boundaries: same quadrants in portrait)."""
-    lo, hi = RING_PX[0] * a, RING_PX[1] * a
-    n = int(np.ceil(hi))
-    dy, dx = np.mgrid[-n:n + 1, -n:n + 1]
-    r = np.hypot(dx, dy)
-    keep = (r >= lo) & (r <= hi)
-    dy, dx = dy[keep], dx[keep]
-    quad = np.where(np.abs(dx) > np.abs(dy), np.where(dx > 0, 0, 2), np.where(dy > 0, 1, 3))
-    quad[np.abs(dx) == np.abs(dy)] = -1  # diagonals belong to no quadrant, so transposing keeps quadrants whole
-    return dy, dx, quad
-
-
-def _ring_gather(img, xy, a):
-    """Ring pixels of img (H, W) or (H, W, C) around each (x, y) at scale a, as float32 (K, M[, C]); pixels off
-    the image are 0 and marked False in inside (K, M); quad (M,) as in _ring. Only the ring pixels are read:
-    whole-frame float planes for a few hundred points were most of the scan time."""
-    h, w = img.shape[:2]
-    dy, dx, quad = _ring(a)
-    x, y = np.rint(xy[:, 0]).astype(int)[:, None] + dx, np.rint(xy[:, 1]).astype(int)[:, None] + dy
-    inside = (x >= 0) & (x < w) & (y >= 0) & (y < h)
-    v = img[np.clip(y, 0, h - 1), np.clip(x, 0, w - 1)].astype(np.float32)
-    v[~inside] = 0  # off-image pixels do not vote
-    return v, inside, quad
-
-
-def _quad_mean(v, inside, quad):
-    """(K, 4) mean of gathered ring values v (K, M) per quadrant; NaN for a quadrant with no pixel in the image."""
-    # sums per quadrant, not a matrix product: BLAS threads would compete with OpenCV's for the whole scan
-    s = np.stack([v[:, quad == q].sum(1) for q in range(4)], 1)  # diagonals (-1) in no quadrant
-    n = np.stack([inside[:, quad == q].sum(1) for q in range(4)], 1)
-    with np.errstate(invalid="ignore", divide="ignore"):
-        return s / n
-
-
-def _ring_quads(plane, xy, a):
-    """(K, 4) mean of plane (H, W) over each ring quadrant around each (x, y) at scale a, counting pixels in
-    the image; NaN for a quadrant with no pixel in the image."""
-    return _quad_mean(*_ring_gather(plane, xy, a))
-
-
-def _second_least(q):
-    """The second-least quadrant: one quadrant may be spoiled (a bright neutral neighbour clips it); the
-    least when only one is in the image. A bulb glows all around; a neutral peak with a bulb on one side
-    has its colour on that side only."""
-    q = np.sort(q, 1)  # NaN last
-    return np.where(np.isfinite(q[:, 1]), q[:, 1], q[:, 0])
-
-
-def _scores(bgr, xy, a):
-    v, inside, quad = _ring_gather(bgr, xy, a)
-    b, g, r = v[..., 0], v[..., 1], v[..., 2]
-    green = _second_least(_quad_mean(g - r, inside, quad))  # G - R ignores neutral light behind the glow
-    qr = _quad_mean(r, inside, quad)
-    with np.errstate(invalid="ignore", divide="ignore"):
-        red = np.where(qr > 0, _quad_mean(r - np.maximum(g, b), inside, quad) / qr,
-                       np.where(np.isnan(qr), np.nan, 0.0))
-    return green, _second_least(red)
-
-
-def _colour_scores(bgr, xy, a, val):
-    """(green, red, scale) per point: the colour scores of the ring at a x scale. Scale 1; a saturated peak
-    (val >= SATURATED) that passes neither test retries at 2 then 4: a close-up bulb's white core can fill
-    the ring. Shared by the detector and the colour sampler, so a close-up bulb that is found is also read."""
-    green, red = _scores(bgr, xy, a) if len(xy) else (np.zeros(0), np.zeros(0))
-    scale = np.ones(len(xy), int)
-    for k in (2, 4):
-        redo = (scale == 1) & ~((green >= COLOUR_MIN) | (red >= RED_MIN)) & (val >= SATURATED)
-        if redo.any():
-            g2, r2 = _scores(bgr, xy[redo], k * a)
-            ok = (g2 >= COLOUR_MIN) | (r2 >= RED_MIN)
-            idx = np.flatnonzero(redo)[ok]
-            green[idx], red[idx], scale[idx] = g2[ok], r2[ok], k
-    return green, red, scale
-
-
-def _same_object(g, p, q):
-    """No real dip between two peaks: the line between them stays above VALLEY x the weaker one.
-    A lit cap tip joins its bulb through the diffuser glow; two separate bulbs have a darker gap."""
-    n = int(np.ceil(np.hypot(*(q - p)))) + 1
-    x, y = np.rint(np.linspace(p, q, n)).astype(int).T
-    line = g[y, x].astype(float)
-    return line.min() >= VALLEY * min(line[0], line[-1])
-
-
-def _suppress(xy, key, radius, g):
-    """Highest key first; drop a peak that is the same object as a kept one within radius (_same_object).
-    Equal-key peaks of one object become one detection at their mean, so the result does not depend on
-    scan order. key: (K, 2) sort columns, most significant first. Returns the detections (N, 2) and, for each,
-    the index of one peak of its group (the lowest), so per-peak values can follow the detection."""
-    tree, kept, out, first = cKDTree(xy), np.zeros(len(xy), bool), [], []
-    levels, inv = np.unique(key, axis=0, return_inverse=True)
-    inv = inv.ravel()
-    same = lambda i, k: _same_object(g, xy[i], xy[k])
-    for lv in range(len(levels) - 1, -1, -1):
-        level = np.flatnonzero(inv == lv)
-        level = [i for i in level if not any(kept[k] and same(i, k) for k in tree.query_ball_point(xy[i], radius))]
-        while level:  # clusters of equal peaks of one object
-            group, todo = {level[0]}, [level[0]]
-            while todo:
-                j = todo.pop()
-                for k in tree.query_ball_point(xy[j], radius):
-                    if k in level and k not in group and same(j, k):
-                        group.add(k)
-                        todo.append(k)
-            out.append(xy[sorted(group)].mean(0))
-            first.append(min(group))
-            kept[list(group)] = True
-            level = [i for i in level if i not in group]
-    return np.array(out).reshape(-1, 2), np.array(first, int)
-
-
-def _refine(top, xy, a):
-    """Sub-pixel positions: the top-hat-weighted centroid of each peak's whole core (pixels connected to it
-    with top-hat >= half its own) within NMS_PX. The whole core, not a window around the peak: the brightest
-    pixel wanders over a clipped or streaked core, so a small window jitters with it. Another kept peak in
-    the same core owns the pixels nearer to it, so two peaks never collapse onto one position. A brighter
-    light touching the bulb is part of its core and pulls it: that looks the same as a white clipped core
-    beside a bulb-lit leaf, which is far more common, and cutting it out brings the jitter back."""
-    h, w = top.shape
-    half = max(1, round(NMS_PX * a))
-    pts = np.array(xy, float).reshape(-1, 2)
-    fine = pts.copy()
-    for i, (x, y) in enumerate(np.rint(pts).astype(int)):
-        y0, x0 = max(y - half, 0), max(x - half, 0)
-        win = top[y0:min(y + half + 1, h), x0:min(x + half + 1, w)].astype(float)
-        thr = max(1, top[y, x] / 2)
-        lab = cv2.connectedComponents((win >= thr).astype(np.uint8))[1]
-        c = lab[y - y0, x - x0]
-        if c == 0:
-            continue
-        core = lab == c
-        others = pts[(np.abs(pts - (x, y)).max(1) <= 2 * half) & (np.arange(len(pts)) != i)]
-        if len(others):
-            gy, gx = np.mgrid[y0:y0 + win.shape[0], x0:x0 + win.shape[1]]
-            mine = (gx - x) ** 2 + (gy - y) ** 2
-            for q in others:
-                core &= mine <= (gx - q[0]) ** 2 + (gy - q[1]) ** 2
-        ys, xs = np.nonzero(core)
-        wt = win[ys, xs] - thr + 1
-        fine[i] = (wt @ (xs + x0)) / wt.sum(), (wt @ (ys + y0)) / wt.sum()
-    return fine
-
-
 def _detect_blobs(bgr):
-    """Bulb centroids (K, 2), merged flags (K,) and colour values (K,) (see _colour_sample) from a BGR frame. Merged is always False for now: real
-    single-bulb cores are elongated and uneven, so no single-frame shape rule told overlapping bulbs apart
-    without flagging good ones; decoding's single-ID check and triangulation's ambiguity check guard
-    against mixed words instead."""
-    h, w = bgr.shape[:2]
-    a = min(h, w) / 1080
-    # the bulbs' own channel: a dim bulb beside a brighter neutral light is still a maximum in it, not in gray
-    g = cv2.GaussianBlur(np.maximum(bgr[..., 1], bgr[..., 2]), (0, 0), max(0.5, a))  # a split saturated plateau has several
-    top = g - _background(g)  # top-hat; opening <= g, so no underflow
-    r = max(1, round(PEAK_R_PX * a))
-    cand = (g == cv2.dilate(g, np.ones((2 * r + 1, 2 * r + 1), np.uint8))) & (top >= PEAK_MARGIN) & (g >= PEAK_FLOOR)
-    n, lab, _, cen = cv2.connectedComponentsWithStats(cand.astype(np.uint8))
-    xy, val = cen[1:], np.zeros(n)
-    val[lab[cand]] = g[cand]  # a component of local maxima is a plateau: one value
-    val = val[1:]
-    # colour before suppression: a brighter neutral peak must not suppress a bulb and then vanish itself
-    green, red, scale = _colour_scores(bgr, xy, a, val)
-    is_g = green >= COLOUR_MIN
-    is_r = (red >= RED_MIN) & ~is_g  # exclusive in practice: one needs G > R, the other R > G
-    # brightness on gray: a bulb's core is white, a bulb-lit needle only coloured, so gray separates them more
-    gb = cv2.GaussianBlur(cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY), (0, 0), max(0.5, a))
-    ij = np.rint(xy).astype(int)
-    bright = gb[ij[:, 1], ij[:, 0]].astype(float) if len(xy) else np.zeros(0)
-    ok = np.zeros(len(xy), bool)
-    for cls in (is_g, is_r):
-        if cls.sum() <= FLOOR_SKIP:
-            ok |= cls
-            continue
-        # white close-up cores pass on their own, but would lift the floor over the other bulbs
-        ref = bright[cls & (scale == 1)] if (cls & (scale == 1)).sum() > FLOOR_SKIP else bright[cls]
-        ok |= cls & (bright >= FLOOR_FRAC * np.percentile(np.sort(ref)[:-FLOOR_SKIP], FLOOR_PCTL))
-    # the most bulb-coloured peak wins: a neutral light beside a bulb borrows some of its glow, but less
-    key = np.maximum(np.nan_to_num(green / COLOUR_MIN, nan=-np.inf), np.nan_to_num(red / RED_MIN, nan=-np.inf))
-    if ok.any():
-        xy, first = _suppress(xy[ok], np.stack([np.round(key[ok], 6), val[ok]], 1), NMS_PX * a, g)
-        scale = scale[ok][first]
-    else:
-        xy, scale = np.zeros((0, 2)), np.zeros(0, int)
-    xy = _refine(gb - _background(gb), xy, a)
-    # the colour value is read on the ring the colour test chose for this bulb, not chosen again
-    return xy, np.zeros(len(xy), bool), _colour_value(bgr, xy, a, scale)
+    """Bulb centroids (K, 2), merged flags (K,) and colour values c (K,) in [-1, 1], green > 0, from a BGR frame.
+
+    Each code colour's mask (hue, saturation, value) is closed and split into blobs; a blob's position is its
+    V-weighted centroid and its colour (sum G - sum R) / (sum G + sum R) over its pixels. The colours are kept
+    apart, so a green and a red neighbour never fuse; a green and a red blob that touch are both merged.
+    Two bulbs of one colour that touch are one blob: decoding's single-ID check and triangulation's
+    ambiguity check guard against those mixed words."""
+    a = min(bgr.shape[:2]) / 1080
+    hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
+    hue, val = hsv[..., 0], hsv[..., 2]
+    lit = (hsv[..., 1] >= MIN_SAT) & (val >= MIN_VAL)
+    r = max(1, round(CLOSE_PX * a))
+    disk = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r + 1, 2 * r + 1))
+    vb = cv2.GaussianBlur(val, (0, 0), max(0.5, a)).astype(float)
+    pr = max(1, round(2 * a))
+    is_peak = (vb == cv2.dilate(vb, np.ones((2 * pr + 1, 2 * pr + 1), np.uint8))) & (vb >= MIN_VAL)
+    xy, colour, two, blobs = [], [], [], []
+    for mask in (lit & (hue >= GREEN_HUE[0]) & (hue <= GREEN_HUE[1]), lit & ((hue <= RED_HUE[0]) | (hue >= RED_HUE[1]))):
+        closed = cv2.morphologyEx(mask.astype(np.uint8), cv2.MORPH_CLOSE, disk)
+        n, lab, stats, _ = cv2.connectedComponentsWithStats(closed, connectivity=8)
+        ys, xs = np.nonzero(lab)
+        k = lab[ys, xs]
+        w = val[ys, xs] + 1.0
+        g, rd = bgr[ys, xs, 1].astype(float), bgr[ys, xs, 2].astype(float)
+        sw, sg, sr = np.bincount(k, w, n), np.bincount(k, g, n), np.bincount(k, rd, n)
+        keep = stats[:, cv2.CC_STAT_AREA] >= MIN_BLOB_PX * a * a
+        keep[0] = False  # the background
+        xy.append(np.c_[np.bincount(k, w * xs, n), np.bincount(k, w * ys, n)][keep] / sw[keep, None])
+        colour.append((sg - sr)[keep] / np.maximum(sg + sr, 1)[keep])
+        two.append(_two_peaks(vb, lab, n, is_peak & (closed > 0), PEAK_SEP_PX * a)[keep])
+        blobs.append((closed, lab, keep))
+    t = max(1, round(TOUCH_PX * a))
+    near = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * t + 1, 2 * t + 1))
+    touch = []
+    for (_, lab, keep), (other, _, _) in zip(blobs, blobs[::-1]):
+        hit = np.zeros(len(keep), bool)
+        hit[np.unique(lab[cv2.dilate(other, near) > 0])] = True
+        touch.append(hit[keep])
+    merged = np.concatenate(touch) | np.concatenate(two)
+    return np.concatenate(xy), merged, np.concatenate(colour)
+
+
+def _two_peaks(vb, lab, n, peaks, sep):
+    """Per blob label (n,): two of its peaks (plateaus count once) at least sep apart with a dip on the line between
+    them below VALLEY x the lower one."""
+    out = np.zeros(n, bool)
+    m, _, _, pc = cv2.connectedComponentsWithStats(peaks.astype(np.uint8))
+    pc = pc[1:]
+    ij = np.rint(pc).astype(int)
+    owner = lab[ij[:, 1], ij[:, 0]]
+    s = np.linspace(0, 1, 16)[:, None]
+    for b in np.flatnonzero(np.bincount(owner, minlength=n) >= 2):
+        p, v = pc[owner == b], vb[ij[owner == b, 1], ij[owner == b, 0]]
+        for i in range(len(p)):
+            for j in range(i + 1, len(p)):
+                if np.linalg.norm(p[i] - p[j]) >= sep:
+                    line = np.rint(p[i] + s * (p[j] - p[i])).astype(int)
+                    if vb[line[:, 1], line[:, 0]].min() < VALLEY * min(v[i], v[j]):
+                        out[b] = True
+    return out
 
 
 @dataclass
@@ -444,36 +309,6 @@ def _associate(pred, gates, dets, coasting):
     ended |= set(i[second][cost[second] <= 1.2 * cost[second - 1]].tolist())
     # no detection is left in two surviving gates, so the optimal assignment is each track's cheapest
     return [(a, b) for a, b in zip(i[first].tolist(), j[first].tolist()) if a not in ended], ended
-
-
-def _colour_sample(bgr: np.ndarray, xy: np.ndarray, a: float) -> np.ndarray:
-    """Colour value c in [-1, 1] at each xy (N, 2): (G - R) / (G + R) of the glow ring, green > 0, red < 0.
-
-    From the ring, not the core: both colours clip to white there. The ring is the one the detector's
-    colour test uses (_colour_scores), so a close-up bulb whose white core fills the normal ring is read
-    farther out. NaN where the ring is too dark or off the image (_colour_value)."""
-    if not len(xy):
-        return np.full(0, np.nan)
-    g = cv2.GaussianBlur(np.maximum(bgr[..., 1], bgr[..., 2]), (0, 0), max(0.5, a))
-    ij = np.clip(np.rint(xy).astype(int), 0, [bgr.shape[1] - 1, bgr.shape[0] - 1])
-    _, _, scale = _colour_scores(bgr, xy, a, g[ij[:, 1], ij[:, 0]].astype(float))
-    return _colour_value(bgr, xy, a, scale)
-
-
-def _colour_value(bgr, xy, a, scale):
-    """c per point on its ring at a x scale: per quadrant (G - R) / (G + R), then the median (a neighbour's
-    glow spoils one quadrant at most); NaN where the ring's mean G + R < MIN_RING_LIGHT or it is off the image."""
-    out = np.full(len(xy), np.nan)
-    for k in np.unique(scale):
-        sel = scale == k
-        v, inside, quad = _ring_gather(bgr, xy[sel], k * a)
-        qg, qr = _quad_mean(v[..., 1], inside, quad), _quad_mean(v[..., 2], inside, quad)
-        with np.errstate(invalid="ignore", divide="ignore"), warnings.catch_warnings():
-            warnings.simplefilter("ignore", RuntimeWarning)  # all-NaN rows: off the image
-            cq = np.where(qg + qr > 0, (qg - qr) / (qg + qr), np.nan)
-            light, c = np.nanmean(qg + qr, 1), np.nanmedian(cq, 1)
-        out[sel] = np.where(light >= MIN_RING_LIGHT, c, np.nan)
-    return out
 
 
 def _duration_ms(path):

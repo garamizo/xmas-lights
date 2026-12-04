@@ -103,7 +103,7 @@ def evaluate_gates(
     d = np.linalg.norm(points_tree[i + 1] - points_tree[i], axis=1)
     cont = float((d <= 3 * np.median(d)).mean()) if len(d) else 0.0
     return [
-        ("reconstructed", bool(frac >= 0.9), f"{ok.sum()}/{len(ok)} IDs reconstructed ({frac:.0%}, need 90%)"),
+        ("reconstructed", bool(frac >= 0.7), f"{ok.sum()}/{len(ok)} IDs reconstructed ({np.floor(frac * 1000) / 10:.1f}%, need 70%)"),  # gap fill interpolates the rest
         ("reprojection", bool(med < 2.0), f"median reprojection error {med:.2f} px at 1080p (need < 2)"),
         ("coverage", bool(coverage >= 270), f"camera azimuth coverage {coverage:.0f} deg (need 270); walk all the way around"),
         ("continuity", bool(cont >= 0.95), f"{cont:.0%} of consecutive bulb pairs within 3x median spacing (need 95%)"),

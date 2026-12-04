@@ -25,7 +25,7 @@ def make_tree(tmp, n_leds, n_sketch=None):
 
 
 def stub_sfm(monkeypatch, scene):
-    def run_sfm(keyframes, image_dir, work_dir):
+    def run_sfm(keypoints, keyframes, image_dir, work_dir):
         w, h = scene.size
         cam = pycolmap.Camera.create_from_model_name(1, "SIMPLE_RADIAL", scene.K[0, 0], w, h)
         cam.params = [scene.K[0, 0], w / 2, h / 2, 0.0]
@@ -204,11 +204,11 @@ def test_cli_sfm_failure_message(full_orbit, tmp_path, monkeypatch, capsys):
     _, vdir = full_orbit
 
     def fail(*a):
-        raise CalibrationError("not enough texture or the camera moved too fast")
+        raise CalibrationError("too few decoded bulbs shared between keyframes")
     monkeypatch.setattr(cli, "run_sfm", fail)
     assert cli.main([str(vdir / "v.mp4")]) == 1
     err = capsys.readouterr().err
-    assert "texture" in err and "Traceback" not in err
+    assert "bulbs" in err and "Traceback" not in err
 
 
 @pytest.mark.slow
