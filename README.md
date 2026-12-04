@@ -16,7 +16,7 @@ cd xmas-lights
 just setup              # .env venv with the calibration library (editable) and dev/notebook extras
 just setup-arduino      # optional: ESP32 core and FastLED for the legacy `just flash` sketches
 uv tool install platformio  # `pio` for `just pio` (or put the VS Code extension's ~/.platformio/penv/bin/pio on PATH)
-just test -m "not slow" # quick check; plain `just test` adds the real-SfM test (~13 min)
+just test -m "not slow" # quick check; plain `just test` adds the real-SfM test (~6 min in all)
 ```
 
 `just` alone lists every recipe. Recipes run from the repository root, so give paths relative to

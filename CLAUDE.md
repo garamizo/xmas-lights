@@ -67,7 +67,7 @@ Legacy: static videos + `notebooks/bundle_adjust_tree.ipynb` (`core.py`, `ba.py`
 - Observations are `(num_views, num_bulbs, 2)` arrays with NaN for unseen bulbs.
 - Camera intrinsics start from a guess (`f = 0.673 * h`, principal point at image center)
   and only `f` is refined in BA.
-- Tests: `.env/bin/pytest -q` (real-SfM test is `slow`, ~13 min; `-m "not slow"` to skip).
+- Tests: `.env/bin/pytest -q` (full suite ~6 min; the real-SfM test is `slow`, `-m "not slow"` to skip).
 - Never subclass cv2 native types (heap corruption).
 
 ## Setup
