@@ -6,28 +6,32 @@ of every bulb, so the firmware can draw space-dependent patterns.
 ## Layout
 
 - `Arduino/` — ESP32 (FastLED, WS2811) sketches.
-  - `calibrate_xmas_tree_binary/` — moving-camera calibration blinker: always lit, green = 1 /
+  - `calibrate_blinker/` — moving-camera calibration blinker: always lit, green = 1 /
     red = 0, `SLOT_MS` 100, 24-slot Manchester word per bulb, computed on the board by `blinkcode.h`
     (C++ twin of `blinkcode.py`; `tests/test_blinkcode.py` compiles it on the host and compares).
-    PlatformIO project (`platformio.ini` with `src_dir = .`); `just pio <port> calibrate_xmas_tree_binary
+    PlatformIO project (`platformio.ini` with `src_dir = .`); `just pio <port> calibrate_blinker
     [-DLED_PIN=N] [-DLED_COUNT=N] [-DLED_BRIGHTNESS=1..255] [-DLED_GREEN=1..255] [-DLED_RED=1..255]`
-    (default 255). The default `LED_COUNT` (450) must equal `NUM_LEDS` in `xmas_light_alexa/coordinates.h`;
-    `xmas-calibrate` checks the default. `xmas_light_alexa`, `test_strips` and `blink_patterns` are PlatformIO too; the legacy sketches stay on arduino-cli. `just flash <port> <sketch> [flags]` uploads either kind
+    (default 255). The default `LED_COUNT` (450) must equal `NUM_LEDS` in `patterns_3d/coordinates.h`;
+    `xmas-calibrate` checks the default. `patterns_3d`, `strip_test` and `patterns_1d` are PlatformIO too; the legacy sketches stay on arduino-cli. `just flash <port> <sketch> [flags]` uploads either kind
     (PlatformIO via `just pio`); `just flash` alone lists ports and firmwares.
   - `calibrate_xmas_tree_colorCode/` — legacy static-camera blinker: each bulb shows its index as
     base-3 digits (hue red/green/blue), `ENCODER_DELAY_MS` (500 ms) per digit, preceded by
     one all-off frame. 400 bulbs (8 strips x 50) -> 6 digits; one cycle = 7 x 500 ms.
-  - `xmas_light_alexa/` — production firmware (Sinric Pro / Alexa). Reads bulb positions
+  - `patterns_3d/` — production firmware (Sinric Pro / Alexa). Reads bulb positions
     from `coordinates.h` (`NUM_LEDS`, `const int8_t cartesian[NUM_LEDS][3]`). PlatformIO (FastLED 3.10.3, SinricPro 3.5.2;
-    app at ~96% of the 1.25 MB partition): `just pio <port> xmas_light_alexa [-DLED_PIN=N]`.
-    `credentials.h` (`WIFI_SSID`, `WIFI_PASS`, `APP_KEY`, `APP_SECRET`, `LIGHT_ID`) is gitignored.
-  - `test_strips/` — PlatformIO strip test: one 50-bulb block lit per second, color changes
-    each pass; checks data pin, bulb count and fading. `just pio <port> test_strips [-DLED_PIN=N]
+    app at ~96% of the 1.25 MB partition): `just pio <port> patterns_3d [-DLED_PIN=N]`.
+    Alexa via `common/alexa.h`. `just lights-3d <port>`.
+  - `common/` — shared by `patterns_3d` and `patterns_1d`: `alexa.h` (Alexa on/off + brightness,
+    background WiFi, Sinric Pro in its own core-0 task; patterns run without WiFi) and
+    `credentials.h` (`WIFI_SSID`, `WIFI_PASS`, `APP_KEY`, `APP_SECRET`, `LIGHT_ID`; gitignored,
+    template `credentials.example.h`).
+  - `strip_test/` — PlatformIO strip test: one 50-bulb block lit per second, color changes
+    each pass; checks data pin, bulb count and fading. `just pio <port> strip_test [-DLED_PIN=N]
     [-DLED_COUNT=N]`. Override macros are `LED_PIN`/`LED_COUNT`, never `DATA_PIN`/`NUM_LEDS`:
     build flags also reach FastLED, which uses those names internally.
-  - `blink_patterns/` — PlatformIO calibration-free patterns (index-only: twinkle, rainbow,
-    red/green, candy cane; 30 s each). `just blink <port> [-DLED_PIN=N] [-DLED_COUNT=N]
-    [-DLED_BRIGHTNESS=1..255]`.
+  - `patterns_1d/` — PlatformIO calibration-free patterns (index-only: twinkle, rainbow,
+    red/green, candy cane; 30 s each). Alexa via `common/alexa.h` (needs
+    `common/credentials.h` to build; same Sinric Pro device). `just lights-1d <port> [-DLED_PIN=N] [-DLED_COUNT=N] [-DLED_BRIGHTNESS=1..255]`.
   - `pulsing/`, `test_blink/` — small hardware test sketches.
 - `src/xmas_lights/` — Python calibration library (installed editable). Moving-camera
   pipeline: `cli.py` (`xmas-calibrate`), `track_decode.py` (video pass: blob tracks,
@@ -48,7 +52,7 @@ of every bulb, so the firmware can draw space-dependent patterns.
 
 ## Calibration pipeline
 
-1. Flash `calibrate_xmas_tree_binary` (`just pio <port> calibrate_xmas_tree_binary`).
+1. Flash `calibrate_blinker` (`just pio <port> calibrate_blinker`).
 2. Record one handheld walk-around video (guide in README).
 3. `xmas-calibrate VIDEO [--header PATH] [--force]`: track blobs and decode IDs -> keyframes
    -> pycolmap SfM on the bulbs (no room texture) -> triangulate bulbs -> orient/normalize, gap fill, quality gates ->

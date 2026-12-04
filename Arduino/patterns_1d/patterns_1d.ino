@@ -1,7 +1,9 @@
 // Generic tree lights that need no calibration: patterns follow the bulb index only, not
 // bulb positions. Cycles twinkle -> rainbow -> red/green blink -> candy-cane chase, each for
-// PATTERN_S seconds.
+// PATTERN_S seconds. Alexa (Sinric Pro) turns it on/off and sets the brightness; it runs
+// without WiFi too, starting on at full (LED_BRIGHTNESS) brightness.
 #include <FastLED.h>
+#include "../common/alexa.h"  // needs ../common/credentials.h
 
 #ifndef LED_PIN
 #define LED_PIN 13  // override with -DLED_PIN=N
@@ -10,7 +12,7 @@
 #define LED_COUNT 450  // override with -DLED_COUNT=N
 #endif
 #ifndef LED_BRIGHTNESS
-#define LED_BRIGHTNESS 128  // half: candy cane lights 200 bulbs full white for hours; -DLED_BRIGHTNESS=1..255
+#define LED_BRIGHTNESS 128  // Alexa's 100 %; half: candy cane lights 200 bulbs full white for hours; -DLED_BRIGHTNESS=1..255
 #endif
 static_assert(LED_COUNT > 0, "LED_COUNT must be positive");
 static_assert(LED_BRIGHTNESS >= 1 && LED_BRIGHTNESS <= 255, "LED_BRIGHTNESS must be 1..255");
@@ -46,8 +48,8 @@ const int NUM_PATTERNS = sizeof(PATTERNS) / sizeof(PATTERNS[0]);
 
 void setup() {
   FastLED.addLeds<WS2811, LED_PIN, RGB>(leds, LED_COUNT).setCorrection(TypicalLEDStrip);
-  FastLED.setBrightness(LED_BRIGHTNESS);
   random16_add_entropy(esp_random());
+  alexa_begin(LED_BRIGHTNESS);
 }
 
 void loop() {

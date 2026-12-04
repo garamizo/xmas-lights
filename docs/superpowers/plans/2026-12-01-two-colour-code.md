@@ -1,5 +1,7 @@
 # Two-colour blink code (red / green) Implementation Plan
 
+> **Renamed 2026-12-03:** `test_strips` → `strip_test`, `calibrate_xmas_tree_binary` → `calibrate_blinker`, `xmas_light_alexa` → `patterns_3d`, `blink_patterns` → `patterns_1d` (`just blink` → `just lights-1d`). Paths below use the old names.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Bulbs show bit 1 green and bit 0 red, always lit; the pipeline detects both colours and reads each slot as the bulb's ring colour, so tracks no longer coast through dark slots.
