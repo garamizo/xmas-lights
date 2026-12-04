@@ -35,7 +35,7 @@ of every bulb, so the firmware can draw space-dependent patterns.
   - `pulsing/`, `test_blink/` — small hardware test sketches.
 - `src/xmas_lights/` — Python calibration library (installed editable). Moving-camera
   pipeline: `cli.py` (`xmas-calibrate`), `track_decode.py` (video pass: blob tracks,
-  keyframes), `blinkcode.py` (blink code encode/decode), `sfm_triangulate.py` (pycolmap SfM,
+  keyframes), `blinkcode.py` (blink code encode/decode), `sfm_triangulate.py` (bulb-only pycolmap SfM,
   per-bulb triangulation), `export.py` (orientation, gates, header writing). Legacy
   static-camera modules:
   - `core.py` — video decode: `read_video`, `select_frames` (finds the last full cycle via
@@ -55,7 +55,7 @@ of every bulb, so the firmware can draw space-dependent patterns.
 1. Flash `calibrate_blinker` (`just pio <port> calibrate_blinker`).
 2. Record one handheld walk-around video (guide in README).
 3. `xmas-calibrate VIDEO [--header PATH] [--force]`: track blobs and decode IDs -> keyframes
-   -> pycolmap SfM -> triangulate bulbs -> orient/normalize, gap fill, quality gates ->
+   -> pycolmap SfM on the bulbs (no room texture) -> triangulate bulbs -> orient/normalize, gap fill, quality gates ->
    `<video-stem>_calib/` (report, results, snippet) and the header. Exit 0 ok, 2 gate
    failed (header untouched), 1 error.
 
@@ -67,7 +67,7 @@ Legacy: static videos + `notebooks/bundle_adjust_tree.ipynb` (`core.py`, `ba.py`
 - Observations are `(num_views, num_bulbs, 2)` arrays with NaN for unseen bulbs.
 - Camera intrinsics start from a guess (`f = 0.673 * h`, principal point at image center)
   and only `f` is refined in BA.
-- Tests: `.env/bin/pytest -q` (real-SfM test is `slow`, ~13 min; `-m "not slow"` to skip).
+- Tests: `.env/bin/pytest -q` (full suite ~6 min; the real-SfM test is `slow`, `-m "not slow"` to skip).
 - Never subclass cv2 native types (heap corruption).
 
 ## Setup

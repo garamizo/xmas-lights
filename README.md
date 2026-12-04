@@ -16,7 +16,7 @@ cd xmas-lights
 just setup              # .env venv with the calibration library (editable) and dev/notebook extras
 just setup-arduino      # optional: ESP32 core and FastLED for the legacy `just flash` sketches
 uv tool install platformio  # `pio` for `just pio` (or put the VS Code extension's ~/.platformio/penv/bin/pio on PATH)
-just test -m "not slow" # quick check; plain `just test` adds the real-SfM test (~13 min)
+just test -m "not slow" # quick check; plain `just test` adds the real-SfM test (~6 min in all)
 ```
 
 `just` alone lists every recipe. Recipes run from the repository root, so give paths relative to
@@ -44,7 +44,7 @@ default. Find it with `ls /dev/ttyUSB* /dev/ttyACM*` or `pio device list` (often
 `just calibrate` writes `<video-stem>_calib/` next to the video: `report.png`, `results.json`,
 `results.npz`, `coordinates_snippet.h`, `keyframes/`, `sfm/`. Check `report.png`. It replaces
 `Arduino/patterns_3d/coordinates.h` only when every quality gate passes, or with `--force`
-(>= 90 % of bulbs reconstructed, median reprojection error < 2 px at 1080p-equivalent, >= 270 deg
+(>= 70 % of bulbs reconstructed (gap fill interpolates the rest), median reprojection error < 2 px at 1080p-equivalent, >= 270 deg
 angular coverage, strand continuity). The header's `NUM_LEDS` must equal
 `LED_COUNT` in `Arduino/calibrate_blinker/calibrate_blinker.ino` (default 450).
 Exit codes: 0 ok; 2 quality gate failed (header untouched, snippet still written); 1 error.
@@ -90,19 +90,34 @@ must exist to build it. Without WiFi or internet the patterns still run.
 
 `just synth` renders a walk-around video of a blinking tree with known geometry
 (`data/synth/tree.mp4`). Override any of `out=`, `bulbs=`, `seconds=`, `orbit=` (degrees), e.g.
-`just synth seconds=60 orbit=270`. It renders the bulbs in the code colours (green = 1, red = 0) with a
-glow halo, which is what the decoder reads. Calibrate it with the CLI above, since `just calibrate` would overwrite the real header. Without
+`just synth seconds=60 orbit=270`. It renders the bulbs in the code colours (green = 1, red = 0) as
+clipped white cores with a coloured glow: the detector finds them by that rim, the harder case than a real
+video exposed per the recording guide. Calibrate it with the CLI above, since `just calibrate` would overwrite the real header. Without
 `--header` the CLI assumes 450 bulbs, so other `bulbs=` counts always fail the reconstructed gate.
 
 ### Recording guide
 
-Lit room. Flash the binary calibration sketch. Hold the phone upright at 1.5-2.5 m and keep
-the whole tree in frame. Walk slowly, about 60-90 s per lap, one full lap, ideally a second
-lap at a different height. If the phone allows: 60 fps, video stabilization off, exposure and
-focus locked. Avoid mirrors or glass doors facing the tree. If lit bulbs bloom into each other
-or light up nearby ornaments, flash at lower brightness, e.g.
+The room can be dark: camera poses come from the bulbs alone. Expose so the bulb cores keep their
+colour (green and red, not clipped white); the detector finds bulbs by hue, so overexposed white
+cores are only found by their coloured rim. Flash the binary calibration sketch. Hold the phone
+upright at 1.5-2.5 m and keep the whole tree in frame. Walk slowly, about 60-90 s per lap, one full
+lap, ideally a second lap at a different height. Video stabilization off, focus locked.
+
+Camera settings that worked (manual / pro video mode; the detector's colour thresholds were tuned on
+this recording, `tree_calib_450.mp4`):
+
+| Setting | Value |
+|---|---|
+| ISO | 200 |
+| Shutter speed | 1/600 s |
+| White balance | 4000 K |
+| Frame rate | 60 fps |
+| Resolution | 1080p |
+| Zoom | 0.6x (ultra-wide) |
+
+Avoid mirrors or glass doors facing the tree. If lit bulbs bloom into each other or light up nearby ornaments, flash at lower brightness, e.g.
 `just pio /dev/ttyUSB0 calibrate_blinker -DLED_BRIGHTNESS=96` (1-255, default 255);
-too dim and far bulbs drop below the detector's contrast margin. `-DLED_GREEN=N` and `-DLED_RED=N`
+too dim and far bulbs drop below the detector's brightness floor. `-DLED_GREEN=N` and `-DLED_RED=N`
 (1-255, default 255) set the two code colours, so they look about equally bright on camera. Every
 bulb is lit on one channel all the time: the supply must carry that load continuously at the chosen
 brightness. Videos recorded with the older green/off sketch must be recorded again.
@@ -117,8 +132,8 @@ Every bulb repeats a 24-slot word of 100 ms slots, each slot green (1) or red (0
 preamble, then its 9-bit index and a parity bit, Manchester coded (1 = green-red, 0 = red-green),
 so each bit has one green slot. Bulbs are always lit, so the tracker never loses them in a dark
 slot. The video pass detects green or red bulbs in each frame, tracks them while the camera moves,
-reads each bulb's colour from the glow around its (often overexposed, white) core at the slot rate
-and decodes the word, so each track carries a bulb index. The slot value is a colour, not a
+reads each bulb's colour from its own pixels at the slot rate (bulbs are found by hue, saturation and
+brightness: green and red masks, closed, as blobs) and decodes the word, so each track carries a bulb index. The slot value is a colour, not a
 brightness, so distance and exposure do not change it. Tracking predicts each bulb from the motion of
 its neighbours in the current frame, which follows handheld shake, and a detection between two tracks
 goes to the clearly closer one. A slot the bulb was not detected in can still be read: preamble
@@ -126,9 +141,11 @@ slots are known, and each data bit is sent twice, so one slot of a bit is enough
 
 ### B) Camera poses (Structure-from-Motion)
 
-Sharp keyframes from the walk-around go through pycolmap SfM, which recovers the camera pose of
-each keyframe and shared intrinsics (focal length, one radial distortion term) from the features of
-the lit room.
+Sharp keyframes from the walk-around go through pycolmap SfM with the bulbs as the only features:
+keypoints are the tracked bulb centroids, a match is the same decoded ID (or the same undecoded
+track) in two keyframes. COLMAP recovers the camera pose of each keyframe and shared intrinsics
+(focal length, one radial distortion term), bundle-adjusting poses and bulbs together. No room
+texture is needed.
 
 ### C) Bulb positions (triangulation)
 

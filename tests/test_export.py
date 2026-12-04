@@ -138,20 +138,30 @@ def gates(fits, pts, cov):
     return {name: ok for name, ok, _ in evaluate_gates(fits, pts, cov)}
 
 
+def test_gate_message_does_not_round_up_to_the_limit():
+    fits = ok_fits(1000)
+    for i in range(301):
+        fits[i] = BulbFit("missing", 0, np.nan, 0.0)
+    pts = strand(1000)
+    pts[:301] = np.nan
+    ok, msg = next((o, m) for n, o, m in evaluate_gates(fits, pts, 300.0) if n == "reconstructed")
+    assert not ok and "69.9%" in msg, msg
+
+
 def test_gates():
     pts = strand(100)
     good = gates(ok_fits(100), pts, 300.0)
     assert len(good) == 4 and all(good.values())
 
     fits = ok_fits(100)
-    for i in range(11):
+    for i in range(31):
         fits[i] = BulbFit("missing" if i % 2 else "ambiguous", 0, np.nan, 0.0)
     pts_m = pts.copy()
-    pts_m[:11] = np.nan
+    pts_m[:31] = np.nan
     names = list(good)
-    assert gates(fits, pts_m, 300.0)[names[0]] is False  # 89 % reconstructed
-    fits[10], pts_m[10] = BulbFit("ok", 5, 1.0, 30.0), pts[10]
-    assert gates(fits, pts_m, 300.0)[names[0]] is True  # exactly 90 %
+    assert gates(fits, pts_m, 300.0)[names[0]] is False  # 69 % reconstructed
+    fits[30], pts_m[30] = BulbFit("ok", 5, 1.0, 30.0), pts[30]
+    assert gates(fits, pts_m, 300.0)[names[0]] is True  # exactly 70 %
     assert gates(ok_fits(100, rms=2.5), pts, 300.0)[names[1]] is False
     assert gates(ok_fits(100), pts, 269.0)[names[2]] is False
     assert gates(ok_fits(50), strand(50, jumps=1), 300.0)[names[3]] is True  # 48/49

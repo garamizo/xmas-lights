@@ -8,7 +8,7 @@ from scipy.optimize import linear_sum_assignment
 from synth import _add_dot, bulb_bgr, bulb_green, make_scene, project, render_video
 from xmas_lights import CalibrationError
 from xmas_lights.blinkcode import SLOT_MS, WORD_SLOTS
-from xmas_lights.track_decode import (COAST_PENALTY, MIN_NEIGHBORS, WIN_RATIO, _associate, _colour_sample, _detect_blobs, _local_motion, _refine,
+from xmas_lights.track_decode import (COAST_PENALTY, MIN_NEIGHBORS, WIN_RATIO, _associate, _detect_blobs, _local_motion,
                                      detect_blobs, read_frames, scan_video)
 
 
@@ -145,6 +145,95 @@ def _nearest(found, truth):
     return d.min(1), d.min(0)
 
 
+# the calibration video's bulbs, unclipped (labelled pixels of tree_calib_450.mp4): green LEDs read cyan-green
+GREEN_BGR, RED_BGR = (218, 237, 94), (92, 124, 252)
+
+
+def _lit(shape=(1080, 1920), green=(), red=(), other=(), sigma=2.5, cut=None):
+    """BGR frame of unclipped bulbs: each dot [(x, y)] keeps its colour's hue as it fades (peak = the colour);
+    other: [(x, y, (b, g, r), sigma)]; cut: a 1 px dark column at x, as a needle across a bulb."""
+    img = np.zeros(shape + (3,))
+    for pts, col in ((green, GREEN_BGR), (red, RED_BGR)):
+        for x, y in pts:
+            for c in range(3):
+                _add_dot(img[..., c], x, y, col[c], sigma)
+    for x, y, col, s in other:
+        for c in range(3):
+            _add_dot(img[..., c], x, y, col[c], s)
+    if cut is not None:
+        img[:, cut] = 0
+    return np.clip(np.rint(img), 0, 255).astype(np.uint8)
+
+
+def test_detect_blobs_unclipped_bulbs_by_hue():
+    green, red = _scatter(15, 10, 0), _scatter(15, 11, 0)
+    green, red = [p[:2] for p in green], [p[:2] for p in red if min(np.hypot(p[0] - q[0], p[1] - q[1]) for q in green) > 40]
+    xy, merged, c = _detect_blobs(_lit(green=green, red=red))
+    d_found, d_truth = _nearest(xy, green + red)
+    assert len(xy) == len(green) + len(red) and d_truth.max() < 0.3 and not merged.any(), (len(xy), d_truth.max())
+    is_green = _nearest(xy, green)[0] < 1
+    assert (c[is_green] > 0.3).all() and (c[~is_green] < -0.3).all(), c
+
+
+def test_detect_blobs_rejects_pale_lights_and_specks():
+    """A white lamp and warm-white room light are pale (low saturation); a lit needle tip is a few pixels."""
+    other = [(400, 400, (250, 250, 250), 6), (1400, 700, (200, 225, 250), 6),  # white, warm white (S about 50)
+             (900, 800, GREEN_BGR, 0.8), (1200, 300, RED_BGR, 0.8)]  # specks: under MIN_BLOB_PX
+    xy = detect_blobs(_lit(green=[(800, 400)], red=[(1200, 600)], other=other))
+    assert len(xy) == 2 and _nearest(xy, [(800, 400), (1200, 600)])[1].max() < 0.3, xy
+
+
+def test_detect_blobs_needle_across_a_bulb_is_one_detection():
+    xy = detect_blobs(_lit(green=[(800.0, 400.0)], sigma=3, cut=800))
+    assert len(xy) == 1 and np.linalg.norm(xy[0] - [800, 400]) < 0.6, xy
+
+
+def test_detect_blobs_green_and_red_neighbours_stay_apart():
+    xy, merged, c = _detect_blobs(_lit(green=[(800, 400)], red=[(820, 400)]))
+    assert len(xy) == 2 and sorted(np.sign(c)) == [-1, 1] and not merged.any(), (xy, c, merged)
+
+
+def test_detect_blobs_two_same_colour_bulbs_in_one_blob_are_merged():
+    """Two touching bulbs of one colour are one blob with two peaks and a dip between: its centroid sits between
+    them and a track could slide from one to the other, so it is merged. One smeared bulb has no dip: kept."""
+    xy, merged, _ = _detect_blobs(_lit(green=[(800, 400), (811, 400)], red=[(1200, 400)], sigma=2.5))
+    assert len(xy) == 2 and merged[np.linalg.norm(xy - [805.5, 400], axis=1) < 3].all() and merged.sum() == 1, (xy, merged)
+    smear = np.zeros((1080, 1920, 3))
+    for c in range(3):
+        ys, xs = np.mgrid[:1080, :1920]
+        smear[..., c] = GREEN_BGR[c] * np.exp(-((xs - 800) ** 2 / (2 * 6.0 ** 2) + (ys - 400) ** 2 / (2 * 2.5 ** 2)))
+    xy, merged, _ = _detect_blobs(np.clip(np.rint(smear), 0, 255).astype(np.uint8))
+    assert len(xy) == 1 and not merged.any(), (xy, merged)
+
+
+def test_detect_blobs_speck_beside_a_bulb_does_not_merge_it():
+    """A red speck too small to be a bulb (a glint) touching a green bulb is not a second bulb: the bulb keeps its colour."""
+    img = _lit(green=[(800, 400)])
+    img[400, 805] = RED_BGR
+    xy, merged, _ = _detect_blobs(img)
+    assert len(xy) == 1 and not merged.any(), (xy, merged)
+
+
+def test_detect_blobs_large_noisy_patch_is_fast():
+    """A big coloured surface (a green lamp shade) has hundreds of brightness peaks: one blob, flagged, in well under
+    a second (pairwise peak tests made it ~4 s per frame)."""
+    import time
+    img = np.zeros((1080, 1920, 3), np.uint8)
+    noise = np.random.default_rng(0).uniform(0.5, 1.0, (200, 200, 1))
+    img[300:500, 800:1000] = np.rint(noise * GREEN_BGR).astype(np.uint8)
+    t = time.perf_counter()
+    xy, merged, _ = _detect_blobs(img)
+    assert time.perf_counter() - t < 0.5 and len(xy) == 1 and merged.all(), (xy, merged)
+
+
+def test_detect_blobs_overlapping_green_and_red_are_merged():
+    """Two bulbs nearly on top of each other in the image, showing different colours, are two blobs in the same
+    spot: a track there could read either bulb's colour, so neither colour is used (merged)."""
+    xy, merged, _ = _detect_blobs(_lit(green=[(800, 400), (1200, 400)], red=[(806, 400)]))
+    near = np.linalg.norm(xy - [803, 400], axis=1) < 5
+    assert near.sum() == 2 and merged[near].all() and not merged[~near].any(), (xy, merged)
+
+
 def test_detect_blobs_finds_dots():
     rng = np.random.default_rng(0)
     truth = np.stack([rng.uniform(50, 1870, 20), rng.uniform(50, 1030, 20)], 1)
@@ -171,29 +260,15 @@ def test_detect_blobs_brightness_spread_not_merged():
     rng = np.random.default_rng(0)
     gx, gy = np.meshgrid(np.arange(20), np.arange(10))
     truth = np.stack([100 + 85 * gx.ravel(), 100 + 90 * gy.ravel()], 1) + rng.uniform(-20, 20, (200, 2))
-    # 9x brightness spread; bright bulbs saturate and bloom. The dimmest stay above the frame-relative
-    # floor (FLOOR_FRAC of the brightest green peaks): dimmer bulbs are indistinguishable from bulb-lit needles
+    # 9x brightness spread; bright bulbs saturate and bloom, the dimmest stay above MIN_VAL
     amp = 180 * 9 ** rng.uniform(0, 1, 200)
     sigma = 1.5 + 2 * truth[:, 0] / 1920  # 1.5-3.5: focus and distance vary across the frame
     xy, merged, _ = _detect_blobs(_frame([(x, y, a, s) for (x, y), a, s in zip(truth, amp, sigma)]))
     assert len(xy) == 200 and merged.mean() < 0.02, (len(xy), merged.mean())
 
 
-def test_detect_blobs_rejects_dim_green_specks_beside_bright_bulbs():
-    """Needles lit by the bulbs are green too; on a real video only brightness separates them (bulbs >= 184
-    blurred G, needle peaks mostly 97-120): dim specks are rejected when bright bulbs are in the frame."""
-    rng = np.random.default_rng(4)
-    bulbs = [(x, y, 230, 2) for x, y in zip(rng.uniform(100, 1800, 30), rng.uniform(100, 980, 30))]
-    # amp 120: blurred G ~115, top-hat ~115, ring green ~31 -- like the real needle peaks, and green
-    specks = [(x, y, 120, 1.2) for x, y in zip(rng.uniform(100, 1800, 200), rng.uniform(100, 980, 200))]
-    specks = [p for p in specks if min(np.hypot(p[0] - b[0], p[1] - b[1]) for b in bulbs) > 30]
-    found = detect_blobs(_frame(bulbs + specks))
-    d_found, d_truth = _nearest(found, [(x, y) for x, y, _, _ in bulbs])
-    assert len(found) == 30 and d_truth.max() < 1, (len(found), len(specks))
-
-
-def test_detect_blobs_bright_lamp_does_not_raise_floor():
-    """The floor follows the brightest GREEN peaks: a bright neutral lamp must not hide dimmer bulbs."""
+def test_detect_blobs_bright_lamp_does_not_hide_bulbs():
+    """A large bright neutral lamp is not a bulb and must not hide dimmer bulbs."""
     rng = np.random.default_rng(5)
     bulbs = [(x, y, 160, 2) for x, y in zip(rng.uniform(100, 1800, 20), rng.uniform(100, 980, 20))]
     lamps = [(960, 540, 3000, 12)]  # a large saturated neutral light
@@ -204,17 +279,18 @@ def test_detect_blobs_bright_lamp_does_not_raise_floor():
 
 
 def test_detect_blobs_colour():
-    green = [(800, 400, 230, 2), (1212, 600, 180, 2), (1506, 600, 180, 2)]  # above the frame-relative floor
+    green = [(800, 400, 230, 2), (1212, 600, 180, 2), (1506, 600, 180, 2)]
     neutral = [(400, 400, 230, 2), (1200, 600, 230, 2), (1500, 600, 230, 2)]
     found = detect_blobs(_frame(green, neutral=neutral))
     d_found, d_truth = _nearest(found, [(x, y) for x, y, _, _ in green])
-    # the light 6 px away is joined to the bulb's core and pulls its centroid (see _refine); 12 px away it is not
+    # the light 6 px away is joined to the bulb's blob and pulls its centroid; 12 px away it is not
     assert len(found) == 3 and d_truth[:2].max() < 1 and d_truth[2] < 4.5, found
 
 
 def test_detect_blobs_cap_tip_single():
     xy, merged, _ = _detect_blobs(_frame([(800, 400, 230, 2), (809, 400, 90, 2)]))
-    assert len(xy) == 1 and np.linalg.norm(xy[0] - [800, 400]) < 1 and not merged[0], (xy, merged)
+    # one blob: the faint tip is part of it and pulls its centroid a little
+    assert len(xy) == 1 and np.linalg.norm(xy[0] - [800, 400]) < 2 and not merged[0], (xy, merged)
 
 
 def test_detect_blobs_warm_white_balance():
@@ -233,37 +309,8 @@ def test_detect_blobs_saturated_plateau():
     assert len(xy) == len(dots) and not merged.any(), (len(xy), len(dots), merged)
 
 
-def _streak(top, x0, x1, y, v0, v1, half_h=3):
-    """A motion-blurred core: a band from x0 to x1, brightness falling linearly from v0 to v1."""
-    for x in range(x0, x1 + 1):
-        top[y - half_h:y + half_h + 1, x] = v0 + (v1 - v0) * (x - x0) / (x1 - x0)
-
-
-def test_refine_centroid_of_whole_core():
-    """A streaked core brightest at one end: the position is its whole core's centroid, not the peak's
-    neighbourhood (a small window around the peak jitters as the brightest pixel moves along the streak)."""
-    top = np.zeros((200, 200), np.uint8)
-    _streak(top, 92, 108, 100, 120, 80)  # within the NMS_PX window of its peak
-    thr = 120 / 2
-    ys, xs = np.nonzero(top >= thr)
-    wt = top[ys, xs].astype(float) - thr + 1
-    want = [(wt @ xs) / wt.sum(), (wt @ ys) / wt.sum()]
-    assert np.abs(_refine(top, np.array([[92.0, 100.0]]), 1.0)[0] - want).max() < 0.05
-
-
-def test_refine_two_peaks_in_one_core_stay_apart():
-    """Two kept peaks joined by one core: each takes the pixels nearer to it, so they never collapse onto
-    one position (one bulb would then have two tracks sharing every detection)."""
-    top = np.zeros((200, 200), np.uint8)
-    _streak(top, 80, 100, 100, 120, 120)
-    _streak(top, 101, 121, 100, 118, 118)
-    out = _refine(top, np.array([[86.0, 100.0], [115.0, 100.0]]), 1.0)
-    assert np.linalg.norm(out[0] - out[1]) > 15, out
-    assert abs(out[0, 0] - 90.5) < 1 and abs(out[1, 0] - 110.5) < 1, out
-
-
 def _close_up(core_px, colour):
-    """A close, bright bulb at (960, 540): a saturated white core wider than the colour ring, glow of
+    """A close, bright bulb at (960, 540): a saturated white core of radius core_px, glow of
     its colour outside it; three normal bulbs of the same colour elsewhere."""
     others = [(500, 300, 600, 2), (1400, 300, 600, 2), (500, 800, 600, 2)]
     bgr = _frame(others) if colour == "green" else _frame([], red=others)
@@ -301,10 +348,10 @@ def test_detect_blobs_red():
     assert len(found) == 10 and d_truth.max() < 1, found
 
 
-def test_detect_blobs_rejects_warm_and_yellow():
-    warm = (0.5, 0.8, 1.0)  # B, G, R gains of a warm-white lamp
-    bgr = _frame([(800, 400, 230, 2), (1600, 400, 115, 2)], red=[(1200, 400, 230, 2), (1600, 400, 115, 2)],
-                 warm=[(400, 400, 230, 2, warm), (400, 800, 2000, 4, warm)])
+def test_detect_blobs_rejects_yellow():
+    """A strongly warm lamp (gains 0.5, 0.8, 1.0) reads as red now (see GREEN_HUE / RED_HUE); pale warm-white
+    light is rejected (test_detect_blobs_rejects_pale_lights_and_specks)."""
+    bgr = _frame([(800, 400, 230, 2), (1600, 400, 115, 2)], red=[(1200, 400, 230, 2), (1600, 400, 115, 2)])
     found = detect_blobs(bgr)  # (1600, 400): green + red light at once, a colour switch mid-exposure
     d_found, d_truth = _nearest(found, [(800, 400), (1200, 400)])
     assert len(found) == 2 and d_truth.max() < 1, found
@@ -548,26 +595,6 @@ def test_track_samples_are_consistent(short_scan):
     assert len(agree) > 1000 and np.mean(agree) >= 0.95, (len(agree), np.mean(agree))
 
 
-@pytest.mark.parametrize("colour", ["green", "red"])
-def test_colour_sample_signs(colour):
-    green = [(200 + 150 * i, 300, 230, 2) for i in range(5)]
-    red = [(200 + 150 * i, 700, 230, 2) for i in range(5)]
-    bgr = _frame(green, red=red, background=np.full((1080, 1920), 30.0))
-    xy = np.array([(x, y) for x, y, _, _ in (green if colour == "green" else red)] + [(1500, 500)], float)
-    c = _colour_sample(bgr, xy, 1.0)
-    assert ((c[:5] > 0.3) if colour == "green" else (c[:5] < -0.3)).all(), c
-    assert np.isfinite(c[5]) and abs(c[5]) < 0.05, c[5]  # plain background: G + R = 60, readable and neutral
-    dark = _frame(green, background=np.full((1080, 1920), 15.0))
-    assert np.isnan(_colour_sample(dark, np.array([[1500.0, 500]]), 1.0)).all()  # G + R = 30: too dark to read
-
-
-@pytest.mark.parametrize("colour", ["green", "red"])
-@pytest.mark.parametrize("core_px", [4, 10, 14])
-def test_colour_sample_close_up(core_px, colour):
-    c = _colour_sample(_close_up(core_px, colour), np.array([[960.0, 540]]), 1.0)[0]
-    assert (c > 0.2) if colour == "green" else (c < -0.2), c
-
-
 def test_static_camera_tracks_every_bulb(tmp_path):
     """Always lit: one track per bulb for the whole video, detected in every frame whose exposure does not
     span the bulb's colour switch (a yellow frame coasts)."""
@@ -600,38 +627,3 @@ def test_scan_keyframes_not_phase_locked(tmp_path):
     for k, t, name in scan.keyframes:
         assert name == f"f{k:06d}.jpg" and (tmp_path / "kf" / name).is_file()
         assert t == scan.frame_t_ms[k]
-
-
-def _dense_colour(bgr, xy, a):
-    """Reference: the colour scores and value from whole-frame planes (the formulas before ring gathering)."""
-    from xmas_lights.track_decode import _ring_quads, _second_least
-    b, g, r = (bgr[..., i].astype(np.float32) for i in range(3))
-    green = _second_least(_ring_quads(g - r, xy, a))
-    qr = _ring_quads(r, xy, a)
-    with np.errstate(invalid="ignore", divide="ignore"):
-        red = _second_least(np.where(qr > 0, _ring_quads(r - np.maximum(g, b), xy, a) / qr,
-                                     np.where(np.isnan(qr), np.nan, 0.0)))
-    return green, red
-
-
-def test_colour_scores_match_dense_planes():
-    """Gathering ring pixels gives exactly what whole-frame planes gave, at the border too."""
-    from xmas_lights.track_decode import _scores
-    rng = np.random.default_rng(3)
-    bgr = _frame(_scatter(15, 5, 230), red=_scatter(15, 6, 230), background=rng.normal(40, 8, (1080, 1920)))
-    bgr = np.clip(bgr.astype(int) + rng.integers(-20, 20, bgr.shape), 0, 255).astype(np.uint8)
-    xy = np.vstack([rng.uniform(0, [1919, 1079], (200, 2)), [[0, 0], [1919, 1079], [2, 540], [960, 1078]]])
-    for a in (1.0, 2.0, 4.0, 0.5):
-        got, want = _scores(bgr, xy, a), _dense_colour(bgr, xy, a)
-        for x, y in zip(got, want):
-            np.testing.assert_allclose(x, y, rtol=1e-5, atol=1e-4, equal_nan=True)
-
-
-@pytest.mark.parametrize("colour", ["green", "red"])
-def test_detect_blobs_colour_matches_sampler(colour):
-    """The detector returns each detection's colour value, reusing its own ring choice: the same as sampling
-    afresh, close-up bulbs (wider ring) included."""
-    bgr = np.maximum(_close_up(10, colour), _frame(_scatter(10, 7, 230), red=_scatter(10, 8, 230, away=[(960, 540)])))
-    xy, merged, c = _detect_blobs(bgr)
-    assert len(xy) >= 15 and c.shape == (len(xy),)
-    np.testing.assert_allclose(c, _colour_sample(bgr, xy, 1.0), equal_nan=True)

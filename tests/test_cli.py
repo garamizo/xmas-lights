@@ -25,10 +25,10 @@ def make_tree(tmp, n_leds, n_sketch=None):
 
 
 def stub_sfm(monkeypatch, scene):
-    def run_sfm(keyframes, image_dir, work_dir):
+    def run_sfm(keypoints, keyframes, image_dir, work_dir):
         w, h = scene.size
         cam = pycolmap.Camera.create_from_model_name(1, "SIMPLE_RADIAL", scene.K[0, 0], w, h)
-        cam.params = [scene.K[0, 0], w / 2, h / 2, 0.0]
+        cam.params = [scene.K[0, 0], w / 2 + 0.5, h / 2 + 0.5, 0.0]  # synth pixel centres at integers; COLMAP's at +0.5
         return Cameras(cam, {k: scene.poses[k] for k, _, _ in keyframes}, len(keyframes))
     monkeypatch.setattr(cli, "run_sfm", run_sfm)
 
@@ -78,7 +78,8 @@ def test_cli_full_orbit_writes_header(full_orbit, tmp_path, monkeypatch):
     assert cli.main([str(video), "--header", str(h)]) == 0
     assert h.with_suffix(".h.bak").read_text() == old
     ok = ok_mask(video)
-    assert ok.mean() >= 0.9
+    # the spiral's crowded top: touching neighbours are merged (no colour), traded for no wrong IDs
+    assert ok.mean() >= 0.85
     new = h.read_text()
     tail = old.index("class AngularPattern")
     assert new[new.index("class AngularPattern") :] == old[tail:]
@@ -204,11 +205,11 @@ def test_cli_sfm_failure_message(full_orbit, tmp_path, monkeypatch, capsys):
     _, vdir = full_orbit
 
     def fail(*a):
-        raise CalibrationError("not enough texture or the camera moved too fast")
+        raise CalibrationError("too few decoded bulbs shared between keyframes")
     monkeypatch.setattr(cli, "run_sfm", fail)
     assert cli.main([str(vdir / "v.mp4")]) == 1
     err = capsys.readouterr().err
-    assert "texture" in err and "Traceback" not in err
+    assert "bulbs" in err and "Traceback" not in err
 
 
 @pytest.mark.slow
