@@ -80,7 +80,10 @@ serial log with `pio device monitor -d Arduino/test_strips` (`block 3: bulbs 150
 Until the calibration is done, `just blink /dev/ttyUSB0` flashes `Arduino/blink_patterns`:
 twinkle, rainbow, red/green blink and a candy-cane chase, 30 s each, all following the bulb
 index only. Takes the same `-DLED_PIN`, `-DLED_COUNT` and `-DLED_BRIGHTNESS` flags as `just pio`;
-brightness defaults to 128 because candy cane lights half the bulbs full white.
+brightness defaults to 128 because candy cane lights half the bulbs full white. It also answers
+Alexa (on/off, brightness; Alexa's 100 % is `LED_BRIGHTNESS`) with the same Sinric Pro device and
+`Arduino/xmas_light_alexa/credentials.h` as the production firmware (steps 4–5 above); without
+WiFi the patterns still run.
 
 ### Synthetic video
 

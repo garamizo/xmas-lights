@@ -67,7 +67,7 @@ pio *args:
       if (( ${#ports[@]} )); then printf '  %s\n' "${ports[@]}"; else echo "  none found (board plugged in?)"; fi
       echo "sketches:"
       for f in Arduino/*/platformio.ini; do f=${f%/platformio.ini}; echo "  ${f#Arduino/}"; done
-      echo "  (xmas_light_alexa needs Arduino/xmas_light_alexa/credentials.h)"
+      echo "  (xmas_light_alexa and blink_patterns need Arduino/xmas_light_alexa/credentials.h)"
       echo "flags:"
       echo "  -DLED_PIN=N         data GPIO (default 13)"
       echo "  -DLED_COUNT=N       bulb count (default 450); calibrate_xmas_tree_binary: 1-512, must match coordinates.h"

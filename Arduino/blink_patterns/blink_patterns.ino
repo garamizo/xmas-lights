@@ -1,7 +1,12 @@
 // Generic tree lights that need no calibration: patterns follow the bulb index only, not
 // bulb positions. Cycles twinkle -> rainbow -> red/green blink -> candy-cane chase, each for
-// PATTERN_S seconds.
+// PATTERN_S seconds. Alexa (Sinric Pro) turns it on/off and sets the brightness; it runs
+// without WiFi too, starting on at full (LED_BRIGHTNESS) brightness.
 #include <FastLED.h>
+#include <WiFi.h>
+#include "SinricPro.h"
+#include "SinricProLight.h"
+#include "../xmas_light_alexa/credentials.h"  // WIFI_SSID, WIFI_PASS, APP_KEY, APP_SECRET, LIGHT_ID
 
 #ifndef LED_PIN
 #define LED_PIN 13  // override with -DLED_PIN=N
@@ -10,7 +15,7 @@
 #define LED_COUNT 450  // override with -DLED_COUNT=N
 #endif
 #ifndef LED_BRIGHTNESS
-#define LED_BRIGHTNESS 128  // half: candy cane lights 200 bulbs full white for hours; -DLED_BRIGHTNESS=1..255
+#define LED_BRIGHTNESS 128  // Alexa's 100 %; half: candy cane lights 200 bulbs full white for hours; -DLED_BRIGHTNESS=1..255
 #endif
 static_assert(LED_COUNT > 0, "LED_COUNT must be positive");
 static_assert(LED_BRIGHTNESS >= 1 && LED_BRIGHTNESS <= 255, "LED_BRIGHTNESS must be 1..255");
@@ -41,16 +46,53 @@ void candy_cane() {
   for (int i = 0; i < LED_COUNT; i++) leds[i] = ((i + shift) % 10 < 5) ? CRGB::Red : CRGB::White;
 }
 
+bool power = true;
+int level = 100;  // Alexa brightness, 0..100
+
+void apply() { FastLED.setBrightness(power ? map(level, 0, 100, 0, LED_BRIGHTNESS) : 0); }
+
+bool onPowerState(const String &, bool &state) {
+  power = state;
+  apply();
+  return true;
+}
+
+bool onBrightness(const String &, int &brightness) {
+  level = brightness = constrain(brightness, 0, 100);
+  apply();
+  return true;
+}
+
+bool onAdjustBrightness(const String &, int &delta) {
+  level = delta = constrain(level + delta, 0, 100);  // Sinric Pro wants the new absolute level back
+  apply();
+  return true;
+}
+
 void (*const PATTERNS[])() = {twinkle, rainbow, red_green, candy_cane};
 const int NUM_PATTERNS = sizeof(PATTERNS) / sizeof(PATTERNS[0]);
 
 void setup() {
   FastLED.addLeds<WS2811, LED_PIN, RGB>(leds, LED_COUNT).setCorrection(TypicalLEDStrip);
-  FastLED.setBrightness(LED_BRIGHTNESS);
+  apply();
   random16_add_entropy(esp_random());
+
+  Serial.begin(115200);
+  WiFi.setSleep(false);
+  WiFi.setAutoReconnect(true);
+  WiFi.begin(WIFI_SSID, WIFI_PASS);  // no wait: patterns start now, Sinric Pro connects once WiFi is up
+  SinricProLight &light = SinricPro[LIGHT_ID];
+  light.onPowerState(onPowerState);
+  light.onBrightness(onBrightness);
+  light.onAdjustBrightness(onAdjustBrightness);
+  SinricPro.onConnected([] { Serial.println("Connected to SinricPro"); });
+  SinricPro.onDisconnected([] { Serial.println("Disconnected from SinricPro"); });
+  SinricPro.restoreDeviceStates(true);
+  SinricPro.begin(APP_KEY, APP_SECRET);
 }
 
 void loop() {
+  SinricPro.handle();
   PATTERNS[(millis() / 1000 / PATTERN_S) % NUM_PATTERNS]();
   FastLED.show();
   frame++;
