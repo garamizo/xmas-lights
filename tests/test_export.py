@@ -24,8 +24,8 @@ from xmas_lights.export import (
 from xmas_lights.sfm_triangulate import BulbFit
 
 ROOT = Path(__file__).resolve().parents[1]
-HEADER = ROOT / "Arduino" / "xmas_light_alexa" / "coordinates.h"
-SKETCH = ROOT / "Arduino" / "calibrate_xmas_tree_binary" / "calibrate_xmas_tree_binary.ino"
+HEADER = ROOT / "Arduino" / "patterns_3d" / "coordinates.h"
+SKETCH = ROOT / "Arduino" / "calibrate_blinker" / "calibrate_blinker.ino"
 
 
 def cone(levels=20, per_ring=20, h=2.0, r=0.7):

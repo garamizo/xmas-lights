@@ -1,4 +1,4 @@
-// Alexa (Sinric Pro) on/off and brightness for the tree firmwares (xmas_light_alexa, blink_patterns).
+// Alexa (Sinric Pro) on/off and brightness for the tree firmwares (patterns_3d, patterns_1d).
 // Call alexa_begin(max) after FastLED.addLeds. Starts on at `max`; Alexa's 100 % is `max`. WiFi connects
 // in the background and Sinric Pro runs in its own task on core 0, so the patterns run without a network.
 // The callbacks only set FastLED's brightness (one byte); loop() keeps drawing and showing on core 1.

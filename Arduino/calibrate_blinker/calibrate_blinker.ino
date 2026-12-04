@@ -2,7 +2,7 @@
 #include "blinkcode.h"  // blink_word(), SLOT_MS, WORD_SLOTS
 
 #ifndef LED_COUNT
-#define LED_COUNT 450  // must equal NUM_LEDS in xmas_light_alexa/coordinates.h (xmas-calibrate checks)
+#define LED_COUNT 450  // must equal NUM_LEDS in patterns_3d/coordinates.h (xmas-calibrate checks)
 #endif
 static_assert(LED_COUNT > 0 && LED_COUNT <= MAX_BULBS, "LED_COUNT must be 1..512 (9-bit blink IDs)");
 
@@ -20,10 +20,10 @@ static_assert(LED_BRIGHTNESS >= 1 && LED_BRIGHTNESS <= 255, "LED_BRIGHTNESS must
 // all-ON preamble load). The levels balance the two colours on camera; the detector's colour test
 // (COLOUR_MIN, RED_MIN in src/xmas_lights/track_decode.py) depends on them: change both together.
 #ifndef LED_GREEN
-#define LED_GREEN 255  // provisional: replaced from the test_strips clip (plan Task 8)
+#define LED_GREEN 255  // provisional: replaced from the strip_test clip (plan Task 8)
 #endif
 #ifndef LED_RED
-#define LED_RED 255  // provisional: replaced from the test_strips clip (plan Task 8)
+#define LED_RED 255  // provisional: replaced from the strip_test clip (plan Task 8)
 #endif
 static_assert(LED_GREEN >= 1 && LED_GREEN <= 255, "LED_GREEN must be 1-255");
 static_assert(LED_RED >= 1 && LED_RED <= 255, "LED_RED must be 1-255");

@@ -3,7 +3,7 @@
 // PATTERN_S seconds. Alexa (Sinric Pro) turns it on/off and sets the brightness; it runs
 // without WiFi too, starting on at full (LED_BRIGHTNESS) brightness.
 #include <FastLED.h>
-#include "../xmas_light_alexa/alexa.h"  // needs ../xmas_light_alexa/credentials.h
+#include "../common/alexa.h"  // needs ../common/credentials.h
 
 #ifndef LED_PIN
 #define LED_PIN 13  // override with -DLED_PIN=N

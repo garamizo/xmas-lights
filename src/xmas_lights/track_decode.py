@@ -39,7 +39,7 @@ RING_PX = (3, 7)
 COLOUR_MIN = 20  # green: mean G - mean R over the ring
 # red: (mean R - mean max(G, B)) / mean R over the ring, a ratio so a bright warm lamp does not pass by
 # being bright
-RED_MIN = 0.35  # provisional: replaced from the test_strips clip (plan Task 8)
+RED_MIN = 0.35  # provisional: replaced from the strip_test clip (plan Task 8)
 SATURATED = 250  # blurred max(R, G) at the peak
 NEIGHBOR_PX = 80
 GATE_PX, GATE_GROWTH_PX = 6, 2  # gate radius, plus this per coasted frame
@@ -52,7 +52,7 @@ REPREDICT_PX = 12
 # way from the threshold to its colour's preamble level: two overlapping bulbs blend near the threshold
 FILL_MARGIN = 0.5
 MIN_NEIGHBORS = 1  # a track counts as its own neighbour: LK corners (background) suffer parallax
-MIN_RING_LIGHT = 40  # ring mean G + R below this: too dark to read a colour. provisional: replaced from the test_strips clip (plan Task 8)
+MIN_RING_LIGHT = 40  # ring mean G + R below this: too dark to read a colour. provisional: replaced from the strip_test clip (plan Task 8)
 MAX_COAST_MS = 3 * SLOT_MS
 # a 100 ms slot needs a few frames in its middle half; faster videos only cost scan time (118 fps: 2x)
 MAX_SCAN_FPS = 60
