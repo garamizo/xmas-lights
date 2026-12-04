@@ -206,6 +206,26 @@ def test_detect_blobs_two_same_colour_bulbs_in_one_blob_are_merged():
     assert len(xy) == 1 and not merged.any(), (xy, merged)
 
 
+def test_detect_blobs_speck_beside_a_bulb_does_not_merge_it():
+    """A red speck too small to be a bulb (a glint) touching a green bulb is not a second bulb: the bulb keeps its colour."""
+    img = _lit(green=[(800, 400)])
+    img[400, 805] = RED_BGR
+    xy, merged, _ = _detect_blobs(img)
+    assert len(xy) == 1 and not merged.any(), (xy, merged)
+
+
+def test_detect_blobs_large_noisy_patch_is_fast():
+    """A big coloured surface (a green lamp shade) has hundreds of brightness peaks: one blob, flagged, in well under
+    a second (pairwise peak tests made it ~4 s per frame)."""
+    import time
+    img = np.zeros((1080, 1920, 3), np.uint8)
+    noise = np.random.default_rng(0).uniform(0.5, 1.0, (200, 200, 1))
+    img[300:500, 800:1000] = np.rint(noise * GREEN_BGR).astype(np.uint8)
+    t = time.perf_counter()
+    xy, merged, _ = _detect_blobs(img)
+    assert time.perf_counter() - t < 0.5 and len(xy) == 1 and merged.all(), (xy, merged)
+
+
 def test_detect_blobs_overlapping_green_and_red_are_merged():
     """Two bulbs nearly on top of each other in the image, showing different colours, are two blobs in the same
     spot: a track there could read either bulb's colour, so neither colour is used (merged)."""
@@ -240,16 +260,15 @@ def test_detect_blobs_brightness_spread_not_merged():
     rng = np.random.default_rng(0)
     gx, gy = np.meshgrid(np.arange(20), np.arange(10))
     truth = np.stack([100 + 85 * gx.ravel(), 100 + 90 * gy.ravel()], 1) + rng.uniform(-20, 20, (200, 2))
-    # 9x brightness spread; bright bulbs saturate and bloom. The dimmest stay above the frame-relative
-    # floor (FLOOR_FRAC of the brightest green peaks): dimmer bulbs are indistinguishable from bulb-lit needles
+    # 9x brightness spread; bright bulbs saturate and bloom, the dimmest stay above MIN_VAL
     amp = 180 * 9 ** rng.uniform(0, 1, 200)
     sigma = 1.5 + 2 * truth[:, 0] / 1920  # 1.5-3.5: focus and distance vary across the frame
     xy, merged, _ = _detect_blobs(_frame([(x, y, a, s) for (x, y), a, s in zip(truth, amp, sigma)]))
     assert len(xy) == 200 and merged.mean() < 0.02, (len(xy), merged.mean())
 
 
-def test_detect_blobs_bright_lamp_does_not_raise_floor():
-    """The floor follows the brightest GREEN peaks: a bright neutral lamp must not hide dimmer bulbs."""
+def test_detect_blobs_bright_lamp_does_not_hide_bulbs():
+    """A large bright neutral lamp is not a bulb and must not hide dimmer bulbs."""
     rng = np.random.default_rng(5)
     bulbs = [(x, y, 160, 2) for x, y in zip(rng.uniform(100, 1800, 20), rng.uniform(100, 980, 20))]
     lamps = [(960, 540, 3000, 12)]  # a large saturated neutral light
@@ -260,11 +279,11 @@ def test_detect_blobs_bright_lamp_does_not_raise_floor():
 
 
 def test_detect_blobs_colour():
-    green = [(800, 400, 230, 2), (1212, 600, 180, 2), (1506, 600, 180, 2)]  # above the frame-relative floor
+    green = [(800, 400, 230, 2), (1212, 600, 180, 2), (1506, 600, 180, 2)]
     neutral = [(400, 400, 230, 2), (1200, 600, 230, 2), (1500, 600, 230, 2)]
     found = detect_blobs(_frame(green, neutral=neutral))
     d_found, d_truth = _nearest(found, [(x, y) for x, y, _, _ in green])
-    # the light 6 px away is joined to the bulb's core and pulls its centroid (see _refine); 12 px away it is not
+    # the light 6 px away is joined to the bulb's blob and pulls its centroid; 12 px away it is not
     assert len(found) == 3 and d_truth[:2].max() < 1 and d_truth[2] < 4.5, found
 
 
@@ -291,7 +310,7 @@ def test_detect_blobs_saturated_plateau():
 
 
 def _close_up(core_px, colour):
-    """A close, bright bulb at (960, 540): a saturated white core wider than the colour ring, glow of
+    """A close, bright bulb at (960, 540): a saturated white core of radius core_px, glow of
     its colour outside it; three normal bulbs of the same colour elsewhere."""
     others = [(500, 300, 600, 2), (1400, 300, 600, 2), (500, 800, 600, 2)]
     bgr = _frame(others) if colour == "green" else _frame([], red=others)

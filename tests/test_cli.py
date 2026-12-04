@@ -28,7 +28,7 @@ def stub_sfm(monkeypatch, scene):
     def run_sfm(keypoints, keyframes, image_dir, work_dir):
         w, h = scene.size
         cam = pycolmap.Camera.create_from_model_name(1, "SIMPLE_RADIAL", scene.K[0, 0], w, h)
-        cam.params = [scene.K[0, 0], w / 2, h / 2, 0.0]
+        cam.params = [scene.K[0, 0], w / 2 + 0.5, h / 2 + 0.5, 0.0]  # synth pixel centres at integers; COLMAP's at +0.5
         return Cameras(cam, {k: scene.poses[k] for k, _, _ in keyframes}, len(keyframes))
     monkeypatch.setattr(cli, "run_sfm", run_sfm)
 

@@ -120,7 +120,7 @@ def test_observations_respects_span_and_detection():
                   merged=np.zeros(n, bool))
     decoded = [DecodedTrack(track, 7, 200.0, 800.0, 2), DecodedTrack(track, 9, 0.0, 900.0, 1)]
     obs = observations(decoded, [0, 2, 5, 6, 8, 9])
-    assert obs[7] == [(2, 0, 4.0, 5.0), (6, 0, 12.0, 13.0), (8, 0, 16.0, 17.0)]
+    assert obs[7] == [(2, 0, 4.5, 5.5), (6, 0, 12.5, 13.5), (8, 0, 16.5, 17.5)]  # COLMAP pixel centres (+0.5)
     assert [o[0] for o in obs[9]] == [0, 2, 6, 8, 9] and all(o[1] == 1 for o in obs[9])
 
 

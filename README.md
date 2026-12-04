@@ -86,8 +86,9 @@ brightness defaults to 128 because candy cane lights half the bulbs full white.
 
 `just synth` renders a walk-around video of a blinking tree with known geometry
 (`data/synth/tree.mp4`). Override any of `out=`, `bulbs=`, `seconds=`, `orbit=` (degrees), e.g.
-`just synth seconds=60 orbit=270`. It renders the bulbs in the code colours (green = 1, red = 0) with a
-glow halo, which is what the decoder reads. Calibrate it with the CLI above, since `just calibrate` would overwrite the real header. Without
+`just synth seconds=60 orbit=270`. It renders the bulbs in the code colours (green = 1, red = 0) as
+clipped white cores with a coloured glow: the detector finds them by that rim, the harder case than a real
+video exposed per the recording guide. Calibrate it with the CLI above, since `just calibrate` would overwrite the real header. Without
 `--header` the CLI assumes 450 bulbs, so other `bulbs=` counts always fail the reconstructed gate.
 
 ### Recording guide

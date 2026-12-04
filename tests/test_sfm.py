@@ -3,7 +3,7 @@ import numpy as np
 import pytest
 
 from xmas_lights import CalibrationError
-from xmas_lights.sfm_triangulate import ANON, bulb_keypoints, camera_centers, camera_ups, run_sfm
+from xmas_lights.sfm_triangulate import ANON, bulb_keypoints, camera_centers, camera_ups, observations, run_sfm, triangulate
 from xmas_lights.track_decode import DecodedTrack, Track
 
 W, H, F = 640, 480, 500.0
@@ -19,7 +19,7 @@ def look_at(c, target=np.array([0, 0, 1.0])):
     return R, -R @ c
 
 
-def orbit(tmp_path, n_views=40, n_bulbs=200):
+def orbit(tmp_path, n_views=40, n_bulbs=200, noise=0.3):
     """Keypoints of bulbs on a cone 'tree' (label = bulb number) seen from a full orbit, and blank keyframes."""
     rng = np.random.default_rng(0)
     u = rng.uniform(0, 1, n_bulbs)
@@ -34,7 +34,7 @@ def orbit(tmp_path, n_views=40, n_bulbs=200):
         front = (X - [0, 0, 1]) @ (c - [0, 0, 1]) > -0.3  # the far side of the tree is hidden
         name = f"f{i:03d}.png"
         cv2.imwrite(str(tmp_path / name), np.zeros((H, W), np.uint8))
-        keypoints[i * 3] = {b: uv[b] + rng.normal(0, 0.3, 2) for b in np.flatnonzero(front)}
+        keypoints[i * 3] = {b: uv[b] + rng.normal(0, noise, 2) for b in np.flatnonzero(front)}
         keyframes.append((i * 3, i * 100.0, name))
         centers.append(c)
     return keypoints, keyframes, np.array(centers)
@@ -55,6 +55,23 @@ def test_run_sfm_from_bulb_keypoints(tmp_path):
     assert np.linalg.norm(s * a @ R - b, axis=1).max() < 0.05 * 4
     true_ups = np.array([-look_at(c)[0][1] for c in tru])  # image -y in world
     assert np.sum(camera_ups(cams) @ R * true_ups, axis=1).min() > np.cos(np.radians(2))
+
+
+def test_sfm_poses_fit_the_tracker_pixels(tmp_path):
+    """Triangulation reads the tracker's pixels (centres at integers) with the camera SfM fitted: noise-free bulbs
+    reproject onto them, so both steps use one pixel convention."""
+    keypoints, keyframes, _ = orbit(tmp_path, noise=0.0)
+    cams = run_sfm(keypoints, keyframes, tmp_path, tmp_path / "work")
+    decoded = []
+    for b in sorted({b for kp in keypoints.values() for b in kp}):
+        fr = [f for f in sorted(keypoints) if b in keypoints[f]]
+        n = len(fr)
+        t = Track(np.array(fr), np.array(fr, float) * 10, np.array([keypoints[f][b] for f in fr]), np.ones(n, bool),
+                  np.zeros(n), np.zeros(n, bool))
+        decoded.append(DecodedTrack(t, b, 0.0, 1e9, 1))
+    _, fits = triangulate(observations(decoded, cams.poses), cams, 200)
+    rms = np.array([f.rms_px for f in fits if f.status == "ok"])
+    assert len(rms) > 150 and np.median(rms) < 0.2, np.median(rms)
 
 
 def test_run_sfm_too_few_bulbs(tmp_path):

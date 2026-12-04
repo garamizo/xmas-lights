@@ -137,7 +137,7 @@ def observations(decoded: list[DecodedTrack], frame_indices: Iterable[int]) -> d
         # a merged blob's centroid sits between two bulbs; an unreadable colour (NaN) still has a valid position
         sel = np.isin(t.frames, keep) & t.detected & ~t.merged & (t.t_ms >= d.t0_ms) & (t.t_ms <= d.t1_ms)
         obs.setdefault(d.bulb_id, []).extend(
-            (int(f), k, float(x), float(y)) for f, (x, y) in zip(t.frames[sel], t.xy[sel]))
+            (int(f), k, float(x), float(y)) for f, (x, y) in zip(t.frames[sel], t.xy[sel] + 0.5))  # COLMAP pixel centres, as in run_sfm
     return obs
 
 

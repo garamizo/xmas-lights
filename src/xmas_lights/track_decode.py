@@ -2,6 +2,7 @@
 import logging
 from collections.abc import Iterator
 from dataclasses import dataclass
+from itertools import combinations
 from pathlib import Path
 
 import cv2
@@ -33,6 +34,7 @@ TOUCH_PX = 2
 # a blob with two V peaks at least PEAK_SEP_PX apart and a dip between them below VALLEY x the lower peak is two
 # touching bulbs of one colour (merged). A smeared or side-on bulb has no such dip: 3-5% of blobs on the real video
 PEAK_SEP_PX, VALLEY = 4, 0.6
+MAX_PEAKS = 8  # more peaks than this is a lit surface, not one bulb: merged without the pairwise test
 NEIGHBOR_PX = 80
 GATE_PX, GATE_GROWTH_PX = 6, 2  # gate radius, plus this per coasted frame
 # a detection in two gates goes to the track whose cost (distance / gate) is at most WIN_RATIO x the other's;
@@ -121,7 +123,7 @@ def _detect_blobs(bgr):
         xy.append(np.c_[np.bincount(k, w * xs, n), np.bincount(k, w * ys, n)][keep] / sw[keep, None])
         colour.append((sg - sr)[keep] / np.maximum(sg + sr, 1)[keep])
         two.append(_two_peaks(vb, lab, n, is_peak & (closed > 0), PEAK_SEP_PX * a)[keep])
-        blobs.append((closed, lab, keep))
+        blobs.append((keep[lab].astype(np.uint8), lab, keep))  # rejected specks do not touch anything
     t = max(1, round(TOUCH_PX * a))
     near = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * t + 1, 2 * t + 1))
     touch = []
@@ -142,14 +144,16 @@ def _two_peaks(vb, lab, n, peaks, sep):
     ij = np.rint(pc).astype(int)
     owner = lab[ij[:, 1], ij[:, 0]]
     s = np.linspace(0, 1, 16)[:, None]
-    for b in np.flatnonzero(np.bincount(owner, minlength=n) >= 2):
+    count = np.bincount(owner, minlength=n)
+    out[count > MAX_PEAKS] = True
+    for b in np.flatnonzero((count >= 2) & (count <= MAX_PEAKS)):
         p, v = pc[owner == b], vb[ij[owner == b, 1], ij[owner == b, 0]]
-        for i in range(len(p)):
-            for j in range(i + 1, len(p)):
-                if np.linalg.norm(p[i] - p[j]) >= sep:
-                    line = np.rint(p[i] + s * (p[j] - p[i])).astype(int)
-                    if vb[line[:, 1], line[:, 0]].min() < VALLEY * min(v[i], v[j]):
-                        out[b] = True
+        for i, j in combinations(range(len(p)), 2):
+            if np.linalg.norm(p[i] - p[j]) >= sep:
+                line = np.rint(p[i] + s * (p[j] - p[i])).astype(int)
+                if vb[line[:, 1], line[:, 0]].min() < VALLEY * min(v[i], v[j]):
+                    out[b] = True
+                    break
     return out
 
 
