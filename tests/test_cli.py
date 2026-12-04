@@ -215,7 +215,7 @@ def test_cli_sfm_failure_message(full_orbit, tmp_path, monkeypatch, capsys):
 def test_cli_real_sfm_handoff(tmp_path_factory):
     scene, vdir = render(tmp_path_factory, "room", n_bulbs=50, seconds=20, orbit_deg=120, room=True)
     video = vdir / "v.mp4"
-    # gates run over the default 400 IDs, so the reconstructed gate fails without --header
+    # gates run over the default 450 IDs, so the reconstructed gate fails without --header
     assert cli.main([str(video)]) in (0, 2)
     ok = ok_mask(video)[:50]
     # denominator: bulbs in frame for one full word, as the back of the cone hides some for the whole 120 deg walk

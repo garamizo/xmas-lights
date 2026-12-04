@@ -16,7 +16,7 @@ from xmas_lights.export import (
 from xmas_lights.sfm_triangulate import camera_centers, camera_ups, observations, run_sfm, triangulate
 from xmas_lights.track_decode import assign_ids, fit_clock, scan_video
 
-DEFAULT_BULBS = 400
+DEFAULT_BULBS = 450  # the tree; keep equal to LED_COUNT in the calibration sketch
 log = logging.getLogger(__name__)
 
 
@@ -118,7 +118,7 @@ def run(video: Path, header: Path | None, force: bool) -> int:
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="xmas-calibrate", description="Calibrate bulb coordinates from a video.")
     p.add_argument("video", type=Path)
-    p.add_argument("--header", type=Path, help="coordinates.h to update (default: 400 bulbs, no header)")
+    p.add_argument("--header", type=Path, help="coordinates.h to update (default: 450 bulbs, no header)")
     p.add_argument("--force", action="store_true", help="write the header even if quality gates fail")
     a = p.parse_args(argv)
     # progress and warnings on stderr, results on stdout; library callers stay quiet unless they configure logging

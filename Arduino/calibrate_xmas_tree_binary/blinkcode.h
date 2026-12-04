@@ -10,7 +10,7 @@
 // Bit s is slot s (1 = ON): preamble ON ON ON OFF, then 9 ID bits (LSB first) and an even
 // parity bit, each Manchester-coded as two slots (1 = ON OFF, 0 = OFF ON).
 inline uint32_t blink_word(uint16_t id) {
-  uint32_t w = 0b0111;
+  uint32_t w = 0x7;  // slots 0-2 ON, slot 3 OFF
   uint8_t parity = 0;
   for (int k = 0; k < 10; k++) {
     uint8_t b = k < 9 ? (id >> k) & 1 : parity;

@@ -82,7 +82,7 @@ brightness defaults to 128 because candy cane lights half the bulbs full white.
 (`data/synth/tree.mp4`). Override any of `out=`, `bulbs=`, `seconds=`, `orbit=` (degrees), e.g.
 `just synth seconds=60 orbit=270`. It renders brightness only (grayscale), which is what the decoder
 reads. Calibrate it with the CLI above, since `just calibrate` would overwrite the real header. Without
-`--header` the CLI assumes 400 bulbs, so other `bulbs=` counts always fail the reconstructed gate.
+`--header` the CLI assumes 450 bulbs, so other `bulbs=` counts always fail the reconstructed gate.
 
 ### Recording guide
 
