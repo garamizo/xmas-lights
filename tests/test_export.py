@@ -25,7 +25,7 @@ from xmas_lights.sfm_triangulate import BulbFit
 
 ROOT = Path(__file__).resolve().parents[1]
 HEADER = ROOT / "Arduino" / "xmas_light_alexa" / "coordinates.h"
-CODE_TABLE = ROOT / "Arduino" / "calibrate_xmas_tree_binary" / "code_table.h"
+SKETCH = ROOT / "Arduino" / "calibrate_xmas_tree_binary" / "calibrate_xmas_tree_binary.ino"
 
 
 def cone(levels=20, per_ring=20, h=2.0, r=0.7):
@@ -168,35 +168,35 @@ def test_to_int8_range():
 
 
 def test_parse_num_leds():
-    assert parse_num_leds(HEADER.read_text()) == 400
-    assert parse_num_leds(CODE_TABLE.read_text()) == 400
+    assert parse_num_leds(HEADER.read_text()) == 450
+    assert parse_num_leds(SKETCH.read_text(), "LED_COUNT") == 450
     with pytest.raises(CalibrationError):
         parse_num_leds("int x;")
 
 
 def test_update_header_real_file():
     text = HEADER.read_text()
-    cart = to_int8(np.random.default_rng(5).integers(-128, 128, size=(400, 3)))
+    cart = to_int8(np.random.default_rng(5).integers(-128, 128, size=(450, 3)))
     new = update_header(text, cart, 98, 64.5)
     tail = text.index("class AngularPattern")
     assert new[new.index("class AngularPattern") :] == text[tail:]
     assert "const float height = 98;" in new and "const float diameter = 64.5;" in new
-    assert new.startswith("#define NUM_LEDS    400")
+    assert new.startswith("#define NUM_LEDS    450")
     body = new[new.index("cartesian[NUM_LEDS][3] = {") :].split("};")[0]
     rows = body.splitlines()[1:]
     assert rows[0] == "    {%d, %d, %d}," % tuple(cart[0])
     assert rows[-1] == "    {%d, %d, %d}" % tuple(cart[-1])
-    assert len(rows) == 400
+    assert len(rows) == 450
     assert update_header(new, cart, 98, 64.5) == new
     assert "const int8_t cartesian[NUM_LEDS][3]" in snippet(cart, 98, 64.5)
 
 
 def test_update_header_rejects_bad_structure():
     text = HEADER.read_text()
-    cart = np.zeros((400, 3), np.int8)
+    cart = np.zeros((450, 3), np.int8)
     arr = text[text.index("const int8_t cartesian") : text.index("};") + 2]
     bad = [
-        text.replace("NUM_LEDS    400", "NUM_LEDS    399"),
+        text.replace("NUM_LEDS    450", "NUM_LEDS    449"),
         text.replace(arr, arr + "\n" + arr),
         text.replace("const float diameter = 72;", ""),
     ]

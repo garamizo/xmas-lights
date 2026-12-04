@@ -5,7 +5,6 @@
 #ifndef LED_PIN
 #define LED_PIN     13  // LED strip control pin; override with -DLED_PIN=N
 #endif
-#define NUM_LEDS    400  // 8 strips, 50 bulbs each
 #define BRIGHTNESS  255  // range: 0-255
 
 #ifdef ENABLE_DEBUG

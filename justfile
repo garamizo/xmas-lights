@@ -70,7 +70,7 @@ pio *args:
       echo "  (xmas_light_alexa needs Arduino/xmas_light_alexa/credentials.h)"
       echo "flags:"
       echo "  -DLED_PIN=N         data GPIO (default 13)"
-      echo "  -DLED_COUNT=N       bulb count, test_strips and blink_patterns (default 400; calibration uses code_table.h)"
+      echo "  -DLED_COUNT=N       bulb count (default 450); calibrate_xmas_tree_binary: 1-512, must match coordinates.h"
       echo "  -DLED_BRIGHTNESS=N  1-255, calibrate_xmas_tree_binary and test_strips (default 255), blink_patterns (default 128)"
       echo "  -DLED_GREEN=N, -DLED_RED=N  1-255, calibrate_xmas_tree_binary code colours (default 255)"
     }

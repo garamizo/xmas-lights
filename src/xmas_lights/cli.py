@@ -16,7 +16,7 @@ from xmas_lights.export import (
 from xmas_lights.sfm_triangulate import camera_centers, camera_ups, observations, run_sfm, triangulate
 from xmas_lights.track_decode import assign_ids, fit_clock, scan_video
 
-DEFAULT_BULBS = 400
+DEFAULT_BULBS = 450  # the tree; keep equal to LED_COUNT in the calibration sketch
 log = logging.getLogger(__name__)
 
 
@@ -34,16 +34,17 @@ def bulb_count(header: Path | None) -> int:
     text = _read(header)
     n = parse_num_leds(text)
     header_spans(text)  # refuse a header we could not edit before spending a whole run
-    table = header.parent.parent / "calibrate_xmas_tree_binary" / "code_table.h"
-    if not table.is_file():
+    # shortcut: reads the sketch's default LED_COUNT, so a -DLED_COUNT flash override goes unchecked
+    sketch = header.parent.parent / "calibrate_xmas_tree_binary" / "calibrate_xmas_tree_binary.ino"
+    if not sketch.is_file():
         raise CalibrationError(
-            f"firmware table not found at {table}; --header must point into the repo's "
-            "Arduino/xmas_light_alexa/ so the table in Arduino/calibrate_xmas_tree_binary/ is found")
-    n_table = parse_num_leds(_read(table))
-    if n != n_table:
+            f"calibration sketch not found at {sketch}; --header must point into the repo's "
+            "Arduino/xmas_light_alexa/ so the sketch in Arduino/calibrate_xmas_tree_binary/ is found")
+    n_sketch = parse_num_leds(_read(sketch), "LED_COUNT")
+    if n != n_sketch:
         raise CalibrationError(
-            f"{header} has NUM_LEDS {n} but the firmware table {table} has {n_table}; "
-            "regenerate the table with `python -m xmas_lights.blinkcode` and reflash")
+            f"{header} has NUM_LEDS {n} but the calibration sketch {sketch} has LED_COUNT {n_sketch}; "
+            "make them equal and reflash the sketch")
     if n > MAX_BULBS:
         raise CalibrationError(f"NUM_LEDS {n} exceeds the blink code limit of {MAX_BULBS}")
     return n
@@ -117,7 +118,7 @@ def run(video: Path, header: Path | None, force: bool) -> int:
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="xmas-calibrate", description="Calibrate bulb coordinates from a video.")
     p.add_argument("video", type=Path)
-    p.add_argument("--header", type=Path, help="coordinates.h to update (default: 400 bulbs, no header)")
+    p.add_argument("--header", type=Path, help="coordinates.h to update (default: 450 bulbs, no header)")
     p.add_argument("--force", action="store_true", help="write the header even if quality gates fail")
     a = p.parse_args(argv)
     # progress and warnings on stderr, results on stdout; library callers stay quiet unless they configure logging

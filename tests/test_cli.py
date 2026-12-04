@@ -7,22 +7,20 @@ import pytest
 from synth import make_scene, project, render_video
 
 from xmas_lights import CalibrationError, cli, export
-from xmas_lights.blinkcode import SLOT_MS, WORD_SLOTS, code_table_h
+from xmas_lights.blinkcode import SLOT_MS, WORD_SLOTS
 from xmas_lights.export import normalize, update_header
 from xmas_lights.sfm_triangulate import Cameras
 
 HEADER = Path(__file__).parents[1] / "Arduino" / "xmas_light_alexa" / "coordinates.h"
 
 
-def make_tree(tmp, n_leds, n_table=None):
+def make_tree(tmp, n_leds, n_sketch=None):
     h = tmp / "Arduino" / "xmas_light_alexa" / "coordinates.h"
     h.parent.mkdir(parents=True)
-    h.write_text(HEADER.read_text().replace("#define NUM_LEDS    400", f"#define NUM_LEDS    {n_leds}"))
-    table = tmp / "Arduino" / "calibrate_xmas_tree_binary" / "code_table.h"
-    table.parent.mkdir(parents=True)
-    n_table = n_table or n_leds
-    # the generator refuses > 512 bulbs, so such a table is a bare define
-    table.write_text(code_table_h(n_table) if n_table <= 512 else f"#define NUM_LEDS {n_table}\n")
+    h.write_text(HEADER.read_text().replace("#define NUM_LEDS    450", f"#define NUM_LEDS    {n_leds}"))
+    sketch = tmp / "Arduino" / "calibrate_xmas_tree_binary" / "calibrate_xmas_tree_binary.ino"
+    sketch.parent.mkdir(parents=True)
+    sketch.write_text(f"#ifndef LED_COUNT\n#define LED_COUNT {n_sketch or n_leds}\n#endif\n")
     return h
 
 
@@ -109,7 +107,7 @@ def test_cli_half_orbit_exit_2(half_orbit, tmp_path, monkeypatch, capsys):
 
 
 def test_cli_count_mismatch_not_forced(tmp_path, capsys):
-    h = make_tree(tmp_path, 401, n_table=100)
+    h = make_tree(tmp_path, 401, n_sketch=100)
     old = h.read_bytes()
     assert cli.main([str(tmp_path / "missing.mp4"), "--header", str(h), "--force"]) == 1
     assert h.read_bytes() == old
@@ -133,12 +131,12 @@ def test_cli_malformed_header_before_video(tmp_path, capsys):
     assert "cartesian" in err and "missing.mp4" not in err
 
 
-def test_cli_table_missing_says_where(tmp_path, capsys):
+def test_cli_sketch_missing_says_where(tmp_path, capsys):
     h = tmp_path / "coordinates.h"
     h.write_text(HEADER.read_text())
     assert cli.main([str(tmp_path / "missing.mp4"), "--header", str(h)]) == 1
     err = capsys.readouterr().err
-    assert "code_table.h" in err and "--header must point into" in err
+    assert "calibrate_xmas_tree_binary.ino" in err and "--header must point into" in err
 
 
 def test_cli_header_inside_output_dir_refused(tmp_path, capsys):
@@ -162,7 +160,7 @@ def test_crlf_header_preserved(tmp_path):
     h = tmp_path / "coordinates.h"
     old = HEADER.read_bytes().replace(b"\n", b"\r\n")
     h.write_bytes(old)
-    export.write_header_atomic(h, update_header(cli._read(h), np.zeros((400, 3), np.int8), 100, 70))
+    export.write_header_atomic(h, update_header(cli._read(h), np.zeros((450, 3), np.int8), 100, 70))
     new = h.read_bytes()
     assert new[: new.index(b"const float height")] == old[: old.index(b"const float height")]
     assert new[new.index(b"class AngularPattern") :] == old[old.index(b"class AngularPattern") :]
@@ -199,7 +197,7 @@ def test_update_header_internal_error(monkeypatch):
         return real(text, spans) + (["changed"] if len(calls) > 1 else [])
     monkeypatch.setattr(export, "_outside", corrupt)
     with pytest.raises(CalibrationError, match="internal error"):
-        update_header(HEADER.read_text(), np.zeros((400, 3), np.int8), 100, 70)
+        update_header(HEADER.read_text(), np.zeros((450, 3), np.int8), 100, 70)
 
 
 def test_cli_sfm_failure_message(full_orbit, tmp_path, monkeypatch, capsys):
@@ -217,7 +215,7 @@ def test_cli_sfm_failure_message(full_orbit, tmp_path, monkeypatch, capsys):
 def test_cli_real_sfm_handoff(tmp_path_factory):
     scene, vdir = render(tmp_path_factory, "room", n_bulbs=50, seconds=20, orbit_deg=120, room=True)
     video = vdir / "v.mp4"
-    # gates run over the default 400 IDs, so the reconstructed gate fails without --header
+    # gates run over the default 450 IDs, so the reconstructed gate fails without --header
     assert cli.main([str(video)]) in (0, 2)
     ok = ok_mask(video)[:50]
     # denominator: bulbs in frame for one full word, as the back of the cone hides some for the whole 120 deg walk

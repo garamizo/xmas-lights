@@ -44,14 +44,16 @@ default. Find it with `ls /dev/ttyUSB* /dev/ttyACM*` or `pio device list` (often
 `results.npz`, `coordinates_snippet.h`, `keyframes/`, `sfm/`. Check `report.png`. It replaces
 `Arduino/xmas_light_alexa/coordinates.h` only when every quality gate passes, or with `--force`
 (>= 90 % of bulbs reconstructed, median reprojection error < 2 px at 1080p-equivalent, >= 270 deg
-angular coverage, strand continuity). The header's bulb count must match the firmware's `NUM_LEDS`.
+angular coverage, strand continuity). The header's `NUM_LEDS` must equal
+`LED_COUNT` in `Arduino/calibrate_xmas_tree_binary/calibrate_xmas_tree_binary.ino` (default 450).
 Exit codes: 0 ok; 2 quality gate failed (header untouched, snippet still written); 1 error.
 
 To try the calibration without touching the header, call the CLI directly without `--header`:
 `.env/bin/xmas-calibrate video.mp4`.
 
-If you change the blink code, regenerate the firmware table:
-`.env/bin/python -m xmas_lights.blinkcode Arduino/calibrate_xmas_tree_binary/code_table.h 400`
+More bulbs (up to 512): set that `LED_COUNT` and `NUM_LEDS` in `Arduino/xmas_light_alexa/coordinates.h`
+to the same number, then reflash. The firmware computes each bulb's blink word itself
+(`blinkcode.h`, the C++ twin of `src/xmas_lights/blinkcode.py`; a test checks they agree).
 
 ### Strip test
 
@@ -61,9 +63,9 @@ serial log with `pio device monitor -d Arduino/test_strips` (`block 3: bulbs 150
 
 - Data pin: nothing lights on a wrong pin. Try another with `just pio /dev/ttyUSB0 test_strips -DLED_PIN=5`
   (default 13); a pin that cannot drive LEDs (e.g. input-only GPIO 34-39) fails the build.
-- Bulb count: the firmware only walks the bulbs it is built for (default 400, 8 blocks), so
+- Bulb count: the firmware only walks the bulbs it is built for (default 450, 9 blocks), so
   check it on the tree: block 0 starts at the first bulb, the last block ends at the last
-  physical bulb, and no bulb stays dark. If in doubt, rerun with `-DLED_COUNT=450`: block 8 must
+  physical bulb, and no bulb stays dark. If in doubt, rerun with `-DLED_COUNT=500`: block 9 must
   light nothing.
 - Fading: in the white pass, the far end of a block should not turn yellow or dim. Only 50 bulbs
   are lit at once, so this is not the calibration's all-on load.
@@ -86,7 +88,7 @@ brightness defaults to 128 because candy cane lights half the bulbs full white.
 (`data/synth/tree.mp4`). Override any of `out=`, `bulbs=`, `seconds=`, `orbit=` (degrees), e.g.
 `just synth seconds=60 orbit=270`. It renders the bulbs in the code colours (green = 1, red = 0) with a
 glow halo, which is what the decoder reads. Calibrate it with the CLI above, since `just calibrate` would overwrite the real header. Without
-`--header` the CLI assumes 400 bulbs, so other `bulbs=` counts always fail the reconstructed gate.
+`--header` the CLI assumes 450 bulbs, so other `bulbs=` counts always fail the reconstructed gate.
 
 ### Recording guide
 

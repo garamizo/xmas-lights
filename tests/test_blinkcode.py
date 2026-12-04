@@ -1,10 +1,13 @@
-import numpy as np
-import pytest
+import shutil
+import subprocess
 from pathlib import Path
 
-from xmas_lights.blinkcode import code_table_h, decode, encode
+import numpy as np
+import pytest
 
-TABLE = Path(__file__).parents[1] / "Arduino/calibrate_xmas_tree_binary/code_table.h"
+from xmas_lights.blinkcode import MAX_BULBS, SLOT_MS, WORD_SLOTS, decode, encode
+
+FIRMWARE = Path(__file__).parents[1] / "Arduino/calibrate_xmas_tree_binary"
 
 
 def test_roundtrip_all_ids():
@@ -43,10 +46,21 @@ def test_decode_rejects():
 
 
 def test_range_errors():
-    for f in (lambda: encode(-1), lambda: encode(512), lambda: code_table_h(513)):
+    for f in (lambda: encode(-1), lambda: encode(512)):
         with pytest.raises(ValueError):
             f()
 
 
-def test_committed_table_matches():
-    assert TABLE.read_text() == code_table_h(400)
+@pytest.mark.skipif(not shutil.which("c++"), reason="needs a host C++ compiler")
+def test_firmware_encoder_matches(tmp_path):
+    """The sketch's blinkcode.h, compiled on the host, emits the same words as encode()."""
+    src = tmp_path / "dump.cpp"
+    src.write_text(
+        '#include <cstdio>\n#include "blinkcode.h"\n'
+        'int main() { printf("%d %d %d\\n", SLOT_MS, WORD_SLOTS, MAX_BULBS);'
+        ' for (int i = 0; i < MAX_BULBS; i++) printf("%lu\\n", (unsigned long)blink_word(i)); }\n')
+    subprocess.run(["c++", "-std=c++11", "-I", str(FIRMWARE), str(src), "-o", str(tmp_path / "dump")], check=True)
+    lines = subprocess.run([str(tmp_path / "dump")], check=True, capture_output=True, text=True).stdout.split("\n")
+    assert lines[0].split() == [str(SLOT_MS), str(WORD_SLOTS), str(MAX_BULBS)]
+    for i in range(MAX_BULBS):
+        assert [(int(lines[1 + i]) >> s) & 1 for s in range(WORD_SLOTS)] == encode(i).astype(int).tolist(), i

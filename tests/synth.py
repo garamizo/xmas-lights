@@ -190,7 +190,7 @@ if __name__ == "__main__":  # `just synth [out=..] [bulbs=..] [seconds=..] [orbi
     import sys
     from pathlib import Path
 
-    opts = {"out": "data/synth/tree.mp4", "bulbs": 400, "seconds": 40.0, "orbit": 360.0}
+    opts = {"out": "data/synth/tree.mp4", "bulbs": 450, "seconds": 40.0, "orbit": 360.0}
     for arg in sys.argv[1:]:
         key, sep, value = arg.partition("=")
         if not sep or key not in opts:
