@@ -59,12 +59,14 @@ bool onPowerState(const String &, bool &state) {
 
 bool onBrightness(const String &, int &brightness) {
   level = brightness = constrain(brightness, 0, 100);
+  power = level > 0;  // like xmas_light_alexa: a brightness command also turns it on/off
   apply();
   return true;
 }
 
 bool onAdjustBrightness(const String &, int &delta) {
   level = delta = constrain(level + delta, 0, 100);  // Sinric Pro wants the new absolute level back
+  power = level > 0;
   apply();
   return true;
 }
@@ -89,10 +91,12 @@ void setup() {
   SinricPro.onDisconnected([] { Serial.println("Disconnected from SinricPro"); });
   SinricPro.restoreDeviceStates(true);
   SinricPro.begin(APP_KEY, APP_SECRET);
+  // Own task on core 0 (WiFi's core): connect attempts block for seconds and must not freeze the patterns.
+  xTaskCreatePinnedToCore([](void *) { for (;;) { SinricPro.handle(); delay(10); } }, "sinric", 16384,
+                          nullptr, 1, nullptr, 0);
 }
 
 void loop() {
-  SinricPro.handle();
   PATTERNS[(millis() / 1000 / PATTERN_S) % NUM_PATTERNS]();
   FastLED.show();
   frame++;

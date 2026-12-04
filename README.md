@@ -82,8 +82,8 @@ twinkle, rainbow, red/green blink and a candy-cane chase, 30 s each, all followi
 index only. Takes the same `-DLED_PIN`, `-DLED_COUNT` and `-DLED_BRIGHTNESS` flags as `just pio`;
 brightness defaults to 128 because candy cane lights half the bulbs full white. It also answers
 Alexa (on/off, brightness; Alexa's 100 % is `LED_BRIGHTNESS`) with the same Sinric Pro device and
-`Arduino/xmas_light_alexa/credentials.h` as the production firmware (steps 4–5 above); without
-WiFi the patterns still run.
+`Arduino/xmas_light_alexa/credentials.h` as the production firmware (steps 4–5 above), so that file
+must exist to build it. Without WiFi or internet the patterns still run.
 
 ### Synthetic video
 

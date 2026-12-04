@@ -26,9 +26,9 @@ of every bulb, so the firmware can draw space-dependent patterns.
     [-DLED_COUNT=N]`. Override macros are `LED_PIN`/`LED_COUNT`, never `DATA_PIN`/`NUM_LEDS`:
     build flags also reach FastLED, which uses those names internally.
   - `blink_patterns/` — PlatformIO calibration-free patterns (index-only: twinkle, rainbow,
-    red/green, candy cane; 30 s each). Alexa on/off + brightness via Sinric Pro, sharing
-    `xmas_light_alexa/credentials.h` (and its device); runs without WiFi too. `just blink <port> [-DLED_PIN=N] [-DLED_COUNT=N]
-    [-DLED_BRIGHTNESS=1..255]`.
+    red/green, candy cane; 30 s each). Alexa on/off + brightness via Sinric Pro (own task on
+    core 0), sharing `xmas_light_alexa/credentials.h` (needed to build) and its device; runs
+    without WiFi too. `just blink <port> [-DLED_PIN=N] [-DLED_COUNT=N] [-DLED_BRIGHTNESS=1..255]`.
   - `pulsing/`, `test_blink/` — small hardware test sketches.
 - `src/xmas_lights/` — Python calibration library (installed editable). Moving-camera
   pipeline: `cli.py` (`xmas-calibrate`), `track_decode.py` (video pass: blob tracks,
