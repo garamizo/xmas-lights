@@ -7,7 +7,7 @@
 #define LED_PIN 13  // override with -DLED_PIN=N
 #endif
 #ifndef LED_COUNT
-#define LED_COUNT 400  // override with -DLED_COUNT=N
+#define LED_COUNT 450  // override with -DLED_COUNT=N
 #endif
 #ifndef LED_BRIGHTNESS
 #define LED_BRIGHTNESS 128  // half: candy cane lights 200 bulbs full white for hours; -DLED_BRIGHTNESS=1..255

@@ -128,10 +128,10 @@ def to_int8(points: np.ndarray) -> np.ndarray:
     return r.astype(np.int8)
 
 
-def parse_num_leds(text: str) -> int:
-    m = re.findall(r"^\s*#define\s+NUM_LEDS\s+(\d+)", text, re.M)
+def parse_num_leds(text: str, name: str = "NUM_LEDS") -> int:
+    m = re.findall(rf"^\s*#define\s+{name}\s+(\d+)", text, re.M)
     if len(m) != 1:
-        raise CalibrationError(f"expected one '#define NUM_LEDS <n>', found {len(m)}")
+        raise CalibrationError(f"expected one '#define {name} <n>', found {len(m)}")
     return int(m[0])
 
 

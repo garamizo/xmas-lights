@@ -8,7 +8,7 @@
 #define LED_PIN 13  // override with -DLED_PIN=N
 #endif
 #ifndef LED_COUNT
-#define LED_COUNT 400  // override with -DLED_COUNT=N
+#define LED_COUNT 450  // override with -DLED_COUNT=N
 #endif
 static_assert(LED_COUNT > 0, "LED_COUNT must be positive");
 

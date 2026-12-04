@@ -1,4 +1,4 @@
-#define NUM_LEDS    400  // 8 strips, 50 bulbs each
+#define NUM_LEDS    450  // 9 strips, 50 bulbs each
 
 const float height = 105;  // tree height
 const float diameter = 72;  // tree base diameter
