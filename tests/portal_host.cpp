@@ -17,8 +17,8 @@
 //             (the hop's `lost`), then the hop takes the next 441 samples; end_pos = cursor, t_end_us =
 //             end_pos * 1e6 / 44100, consume(hop, live_gen) (a record past the audio ends the run).
 //             kind 3: cursor = a * 441.
-//             out: per kind-2 record a row of 9 floats (processed, new_session, emitted, snapshot.discontinuities,
-//             snapshot.full_resets, frame, downbeat, period_s, snapshot.meter); frame/downbeat/period are 0
+//             out: per kind-2 record a row of 10 floats (processed, new_session, emitted, snapshot.discontinuities,
+//             snapshot.full_resets, frame, downbeat, period_s, snapshot.meter, snapshot.processed); frame/downbeat/period are 0
 //             unless emitted.
 //   json      in: ignored. out: text, not floats: the decimal length returned by stats_json, a newline, then the
 //             JSON of a fixed example (3 records, see test_stats_json_roundtrip). option cap=<int> (default 4096)
@@ -178,11 +178,11 @@ int main(int argc, char** argv) {
         h.arrival_us = h.t_end_us;
         const portal::Consumed c = hc.consume(h, live);
         const portal::Snapshot s = hc.snapshot();
-        const float row[9] = {c.processed ? 1.f : 0.f, c.new_session ? 1.f : 0.f, c.emitted ? 1.f : 0.f,
+        const float row[10] = {c.processed ? 1.f : 0.f, c.new_session ? 1.f : 0.f, c.emitted ? 1.f : 0.f,
                               (float)s.discontinuities, (float)s.full_resets,
                               c.emitted ? (float)c.ev.frame : 0.f, c.emitted && c.ev.downbeat ? 1.f : 0.f,
-                              c.emitted ? c.ev.period_s : 0.f, (float)s.meter};
-        out.insert(out.end(), row, row + 9);
+                              c.emitted ? c.ev.period_s : 0.f, (float)s.meter, (float)s.processed};
+        out.insert(out.end(), row, row + 10);
       } else { fprintf(stderr, "bad record kind\n"); return 2; }
     }
     delete trk;

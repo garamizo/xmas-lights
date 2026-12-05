@@ -252,12 +252,12 @@ def test_frames_give_the_same_beats_as_hops(host, portal_host, fix):
 
 def _consume(exe, audio, script):
     """script: ("live", gen) | ("hop", gen, lost) | ("seek", hop_index). Rows per hop: processed, new_session,
-    emitted, discontinuities, full_resets, frame, downbeat, period_s, meter (see portal_host.cpp)."""
+    emitted, discontinuities, full_resets, frame, downbeat, period_s, meter, snapshot.processed (see portal_host.cpp)."""
     recs = []
     for r in script:
         recs.append((1, r[1], 0) if r[0] == "live" else (2, r[1], r[2]) if r[0] == "hop" else (3, r[1], 0))
     data = np.concatenate([[len(audio)], audio, np.array(recs, np.float32).ravel()])
-    out = music.run_host(exe, "consume", data, cols=9)
+    out = music.run_host(exe, "consume", data, cols=10)
     return out
 
 
@@ -354,3 +354,23 @@ def test_meter_accessor(portal_host, fix):
     q = _quantised(fix)
     out = _consume(portal_host, q, [("live", 1)] + [("hop", 1, 0)] * (len(q) // 441))
     assert out[-1, 8] == 4  # snapshot().meter after the 4/4 synth clip
+
+
+@needs_cxx
+def test_consume_processed_is_last_end_pos_and_resets(portal_host, fix):
+    q = _quantised(fix)
+    script = [("live", 1)] + [("hop", 1, 0)] * 10 + [("live", 2), ("hop", 1, 0)] + [("seek", 0)] + [("hop", 2, 0)] * 3
+    out = _consume(portal_host, q, script)
+    assert list(out[:10, 9]) == [441 * (k + 1) for k in range(10)]
+    assert out[10, 0] == 0 and out[10, 9] == 4410  # stale hop: tracker untouched
+    assert list(out[11:, 9]) == [441, 882, 1323]
+
+
+@needs_cxx
+def test_consume_counters_cumulative_across_sessions(portal_host, fix):
+    q = _quantised(fix)
+    script = ([("live", 1)] + [("hop", 1, 0)] * 100 + [("hop", 1, 882)] + [("hop", 1, 0)] * 5
+              + [("live", 2), ("seek", 0)] + [("hop", 2, 0)] * 20)
+    out = _consume(portal_host, q, script)
+    assert out[100, 3] == 1 and out[105, 3] == 1
+    assert out[106, 1] == 1 and (out[106:, 3] == 1).all() and (out[:, 4] == 0).all()

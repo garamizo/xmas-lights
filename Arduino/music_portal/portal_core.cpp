@@ -20,6 +20,7 @@ Consumed HopConsumer::consume(const Hop& h, uint32_t live_gen) {
     new (trk_) music::BeatTracker(cfg_);
     gen_ = h.gen;
     have_gen_ = true;
+    last_end_pos_ = 0;
     sessions_reset_++;
     c.new_session = true;
   } else if (h.lost > 0) {
@@ -33,7 +34,7 @@ Consumed HopConsumer::consume(const Hop& h, uint32_t live_gen) {
   c.emitted = trk_->push_hop(x, h.t_end_us, &c.ev);
   c.push_us = (uint32_t)(now_us_() - t0);
   c.processed = true;
-  processed_++;
+  last_end_pos_ = h.end_pos;
 
   c.rec.gen = h.gen;
   c.rec.end_pos = h.end_pos;
@@ -48,7 +49,7 @@ Consumed HopConsumer::consume(const Hop& h, uint32_t live_gen) {
 Snapshot HopConsumer::snapshot() const {
   Snapshot s = {};
   s.gen = gen_;
-  s.processed = processed_;
+  s.processed = last_end_pos_;
   s.level_dbfs = trk_->level_dbfs();
   s.gain_db = trk_->gain_db();
   s.contrast = trk_->contrast();

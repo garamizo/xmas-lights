@@ -20,7 +20,8 @@ struct Record {
 };
 
 struct Snapshot {
-  uint32_t gen, processed;
+  uint32_t gen, processed;  // processed: end_pos of the live session's last processed hop (0 after a rebuild)
+ 
   float level_dbfs, gain_db, contrast, periodicity, strength;
   bool gate, calm, stopped, ended;
   int meter;
@@ -64,7 +65,7 @@ class HopConsumer {
   uint32_t gen_ = 0;
   bool have_gen_ = false;
   int64_t prev_t_end_ = 0;
-  uint32_t processed_ = 0, sessions_reset_ = 0;
+  uint32_t last_end_pos_ = 0, sessions_reset_ = 0;
   uint32_t disc_total_ = 0, resets_total_ = 0;  // of the sessions already rebuilt away
 };
 
