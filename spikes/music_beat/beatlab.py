@@ -54,6 +54,7 @@ class Front:
         n = 1 + (len(y) - NFFT) // HOP
         idx = np.arange(NFFT)[None, :] + HOP * np.arange(n)[:, None]
         X = np.abs(np.fft.rfft(y[idx] * np.hanning(NFFT), axis=1))          # (frames, 257)
+        self.X = X
         self.t = (np.arange(n) * HOP + NFFT) / SR                              # end of each window
         f = np.fft.rfftfreq(NFFT, 1 / SR)
         L = np.log1p(100 * X)
@@ -127,8 +128,9 @@ def flux_peaks(name, delta=0.08, med_s=0.5, refractory=0.12, floor_db=-50):
     return _ev(out, strength=s)
 
 
-def _tempo_scores(odf, lo_bpm=60, hi_bpm=180):
-    """Comb-filtered autocorrelation of an ODF window; returns (bpms, score)."""
+def _tempo_scores(odf, lo_bpm=60, hi_bpm=180, half_w=0.0):
+    """Comb-filtered autocorrelation of an ODF window; returns (bpms, score). half_w adds the autocorrelation at
+    half the period (eighth notes): a real beat level usually has them, a dotted (3:2) one does not."""
     o = odf - np.convolve(odf, np.ones(15) / 15, "same")
     o = np.maximum(o, 0)
     n = len(o)
@@ -141,6 +143,9 @@ def _tempo_scores(odf, lo_bpm=60, hi_bpm=180):
             c = int(round(h * p))
             if c + h < n:
                 sc[k] += acf[max(0, c - h + 1):c + h].sum() / (2 * h - 1)
+        if half_w:
+            c = int(round(p / 2))
+            sc[k] += half_w * acf[c - 1:c + 2].sum() / 3
     return bpms, sc
 
 
@@ -150,7 +155,12 @@ def flux_pll(name, alpha=0.9, prior_bpm=120, meter="auto", floor_db=-50, tempo_e
     vote on bass onsets and chord changes. Fires lead_ms before the predicted frame (the ODF frame is timed at its
     window's end, and the prediction is made half a period ahead, so this stays causal). Small enough for an ESP32."""
     fr = front(name)
-    o = fr.flux / (np.percentile(fr.flux, 99) + 1e-9)   # shortcut: a real device uses a running max (as flux_peaks)
+    o = fr.flux / (np.percentile(fr.flux, 99) + 1e-9)   # shortcut: a real device uses a running max (as flux_pll2)
+    return _btrack(fr, o, alpha, prior_bpm, meter, floor_db, tempo_every, lead_ms)
+
+
+def _btrack(fr, o, alpha, prior_bpm, meter, floor_db, tempo_every, lead_ms, half_w=0.0):
+    """The BTrack-style core shared by flux_pll and flux_pll2 (o: the onset detection function, ~0..1)."""
     n, buf = len(o), int(8 * FPS)
     cs = np.zeros(n)
     post, bpm, period = None, float(prior_bpm), 60 * FPS / prior_bpm
@@ -158,7 +168,7 @@ def flux_pll(name, alpha=0.9, prior_bpm=120, meter="auto", floor_db=-50, tempo_e
     tick = max(1, int(tempo_every * FPS))
     for i in range(n):
         if i >= int(2 * FPS) and i % tick == 0:
-            bpms, sc = _tempo_scores(o[max(0, i - buf):i + 1])
+            bpms, sc = _tempo_scores(o[max(0, i - buf):i + 1], half_w=half_w)
             like = sc * np.exp(-0.5 * (np.log2(bpms / prior_bpm) / 0.6) ** 2)
             like = like / (like.sum() + 1e-12)
             if post is None:
@@ -200,6 +210,44 @@ def flux_pll(name, alpha=0.9, prior_bpm=120, meter="auto", floor_db=-50, tempo_e
     down = downbeat_vote(fr, t, meter)
     s = np.array([min(1, o[max(0, j - 3):j + 1].max()) for j in beats]) if beats else np.zeros(0)
     return _ev(t, down, 0.4 + 0.6 * s, bpm_t, bpm_v)
+
+
+def _agc(x, decay=0.9995):
+    """x scaled by a slowly decaying running max (causal automatic gain)."""
+    out, m = np.zeros(len(x)), 1e-9
+    for i, v in enumerate(x):
+        m = max(v, m * decay)
+        out[i] = v / m
+    return out
+
+
+_MEL = {}
+
+
+def superflux(fr, bands=40, lag=2, width=3):
+    """SuperFlux onset function (Boeck & Widmer 2013): log mel-band magnitudes, each frame minus the max over
+    `width` neighbouring bands `lag` frames earlier, positive part summed. The max filter ignores vibrato
+    (voice, strings) that plain flux reads as onsets."""
+    import librosa
+    from scipy.ndimage import maximum_filter1d
+    if bands not in _MEL:
+        _MEL[bands] = librosa.filters.mel(sr=SR, n_fft=NFFT, n_mels=bands, fmin=30, fmax=8000)
+    M = np.log10(1 + 100 * fr.X @ _MEL[bands].T)
+    ref = maximum_filter1d(M, width, axis=1)
+    d = np.zeros(len(M))
+    d[lag:] = np.maximum(0, M[lag:] - ref[:-lag]).sum(1)
+    return d
+
+
+def flux_pll2(name, odf="flux", bass_w=0.5, half_w=2.0, alpha=0.9, prior_bpm=120, meter="auto",
+              floor_db=-50, tempo_every=0.5, lead_ms=25):
+    """flux_pll with the three cheap fixes: SuperFlux onsets (no vibrato onsets), bass onsets mixed in (kicks
+    anchor the phase on the beat, not the off-beat), and tempo scored with its half-period pulse (no dotted 3:2
+    tempo). Running-max gain instead of a whole-song percentile. Still a few % of one ESP32 core."""
+    fr = front(name)
+    base = superflux(fr) if odf == "superflux" else fr.flux
+    o = (_agc(base) + bass_w * _agc(fr.bass_flux)) / (1 + bass_w)
+    return _btrack(fr, o, alpha, prior_bpm, meter, floor_db, tempo_every, lead_ms, half_w)
 
 
 def downbeat_vote(fr, beat_t, meter="auto", decay=0.85):
@@ -265,6 +313,35 @@ def madmom_online(name, meter="auto"):
     return _ev(t, downbeat_vote(fr, t, meter), None, t[1:], 60 / np.maximum(ibi, 1e-3))
 
 
+def _quantize(nn, bits=8):
+    """Round every weight matrix of a madmom network to `bits`-bit symmetric integers (one scale per matrix)."""
+    for layer in nn.layers:
+        for g in [v for v in vars(layer).values() if hasattr(v, "__dict__")] + [layer]:
+            for k in ("weights", "recurrent_weights", "peephole_weights"):
+                w = getattr(g, k, None)
+                if isinstance(w, np.ndarray) and w.size > 1:
+                    sc = np.abs(w).max() / (2 ** (bits - 1) - 1)
+                    setattr(g, k, (np.round(w / sc) * sc).astype(w.dtype))
+
+
+def madmom_lite(name, net=0, bits=8, meter="auto"):
+    """What an ESP32 port of madmom would run: ONE of the 8 online beat networks (3 x 25-unit LSTM, 30k weights,
+    rounded to `bits`-bit integers: ~29 KiB), 44.1 kHz, one 2048-point FFT per 10 ms, the online DBN beat tracker
+    (5.6k states); downbeat by downbeat_vote. Models CC BY-NC-SA (non-commercial use)."""
+    from madmom.models import BEATS_LSTM
+    from madmom.audio.signal import Signal
+    from madmom.features.beats import RNNBeatProcessor, DBNBeatTrackingProcessor
+    net, bits = int(net), int(bits)
+    proc = RNNBeatProcessor(online=True, nn_files=[BEATS_LSTM[net]])
+    if bits < 32:
+        for n in proc.processors[-1].processors[0].processors:
+            _quantize(n, bits)
+    sig = Signal(load(name, 44100), sample_rate=44100, num_channels=1)
+    t = np.asarray(DBNBeatTrackingProcessor(fps=100, online=True).process_online(proc(sig), reset=True), float)
+    fr = front(name)
+    return _ev(t, downbeat_vote(fr, t, meter), None, t[1:], 60 / np.maximum(np.diff(t), 1e-3))
+
+
 def reference(name):
     """madmom offline RNN + DBN joint beat/downbeat tracker (3/4 and 4/4). Sees the whole song: not real-time."""
     from madmom.audio.signal import Signal
@@ -279,7 +356,9 @@ TRACKERS = {  # id: (label, fn, runs on the ESP32?)
     "energy_avg": ("Bass energy vs average", energy_avg, True),
     "flux_peaks": ("Spectral-flux onsets", flux_peaks, True),
     "flux_pll": ("Flux + tempo + predict (BTrack-like)", flux_pll, True),
+    "flux_pll2": ("BTrack-like v2 (bass, half-beat tempo)", flux_pll2, True),
     "aubio_tempo": ("aubio tempo", aubio_tempo, True),
+    "madmom_lite": ("madmom lite: 1 net, int8", madmom_lite, True),
     "madmom_online": ("madmom online RNN (PC)", madmom_online, False),
     "reference": ("Offline reference (sees future)", reference, False),
 }

@@ -74,10 +74,12 @@ def grid(song):
                 tiles.append(np.vstack([label(("[ESP32] " if esp else "[PC] ") + lab, pw, sub=sub),
                                         B.draw_tree(P, B.colors(P, evs[k], t, STYLE), pw, ph, angle=B.view_angle(STYLE, t)),
                                         strip(evs[k], ref, t, pw)]))
-            yield np.vstack([np.hstack(tiles[:3]), np.hstack(tiles[3:])])
+            cols = (len(tiles) + 1) // 2
+            tiles += [np.zeros_like(tiles[0])] * (2 * cols - len(tiles))
+            yield np.vstack([np.hstack(tiles[:cols]), np.hstack(tiles[cols:])])
 
     h = 2 * (34 + ph + 28)
-    encode(song, os.path.join(OUT, f"{song}_grid{SUFFIX}.mp4"), 3 * pw, h, frames())
+    encode(song, os.path.join(OUT, f"{song}_grid{SUFFIX}.mp4"), (len(keys) + 1) // 2 * pw, h, frames())
     return song + "_grid"
 
 

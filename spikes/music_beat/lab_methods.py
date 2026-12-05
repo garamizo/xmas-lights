@@ -167,6 +167,23 @@ def flux_pll(it, p, ctx):
     return result(it, "flux_pll", changed(B.flux_pll, p, ["alpha", "prior_bpm", "lead_ms", "meter", "floor_db"]), p["style"], "#1dd1a1")
 
 
+@method("beats", "BTrack-like v2: bass + half-beat tempo (ESP32)", params=[
+    Choice("odf", "Onset function", ["flux", "superflux"], "flux", "superflux: ignores vibrato (voice, strings)"),
+    Range("bass_w", "Bass onset weight", 0, 3, 0.1, 0.5, "kicks anchor the phase on the beat"),
+    Range("half_w", "Half-beat tempo support", 0, 4, 0.1, 2.0, "rewards tempos with an eighth-note pulse (no 3:2)"),
+    Range("lead_ms", "Fire early (ms)", 0, 80, 1, 25), METER, GATE, STYLE])
+def flux_pll2(it, p, ctx):
+    return result(it, "flux_pll2", changed(B.flux_pll2, p, ["odf", "bass_w", "half_w", "lead_ms", "meter", "floor_db"]),
+                  p["style"], "#1dd1a1")
+
+
+@method("beats", "madmom lite: 1 net, int8 (ESP32 candidate)", params=[
+    Choice("net", "Network (of 8)", [str(k) for k in range(8)], "0"),
+    Choice("bits", "Weight bits", ["8", "16", "32"], "8", "32 = float, as trained"), METER, STYLE])
+def madmom_lite(it, p, ctx):
+    return result(it, "madmom_lite", changed(B.madmom_lite, p, ["net", "bits", "meter"]), p["style"], "#a29bfe")
+
+
 @method("beats", "aubio tempo (ESP32-portable C)", params=[
     Choice("win", "Window (samples)", ["512", "1024", "2048"], "1024"), METER, GATE, STYLE])
 def aubio_tempo(it, p, ctx):

@@ -162,7 +162,7 @@ function loop() {
   layout()
   for (const s of Object.keys(D.songs)) $('song').add(new Option(s, s))
   for (const [k, v] of Object.entries(D.trackers)) $('tracker').add(new Option((v.esp32 ? '[ESP32] ' : '[PC] ') + v.label, k))
-  $('song').value = 'vibeace'; $('tracker').value = 'madmom_online'
+  $('song').value = 'vibeace'; $('tracker').value = 'madmom_lite'
   const load = () => { const a = $('audio'), playing = !a.paused; a.src = D.songs[$('song').value].audio; pick(); if (playing) a.play() }
   $('song').onchange = load; $('tracker').onchange = pick
   load()
