@@ -192,3 +192,50 @@ def test_net_matches_madmom(host, fix):
     got = music.run_host(host, "net", fix["features"])
     assert got.shape == fix["activations"].shape
     assert np.abs(got - fix["activations"]).max() < 1e-4
+
+
+# --- Task 4: online DBN and beat rule ---------------------------------------------------------------
+
+def _f_measure(est, ref, tol=7):
+    """Beat F-measure with greedy one-to-one matching inside +-tol frames."""
+    est, ref = sorted(est), sorted(ref)
+    used, hits = set(), 0
+    for e in est:
+        best = min((j for j in range(len(ref)) if j not in used and abs(ref[j] - e) <= tol),
+                   key=lambda j: abs(ref[j] - e), default=None)
+        if best is not None:
+            used.add(best)
+            hits += 1
+    if not est or not ref:
+        return 0.0
+    p, r = hits / len(est), hits / len(ref)
+    return 0.0 if hits == 0 else 2 * p * r / (p + r)
+
+
+@needs_cxx
+def test_dbn_matches_madmom(host, fix):
+    got = music.run_host(host, "dbn", fix["activations"]).astype(int)
+    ref = np.asarray(fix["beat_frames"]).astype(int)
+    assert len(got) == len(ref), (len(got), len(ref))
+    off = np.abs(got - ref)
+    assert off.max() <= 1
+    assert (off > 0).sum() <= 0.02 * len(ref), (off > 0).sum()
+
+
+@needs_cxx
+def test_first_candidate_rule(host):
+    act = np.full(400, 0.01, np.float32)
+    act[50::50] = 0.95
+    got = music.run_host(host, "dbn", act).astype(int)
+    assert list(got[:3]) == [50, 100, 150], got
+
+
+@needs_cxx
+def test_dbn_survives_saturation(host, fix):
+    # the driver exits non-zero (check=True raises) on any non-finite forward vector
+    act = np.concatenate([np.ones(300), np.zeros(300), fix["activations"]]).astype(np.float32)
+    got = music.run_host(host, "dbn", act).astype(int)
+    ref = np.asarray(fix["beat_frames"]).astype(int) + 600
+    skip = 600 + 500
+    f = _f_measure([b for b in got if b >= skip], [b for b in ref if b >= skip])
+    assert f >= 0.9, f

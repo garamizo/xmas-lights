@@ -57,4 +57,28 @@ class BeatNet {
   bool initial_ = true;
 };
 
+constexpr int kDbnStates = 5617;
+
+// madmom's online DBN beat tracker: forward algorithm over the sparse transition tables, argmax state,
+// reported beats at least 60 / 215 s apart (=DBNBeatTrackingProcessor.process_online). float32 only; the
+// two forward vectors (2 x 5617 x 4 = ~45 kB) live inside the object, so place it in static storage.
+// The frame counter is uint32_t at 100 frames/s: it wraps after ~497 days of uptime.
+class BeatDBN {
+ public:
+  BeatDBN() { reset(); }
+  void reset();                       // uniform forward vector, frame 0, last_beat 0
+  bool step(float act);               // one frame (act in [0,1]); true = a beat is reported for it
+  uint32_t frame() const { return frame_; }  // frames stepped or skipped since reset
+  bool is_uniform() const { return uniform_; }  // forward vector is exactly uniform (reset or guard)
+  bool is_finite() const;             // every forward value is finite (always true after step())
+  void skip_frames(uint32_t n) { frame_ += n; }  // a gap in time: no forward steps
+
+ private:
+  float fwd_[kDbnStates];
+  float tmp_[kDbnStates];
+  uint32_t frame_ = 0;
+  uint32_t last_beat_ = 0;  // frame of the last reported beat (madmom: seconds, starting at 0)
+  bool uniform_ = true;
+};
+
 }  // namespace music

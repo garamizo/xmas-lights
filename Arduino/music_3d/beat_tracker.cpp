@@ -126,3 +126,54 @@ float BeatNet::step(const float* feat) {
 }
 
 }  // namespace music
+
+namespace music {
+
+static_assert(kDbnStates == model::kDbnStates, "BeatDBN size must match the exported tables");
+
+
+void BeatDBN::reset() {
+  for (int s = 0; s < kDbnStates; s++) fwd_[s] = 1.0f / kDbnStates;
+  frame_ = 0;
+  last_beat_ = 0;
+  uniform_ = true;
+}
+
+bool BeatDBN::is_finite() const {
+  for (int s = 0; s < kDbnStates; s++)
+    if (!isfinite(fwd_[s])) return false;
+  return true;
+}
+
+bool BeatDBN::step(float act) {
+  const float obs_beat = act;
+  const float obs_other = (1.0f - act) / (model::dbn_obs_lambda - 1);
+  float sum = 0.0f;
+  for (int s = 0; s < kDbnStates; s++) {
+    float acc = 0.0f;
+    for (int k = model::dbn_pointers[s]; k < model::dbn_pointers[s + 1]; k++)
+      acc += fwd_[model::dbn_states[k]] * model::dbn_probs[k];
+    acc *= model::dbn_beat[s] ? obs_beat : obs_other;
+    tmp_[s] = acc;
+    sum += acc;
+  }
+  if (isfinite(sum) && sum > 1e-30f) {
+    const float inv = 1.0f / sum;
+    for (int s = 0; s < kDbnStates; s++) fwd_[s] = tmp_[s] * inv;
+    uniform_ = false;
+  } else {  // saturated activations underflow float32; recover instead of freezing on NaN/0
+    for (int s = 0; s < kDbnStates; s++) fwd_[s] = 1.0f / kDbnStates;
+    uniform_ = true;
+  }
+  int best = 0;
+  for (int s = 1; s < kDbnStates; s++)
+    if (fwd_[s] > fwd_[best]) best = s;
+  // 60 / max_bpm s in frames, rounded up: frame / 100 >= last / 100 + 60 / 215 <=> frame - last >= 27.9
+  const uint32_t min_gap = (uint32_t)ceilf(6000.0f / model::dbn_max_bpm);
+  const uint32_t f = frame_++;
+  if (!model::dbn_beat[best] || f - last_beat_ < min_gap) return false;
+  last_beat_ = f;
+  return true;
+}
+
+}  // namespace music
