@@ -96,8 +96,9 @@ I2S DMA (44.1 kHz, 32-bit slots, left) --> audio task (core 0) -----------------
   DC removal -> level meter (pre-gain, for the silence gate) -> AGC gain -> ring buffer 2048  |
   -> Hann 2048 -> real FFT -> |X| (1024 bins) -> log filterbank (81 bands) -> log10(1 + x)    |
   -> positive diff vs previous frame -> 162 features -> LSTM x3 (25) -> sigmoid activation    |
-  -> online DBN forward step (5617 states) -> beat? (min-interval rule) -> silence gate        |
-  -> downbeat vote (bass onset + chroma change) -> beat confidence, stop gate (calm, stopped)   |
+  -> online DBN forward step (5617 states) -> beat? (min-interval rule)                       |
+  -> downbeat vote, confidence (scored 3 frames later) -> emit unless silence or stop gate      |
+  (stop gate and silence gate are updated from the hop energy first: see the per-hop schedule)  |
   -> BeatEvent{t_us, downbeat, strength, period_s} into a single-producer queue -------------+
                                                                                               v
   + every hop: {level, gate, calm, stopped} into a one-slot mailbox -------------------------+
@@ -240,7 +241,7 @@ Exactly the spike's `colors(..., "wave")` (`beatlab.py`), on bulb positions from
 ### Beat confidence, stop gate and calm show (owner request, 2026-12-05, after the live portal)
 
 The owner tried the show live in the spike's portal (`spikes/music_beat/live_server.py` and `live.html`,
-commits 8350b52..9ae8d64) and asked for three things: stop blinking when the beat confidence or the
+commits 8350b52..5a3e098; the portal at 5a3e098, with the 1 s stop hold, is the reference) and asked for three things: stop blinking when the beat confidence or the
 volume is low and show a calmer pattern instead; burst unsure beats more faintly, so the change is
 gradual; and fade out quickly when the music suddenly stops. The definitions below are the portal's
 (`Session._hop`, `Session._confidence`, `idleStep`, `calmColor`, `colors`), which the owner approved;
@@ -292,6 +293,31 @@ network's activation per frame, kept for the last 600 frames.
     confidence handles it instead: bursts are faint (strength < 0.3) within 2-4 s, and the show is
     calm after 6.5-9 s.
 
+**Per-hop schedule** (the portal's `Session._hop` order; the twin follows it exactly):
+
+1. Hop energy (high-passed, pre-gain) -> level meter, silence gate, then the stop gate's steps 1-5,
+   then the AGC.
+2. Features -> network -> `act`, appended to the activation history.
+3. Downbeat bookkeeping and the DBN step, as in Tasks 5-6 (unchanged).
+4. If the DBN reported a beat: remember it for scoring (if there is a previous beat), run the
+   downbeat vote, update the last-beat frame and the tempo. Emit the event only if the silence gate is
+   open and not stopped, carrying the current `s`.
+5. On every hop, beat or not: if a beat is waiting and this frame is at least 3 frames after it, score
+   it (unless stopped and not ended) and clear it.
+6. On every hop: if there has been a beat and none for more than 4 s, `calm` = true and the sure count
+   resets.
+
+**Gaps and resets** (extends the Discontinuities rule):
+
+- Short gap: the frame counter advances as before. Clear the activation history and any beat waiting
+  to be scored, so no score spans missing frames. Clear the stop gate's 100 ms energy window and
+  `below`. Keep C, R, `s`, `calm`, the sure and unsure counts, `ref`, `stopped`, and the stop's start
+  frame. The frame counter advanced, so the 2 s end rule and the 4 s rule stay correct.
+- Full reset (the frame counter returns to 0): clear the history and the waiting beat. Forget the last
+  beat, so the 4 s rule waits for a new one. Set `stopped` and `ended` false, `below` 0 and
+  `ref = -120`, and set `calm` true with both counts 0. C, R and `s` are kept, so music that resumes
+  shows beats again after 2 sure beats.
+
 **Calm show and the mix** (`wave.h`). Bar colour, `z_n` and WARM are as in the wave section above.
 
 - Bursts and band scale with strength:
@@ -310,12 +336,19 @@ network's activation per frame, kept for the last 600 frames.
   clamped to 0..1:
   1. Stopped: `m += dt / 0.25`.
   2. Quiet (the gate has been closed for at least 3 s with no beat since) or calm: `m += dt / 1.5`.
-  3. The last beat came after the gate last reopened: `m -= dt / 0.3`.
+  3. The last beat came at or after the gate last reopened (`>=`, as the portal): `m -= dt / 0.3`.
 
-  Boot starts at `m = 1` and calm. This replaces the idle ramp. Quiet and I2S failure still give steady
-  warm white, because `b` is 0.
-- The draw loop reads `{level_dbfs, gate_open, calm, stopped}` from a one-slot mailbox
-  (`xQueueOverwrite`, length 1) that the audio task overwrites every hop.
+  Boot starts at `m = 1` and calm. This replaces the idle ramp. In quiet, and on I2S failure, the
+  breath decays to 0 (time constant 1 s), so the show settles to steady warm white within a few
+  seconds. It is not reset abruptly, so there is no jump.
+- The draw loop reads `ShowStatus{level_dbfs, gate_open, calm, stopped, gate_opened_us,
+  gate_closed_us}` from a one-slot mailbox (`xQueueOverwrite`, length 1) that the audio task overwrites
+  every hop. The two edge times are the capture times of the gate's last reopen and close, kept by the
+  audio task. An overwrite cannot then hide an edge, and a beat captured just after a reopen counts as
+  after it. The mix uses these times, not the time the draw loop sees the change.
+- Before the first hop, and whenever capture is unavailable (I2S init failing, or no complete hop for
+  500 ms), the audio task publishes a safe status: level -120, gate closed (with `gate_closed_us` = the
+  time capture stopped), calm, not stopped. The show then settles to warm white.
 
 ### Tasks, timing, memory
 
@@ -404,7 +437,8 @@ All against the golden fixture unless noted; tolerances absorb float32 vs float6
    listed under Discontinuities. Stop gate:
    - the clip cut to -50 dBFS noise is stopped within 110 hops of the cut, with no event after it;
    - a 300 ms break at -70 dBFS inside the clip is not stopped;
-   - a 1.5 s break at -70 dBFS is stopped, then released within 2 hops of the music's return, with
+   - a 1.5 s break at -70 dBFS is stopped, then released within 25 hops of the music's return (the
+     100 ms energy window has to refill), with
      `calm` unchanged;
    - a stop longer than 2 s sets `calm`.
 10. On the board (manual, recorded in the plan's checklist): build and flash, boot report within the
@@ -412,11 +446,24 @@ All against the golden fixture unless noted; tolerances absorb float32 vs float6
     music including the WiFi, Sinric and Alexa disturbances, beats visibly in time from 2-3 m away,
     Alexa on/off and dimming still work, I2S unplugged at boot gives the idle show and a serial error,
     talking near the tree gives the calm show, and stopping the music fades the show within ~1.5 s.
-11. Confidence (host, CI): the C++ vs the twin, per hop, on the golden clip and the stop-gate inputs of
-    test 9. The twin is fed the C++'s own activations, reported beats and hop energies. calm, stopped,
-    ended and emitted must be identical; contrast, periodicity and strength within 1e-4.
-12. Calm and stop accuracy (not CI, with test 8): with the C++ on the spike's clips, the calm fraction
-    after 8 s is within 0.10 of the portal's figures:
+11. Confidence (host, CI), two parts:
+    - Portal pinning: the fixture stores a per-hop trace from the reference portal's `Session` (commit
+      5a3e098) on the golden clip followed by 4 s of -50 dBFS noise (seed 1), then the clip's first 3 s,
+      and on the clip with a 1.5 s, -70 dBFS break at 5 s. Inputs: `act`, reported beat, and hop mean
+      square. Outputs: calm, stopped, ended, emitted, contrast, periodicity and strength. The twin, fed
+      the portal's inputs, reproduces the flags exactly, and the values within 1e-6.
+    - C++ vs twin: per hop, on the same inputs. The twin is fed the C++'s own activations, reported
+      beats and hop energies. calm, stopped, ended and emitted must be identical; contrast,
+      periodicity and strength within 1e-4.
+    - Gaps: a short gap 2 frames after a beat, and a full reset while stopped, give the reset states
+      listed under "Gaps and resets".
+
+    The calm show's formulas are explicit, so test 6 adds hand-computed values for them (WARM in
+    silence, band phase, mix rates) instead of a portal trace.
+12. Calm and stop accuracy (not CI, with test 8): with the C++ on the spike's clips (`beatlab.load(clip,
+    44100)`, whole clip, fresh tracker, board defaults), the calm fraction after 8 s is within 0.10 of
+    the portal's figures. The calm fraction is the share of hops whose `calm` flag is set, not the
+    rendered mix:
 
     | Clip | Portal calm fraction |
     |---|---|
@@ -429,8 +476,8 @@ All against the golden fixture unless noted; tolerances absorb float32 vs float6
     | nutcracker_talk | 0.60 |
     | talk | 1.00 |
 
-    A song cut at 15 s to -50 dBFS noise is stopped within 1.2 s; no stop on any song before its last
-    3 s.
+    choice, vibeace and nutcracker, each cut at 15 s and followed by 6 s of `N(0, 1) x 10^(-50/20)` noise
+    (seed 0), are stopped within 1.2 s of the cut. No song stops before its last 3 s.
 
 ## Left to the builder
 
@@ -481,3 +528,15 @@ All against the golden fixture unless noted; tolerances absorb float32 vs float6
   calibrated bulbs; flash pass mark 85 % (the 70 % mark left ~115 KB, below the estimate).
 - Amendment 2026-12-05 (owner request after the live portal): beat confidence, stop gate and calm show
   (section above), tests 6, 9, 10 amended and 11, 12 added. Codex review of the amendment below.
+- Codex review of the amendment, 2026-12-05. Applied:
+  - a reset policy for every new field on short gaps and full resets, with tests;
+  - the release bound set to 25 hops (the 100 ms window has to refill); 2 hops was wrong;
+  - the reference pinned to the portal at 5a3e098 (1 s hold);
+  - the per-hop schedule stated, and the data-flow diagram corrected;
+  - a safe status before the first hop and on capture failure, and a breath that decays rather than
+    being assumed 0;
+  - capture-time gate edges in the mailbox;
+  - a portal trace pinning the twin, and test 12 inputs defined.
+
+  Rejected in part: a portal trace for the calm colours. Their formulas are explicit and are tested
+  with hand-computed values.
