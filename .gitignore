@@ -14,3 +14,4 @@ build/
 .worktrees/
 .pio/
 .superpowers/
+Arduino/music_portal/portal_page.h

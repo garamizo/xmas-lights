@@ -1,8 +1,11 @@
 """music_portal: the host-compiled stream assembler (`Arduino/music_portal/stream_hops.h`) through
 `tests/portal_host.cpp` (modes and file formats are listed there)."""
+import gzip
 import json
+import re
 import shutil
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 from types import SimpleNamespace
@@ -374,3 +377,17 @@ def test_consume_counters_cumulative_across_sessions(portal_host, fix):
     out = _consume(portal_host, q, script)
     assert out[100, 3] == 1 and out[105, 3] == 1
     assert out[106, 1] == 1 and (out[106:, 3] == 1).all() and (out[:, 4] == 0).all()
+
+
+def test_gen_page_roundtrip(tmp_path):
+    html = ROOT / "Arduino" / "music_portal" / "portal.html"
+    out = tmp_path / "portal_page.h"
+    gen = [sys.executable, str(ROOT / "Arduino" / "music_portal" / "gen_page.py"), str(html)]
+    subprocess.run(gen + [str(out)], check=True)
+    data = bytes(int(b, 16) for b in re.findall(r"0x([0-9a-f]{2})", out.read_text()))
+    assert gzip.decompress(data) == html.read_bytes()
+    assert f"kPortalPageGzLen = {len(data)};" in out.read_text()
+    # deterministic: a second run is byte-identical
+    again = tmp_path / "again.h"
+    subprocess.run(gen + [str(again)], check=True)
+    assert again.read_bytes() == out.read_bytes()
