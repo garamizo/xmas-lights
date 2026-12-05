@@ -2,15 +2,17 @@
 <html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Tree, live from your microphone</title>
 <style>
-:root{--w:min(96vw,calc(44vh*0.75))}
-body{background:#0b0d14;color:#ddd;font:14px system-ui;margin:0;display:flex;flex-direction:column;align-items:center}
+:root{--w:min(96vw,520px)}
+body{background:#0b0d14;color:#ddd;font:14px system-ui;margin:0;display:flex;flex-direction:column;align-items:center;height:100vh;height:100dvh}
+body>*{flex:none}
+#treebox{flex:1 1 0;min-height:120px;width:100%;display:flex;justify-content:center;align-items:center;overflow:hidden}
 .bar{display:flex;gap:10px;flex-wrap:wrap;align-items:center;justify-content:center;padding:6px 8px 2px}
 button,select{background:#1c2030;color:#eee;border:1px solid #444;border-radius:6px;padding:4px 10px;font:inherit;cursor:pointer}
 button.on{background:#5a1d1d;border-color:#a33}
 #stats{color:#9c9;font:11px ui-monospace,monospace;min-height:14px;text-align:center;padding:1px 8px}
 #meter{width:var(--w);height:6px;background:#1a1a22;border-radius:3px;overflow:hidden;margin:3px 0}
 #lvl{height:100%;width:0;background:#3c9;transition:width .05s}
-#c{width:min(67vw,calc(44vh*0.75));height:auto}
+#c{height:100%;width:auto;max-width:96vw;object-fit:contain}
 #strip,#spec,#trace{width:var(--w);height:auto}
 #conf{width:var(--w);display:grid;grid-template-columns:auto 1fr auto;gap:1px 8px;align-items:center;font-size:11px;color:#aaa;margin:1px 0 3px}
 #conf .b{height:7px;background:#1a1a22;border-radius:5px;position:relative;overflow:hidden}
@@ -32,7 +34,7 @@ details{color:#888;max-width:720px;font-size:12px;padding:4px 10px 10px}summary{
   <span>beat strength</span><div class="b"><div class="f" id="sf"></div></div><span id="sv">-</span>
   <span>mode</span><span id="hold" style="color:#888"></span><span id="mode">-</span>
 </div>
-<canvas id="c" width="600" height="800"></canvas>
+<div id="treebox"><canvas id="c" width="600" height="800"></canvas></div>
 <canvas id="strip" width="600" height="30"></canvas>
 <div class="lab">Microphone spectrum (in the browser, before the server): 30 Hz - 16 kHz, log scale</div>
 <canvas id="spec" width="600" height="80"></canvas>
