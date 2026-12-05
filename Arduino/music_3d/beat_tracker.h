@@ -102,6 +102,7 @@ class DownbeatVote {
   // corrupts are cleared (bass history and the bass window in progress, the chroma segment in progress).
   void on_gap();
   int beats() const { return beats_; }
+  int meter() const { return meter_; }
 
  private:
   static constexpr int kPc = 12;

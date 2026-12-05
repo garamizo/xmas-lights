@@ -1088,3 +1088,6 @@ def test_core_has_no_board_includes():
     for name in ("beat_tracker.h", "beat_tracker.cpp", "fft.h", "wave.h", "sample_clock.h", "model_data.h"):
         hits = [ln for ln in (fw / name).read_text().splitlines() if bad.search(ln)]
         assert not hits, (name, hits)
+    for name in ("stream_hops.h", "portal_core.h", "portal_core.cpp"):
+        hits = [ln for ln in (ROOT / "Arduino" / "music_portal" / name).read_text().splitlines() if bad.search(ln)]
+        assert not hits, (name, hits)

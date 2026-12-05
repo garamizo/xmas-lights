@@ -1,7 +1,9 @@
 """music_portal: the host-compiled stream assembler (`Arduino/music_portal/stream_hops.h`) through
 `tests/portal_host.cpp` (modes and file formats are listed there)."""
+import json
 import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -28,7 +30,8 @@ def portal_host(tmp_path_factory):
     exe = tmp_path_factory.mktemp("portal_host") / "portal_host"
     subprocess.run(["c++", "-std=c++17", "-O2", "-Wall", "-Wextra",
                     "-I", str(ROOT / "Arduino" / "music_3d"), "-I", str(ROOT / "Arduino" / "music_portal"),
-                    str(ROOT / "tests" / "portal_host.cpp"), str(ROOT / "Arduino" / "music_3d" / "beat_tracker.cpp"),
+                    str(ROOT / "tests" / "portal_host.cpp"), str(ROOT / "Arduino" / "music_portal" / "portal_core.cpp"),
+                    str(ROOT / "Arduino" / "music_3d" / "beat_tracker.cpp"),
                     "-o", str(exe)], check=True)
     return exe
 
@@ -245,3 +248,109 @@ def test_frames_give_the_same_beats_as_hops(host, portal_host, fix):
     for seed in (1, 2, 3):
         got = music.run_host(portal_host, "track", x, cols=3, seed=seed, max=2048)
         assert np.array_equal(got, ref)
+
+
+def _consume(exe, audio, script):
+    """script: ("live", gen) | ("hop", gen, lost) | ("seek", hop_index). Rows per hop: processed, new_session,
+    emitted, discontinuities, full_resets, frame, downbeat, period_s, meter (see portal_host.cpp)."""
+    recs = []
+    for r in script:
+        recs.append((1, r[1], 0) if r[0] == "live" else (2, r[1], r[2]) if r[0] == "hop" else (3, r[1], 0))
+    data = np.concatenate([[len(audio)], audio, np.array(recs, np.float32).ravel()])
+    out = music.run_host(exe, "consume", data, cols=9)
+    return out
+
+
+def _quantised(fix):
+    x = music.synth_clip(int(fix["seed"]))
+    x = x[: len(x) // 441 * 441]
+    return np.clip(np.round(x * 32768), -32768, 32767).astype(np.float32) / 32768
+
+
+@needs_cxx
+def test_consume_matches_track(host, portal_host, fix):
+    x = music.synth_clip(int(fix["seed"]))
+    x = x[: len(x) // 441 * 441]
+    ref = music.run_host(portal_host, "track", x, cols=3, seed=1, max=2048)
+    q = _quantised(fix)
+    nh = len(q) // 441
+    out = _consume(portal_host, q, [("live", 1)] + [("hop", 1, 0)] * nh)
+    assert out[:, 0].all()
+    assert out[0, 1] == 1 and not out[1:, 1].any()
+    got = out[out[:, 2] == 1][:, 5:8]
+    assert len(ref) > 10 and np.array_equal(got, ref)
+
+
+@needs_cxx
+def test_consume_new_generation_fences_old_hops(portal_host, fix):
+    q = _quantised(fix)
+    nh = len(q) // 441
+    n1 = 800  # the first 8 s as generation 1
+    script = [("live", 1)] + [("hop", 1, 0)] * n1 + [("live", 2)] + [("hop", 1, 0)] * 5
+    script += [("seek", 0)] + [("hop", 2, 0)] * nh
+    out = _consume(portal_host, q, script)
+    hops = out  # one row per ("hop") record
+    assert len(hops) == n1 + 5 + nh
+    stale = hops[n1:n1 + 5]
+    assert not stale[:, 0].any() and not stale[:, 1].any() and not stale[:, 2].any()
+    g2 = hops[n1 + 5:]
+    assert g2[0, 1] == 1 and g2[0, 0] == 1 and not g2[1:, 1].any()
+    # a freshly constructed tracker on the same audio
+    fresh = _consume(portal_host, q, [("live", 7)] + [("hop", 7, 0)] * nh)
+    want = fresh[fresh[:, 2] == 1][:, 5:8]
+    got = g2[g2[:, 2] == 1][:, 5:8]
+    assert len(want) > 10 and np.array_equal(got, want)
+
+
+@needs_cxx
+def test_consume_loss_gives_short_discontinuity(portal_host, fix):
+    q = _quantised(fix)
+    script = [("live", 1)] + [("hop", 1, 0)] * 300 + [("hop", 1, 882)] + [("hop", 1, 0)] * 10
+    out = _consume(portal_host, q, script)
+    assert out[299, 3] == 0 and out[300, 3] == 1
+    assert out[:, 4].max() == 0 and out[-1, 3] == 1
+
+
+def _json(exe, **kw):
+    with tempfile.TemporaryDirectory() as d:
+        fi, fo = Path(d) / "in.f32", Path(d) / "out.txt"
+        fi.write_bytes(b"")
+        subprocess.run([str(exe), "json", str(fi), str(fo)] + [f"{k}={v}" for k, v in kw.items()], check=True)
+        n, text = fo.read_text().split("\n", 1)
+    return int(n), text
+
+
+@needs_cxx
+def test_stats_json_roundtrip(portal_host):
+    n, text = _json(portal_host)
+    assert n == len(text) > 0
+    j = json.loads(text)
+    assert list(j) == ["gen", "processed", "level", "gain", "gate", "calm", "stopped", "ended", "contrast",
+                       "periodicity", "strength", "meter", "discontinuities", "full_resets", "th", "acts",
+                       "events", "board"]
+    assert (j["gen"], j["processed"], j["level"], j["gain"]) == (3, 1234, -23.5, 6.0)
+    assert (j["gate"], j["calm"], j["stopped"], j["ended"]) == (True, False, True, False)
+    assert (j["contrast"], j["periodicity"], j["strength"], j["meter"]) == (0.4, 0.5, 0.75, 3)
+    assert (j["discontinuities"], j["full_resets"]) == (7, 2)
+    assert j["th"] == [0.30, 0.35, 8, 2]
+    assert j["acts"] == [[441, 0.125], [882, 0.5], [1323, 0.999]]
+    assert j["events"] == [{"pos": 882, "down": True, "period": 0.4688, "s": 0.8},
+                           {"pos": 1323, "down": False, "period": 0.4688, "s": 0.5}]
+    assert j["board"] == {
+        "hop_mean_ms": 1.5, "hop_max_ms": 4.25, "heap_free": 100000, "heap_min": 90000, "heap_largest": 60000,
+        "stack_free": 2000, "fps": 59.5, "draw_p99_ms": 3.5, "draw_max_ms": 6.0, "age_p95_ms": 12.5,
+        "overruns": 1, "queue_peak": 9, "stale_hops": 2, "sends_skipped": 3, "ring_overflow": 4,
+        "rssi": -61, "lateness_max_ms": 7.5, "uptime_s": 99}
+
+
+@needs_cxx
+def test_stats_json_too_small_buffer(portal_host):
+    n, text = _json(portal_host, cap=64)
+    assert n == 0 and text == ""
+
+
+@needs_cxx
+def test_meter_accessor(portal_host, fix):
+    q = _quantised(fix)
+    out = _consume(portal_host, q, [("live", 1)] + [("hop", 1, 0)] * (len(q) // 441))
+    assert out[-1, 8] == 4  # snapshot().meter after the 4/4 synth clip

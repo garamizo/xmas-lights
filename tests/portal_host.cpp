@@ -11,16 +11,30 @@
 //   track     in: float32 audio, whole hops only. Quantised to int16, fed through StreamAssembler in frames of
 //             random length 1..max (std::mt19937(seed)), arrival = the frame end's real time; each accepted
 //             hop -> BeatTracker::push_hop. out: rows (frame, downbeat, period_s) per event.
-//             options: seed=<int> max=<int>. Unknown keys and modes exit with code 2.
+//   consume   in: [n, audio[0..n) (float32, quantised to int16 here), records of 3 floats (kind, a, b)...].
+//             A cursor into the audio (in samples, starts at 0) feeds a HopConsumer (one BeatTracker, TrackerConfig()).
+//             kind 1: live_gen = a.  kind 2: the next hop of generation a: the cursor first skips b samples
+//             (the hop's `lost`), then the hop takes the next 441 samples; end_pos = cursor, t_end_us =
+//             end_pos * 1e6 / 44100, consume(hop, live_gen) (a record past the audio ends the run).
+//             kind 3: cursor = a * 441.
+//             out: per kind-2 record a row of 9 floats (processed, new_session, emitted, snapshot.discontinuities,
+//             snapshot.full_resets, frame, downbeat, period_s, snapshot.meter); frame/downbeat/period are 0
+//             unless emitted.
+//   json      in: ignored. out: text, not floats: the decimal length returned by stats_json, a newline, then the
+//             JSON of a fixed example (3 records, see test_stats_json_roundtrip). option cap=<int> (default 4096)
+//             is the buffer size.
+//   options: seed=<int> max=<int> cap=<int>. Unknown keys and modes exit with code 2.
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
+#include <chrono>
 #include <random>
 #include <vector>
 
 #include "beat_tracker.h"
+#include "portal_core.h"
 #include "stream_hops.h"
 
 static std::vector<float> read_f32(const char* path) {
@@ -42,6 +56,11 @@ static void put_t(std::vector<float>& out, int64_t t) {  // t = hi * 2^24 + lo, 
   out.push_back((float)(t & 0xFFFFFF));
 }
 
+static int64_t host_now_us() {
+  return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+}
+
 static void write_f32(const char* path, const std::vector<float>& v) {
   FILE* f = fopen(path, "wb");
   if (!f) { perror(path); exit(1); }
@@ -55,13 +74,14 @@ int main(int argc, char** argv) {
     return 2;
   }
   const char* mode = argv[1];
-  long seed = 1, max_len = 2048;
+  long seed = 1, max_len = 2048, cap = 4096;
   for (int i = 4; i < argc; i++) {
     const char* eq = strchr(argv[i], '=');
     const size_t n = eq ? (size_t)(eq - argv[i]) : 0;
     const char* v = eq ? eq + 1 : "";
     if (n == 4 && !strncmp(argv[i], "seed", n)) seed = atol(v);
     else if (n == 3 && !strncmp(argv[i], "max", n)) max_len = atol(v);
+    else if (n == 3 && !strncmp(argv[i], "cap", n)) cap = atol(v);
     else { fprintf(stderr, "unknown option %s\n", argv[i]); return 2; }
   }
   if (max_len < 1 || max_len > portal::kMaxFrameSamples) { fprintf(stderr, "max out of range\n"); return 2; }
@@ -128,6 +148,65 @@ int main(int argc, char** argv) {
       if (as.push((uint32_t)at, q.data() + at, n, arrival, sink) != portal::Push::kOk) return 1;
       at += (size_t)n;
     }
+  } else if (!strcmp(mode, "consume")) {
+    if (in.empty() || (size_t)in[0] + 1 > in.size()) { fprintf(stderr, "bad consume input\n"); return 2; }
+    const size_t n = (size_t)in[0];
+    std::vector<int16_t> q(n);
+    for (size_t i = 0; i < n; i++) {
+      float v = nearbyintf(in[1 + i] * 32768.f);
+      q[i] = (int16_t)(v < -32768.f ? -32768.f : v > 32767.f ? 32767.f : v);
+    }
+    music::BeatTracker* trk = new music::BeatTracker(music::TrackerConfig());
+    portal::HopConsumer hc(trk, music::TrackerConfig(), host_now_us);
+    uint32_t live = 0;
+    size_t cur = 0;
+    for (size_t i = 1 + n; i + 3 <= in.size(); i += 3) {
+      const int kind = (int)in[i];
+      const uint32_t a = (uint32_t)in[i + 1], b = (uint32_t)in[i + 2];
+      if (kind == 1) live = a;
+      else if (kind == 3) cur = (size_t)a * portal::kHop;
+      else if (kind == 2) {
+        cur += b;
+        if (cur + portal::kHop > n) break;
+        static portal::Hop h;
+        memcpy(h.x, q.data() + cur, sizeof(h.x));
+        cur += portal::kHop;
+        h.gen = a;
+        h.lost = b;
+        h.end_pos = (uint32_t)cur;
+        h.t_end_us = (int64_t)cur * 1000000 / portal::kRate;
+        h.arrival_us = h.t_end_us;
+        const portal::Consumed c = hc.consume(h, live);
+        const portal::Snapshot s = hc.snapshot();
+        const float row[9] = {c.processed ? 1.f : 0.f, c.new_session ? 1.f : 0.f, c.emitted ? 1.f : 0.f,
+                              (float)s.discontinuities, (float)s.full_resets,
+                              c.emitted ? (float)c.ev.frame : 0.f, c.emitted && c.ev.downbeat ? 1.f : 0.f,
+                              c.emitted ? c.ev.period_s : 0.f, (float)s.meter};
+        out.insert(out.end(), row, row + 9);
+      } else { fprintf(stderr, "bad record kind\n"); return 2; }
+    }
+    delete trk;
+  } else if (!strcmp(mode, "json")) {
+    portal::Snapshot s = {};
+    s.gen = 3; s.processed = 1234; s.level_dbfs = -23.5f; s.gain_db = 6.f;
+    s.gate = true; s.calm = false; s.stopped = true; s.ended = false;
+    s.contrast = 0.4f; s.periodicity = 0.5f; s.strength = 0.75f; s.meter = 3;
+    s.discontinuities = 7; s.full_resets = 2;
+    const portal::Record r[3] = {{3, 441, 0.125f, false, false, 0.f, 0.f},
+                                 {3, 882, 0.5f, true, true, 0.46875f, 0.8f},
+                                 {3, 1323, 0.999f, true, false, 0.46875f, 0.5f}};
+    portal::BoardStats b = {};
+    b.hop_mean_ms = 1.5f; b.hop_max_ms = 4.25f; b.heap_free = 100000; b.heap_min = 90000;
+    b.heap_largest = 60000; b.stack_free = 2000; b.fps = 59.5f; b.draw_p99_ms = 3.5f; b.draw_max_ms = 6.f;
+    b.age_p95_ms = 12.5f; b.overruns = 1; b.queue_peak = 9; b.stale_hops = 2; b.sends_skipped = 3;
+    b.ring_overflow = 4; b.rssi = -61; b.lateness_max_ms = 7.5f; b.uptime_s = 99;
+    std::vector<char> buf((size_t)cap);
+    const size_t len = portal::stats_json(buf.data(), buf.size(), s, r, 3, b);
+    FILE* f = fopen(argv[3], "wb");
+    if (!f) { perror(argv[3]); return 1; }
+    fprintf(f, "%zu\n%s", len, buf.data());
+    fclose(f);
+    return 0;
   } else {
     fprintf(stderr, "unknown mode %s\n", mode);
     return 2;
