@@ -275,7 +275,8 @@ network's activation per frame, kept for the last 600 frames.
 - Order per hop, which the twin follows exactly:
   1. Update `ref` unless stopped for at most 200 hops.
   2. `below` = count of consecutive hops with `fast < ref - 18`.
-  3. If not stopped, `below > 10` and `ref > -60`: stopped, and remember this hop.
+  3. If not stopped, `below > 100` (the sound has stayed down for 1 s, so breaks inside a song do not
+     count; the owner's choice) and `ref > -60`: stopped, and remember this hop.
   4. Else, if stopped and `fast > ref - 6`: released. The music is back, and the show returns without
      waiting for confidence.
   5. `ended` = stopped for more than 200 hops (2 s). Then `calm` = true and the sure count resets.
@@ -284,10 +285,12 @@ network's activation per frame, kept for the last 600 frames.
 - `TrackerConfig.stop_gate` is on by default. It is off in conformance tests 1-5, so their beats are
   unchanged.
 - In the spike:
-  - A cut to room noise (-50 dBFS) or to speech 12 dB down is caught within 0.15 s.
-  - Four of the five songs trigger it only at their real endings.
-  - "Choice" has 0.2-0.5 s breaks 30 dB deep, and they trigger it. Dimming in those breaks is what the
-    owner asked for.
+  - A cut to room noise (-50 dBFS) is caught 1.05 s after the cut.
+  - All five songs trigger it only at their real endings; "Choice"'s 0.2-0.5 s breaks, 30 dB deep, do
+    not.
+  - A cut to speech 12 dB down does not trigger it: voices keep the sound up within any 1 s. The beat
+    confidence handles it instead: bursts are faint (strength < 0.3) within 2-4 s, and the show is
+    calm after 6.5-9 s.
 
 **Calm show and the mix** (`wave.h`). Bar colour, `z_n` and WARM are as in the wave section above.
 
@@ -399,15 +402,16 @@ All against the golden fixture unless noted; tolerances absorb float32 vs float6
    step of +20 dB and -20 dB settles within the stated time constants and stays within -20..+40 dB;
    a signal below the gate yields no beats; a simulated 50 ms and a 2 s gap reset exactly the state
    listed under Discontinuities. Stop gate:
-   - the clip cut to -50 dBFS noise is stopped within 20 hops of the cut, with no event after it;
-   - a 300 ms break at -70 dBFS inside the clip is stopped, then released within 2 hops of the
-     music's return, with `calm` unchanged;
+   - the clip cut to -50 dBFS noise is stopped within 110 hops of the cut, with no event after it;
+   - a 300 ms break at -70 dBFS inside the clip is not stopped;
+   - a 1.5 s break at -70 dBFS is stopped, then released within 2 hops of the music's return, with
+     `calm` unchanged;
    - a stop longer than 2 s sets `calm`.
 10. On the board (manual, recorded in the plan's checklist): build and flash, boot report within the
     RAM/flash pass marks, `MUSIC_DEBUG` within the CPU, draw and event-age pass marks for 10 minutes of
     music including the WiFi, Sinric and Alexa disturbances, beats visibly in time from 2-3 m away,
     Alexa on/off and dimming still work, I2S unplugged at boot gives the idle show and a serial error,
-    talking near the tree gives the calm show, and stopping the music fades the show within ~0.5 s.
+    talking near the tree gives the calm show, and stopping the music fades the show within ~1.5 s.
 11. Confidence (host, CI): the C++ vs the twin, per hop, on the golden clip and the stop-gate inputs of
     test 9. The twin is fed the C++'s own activations, reported beats and hop energies. calm, stopped,
     ended and emitted must be identical; contrast, periodicity and strength within 1e-4.
@@ -425,7 +429,8 @@ All against the golden fixture unless noted; tolerances absorb float32 vs float6
     | nutcracker_talk | 0.60 |
     | talk | 1.00 |
 
-    A song cut at 15 s to -50 dBFS noise, and to speech 12 dB down, is stopped within 0.2 s.
+    A song cut at 15 s to -50 dBFS noise is stopped within 1.2 s; no stop on any song before its last
+    3 s.
 
 ## Left to the builder
 
