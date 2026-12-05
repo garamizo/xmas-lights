@@ -34,8 +34,8 @@ chose it. Use is non-commercial, so madmom's CC BY-NC-SA models may be used and 
 ## Non-goals
 
 - Switching between patterns and music by Alexa, or automatically (a music-or-speech detector).
-  The firmware is music-only. It reacts to loud speech too (the spike's speech-only clip: ~60
-  beats/min); accepted for v1.
+  The firmware is music-only. Speech and other unsure beats get the calm show through the beat
+  confidence (below), not a classifier.
 - Off-beats, left/right flashes, other styles (tick-tock, fireworks, pulse, sweep): spike only.
 - The hand-made BTrack-like tracker as a firmware fallback.
 - Predictive firing to cancel latency (see Latency).
@@ -97,11 +97,12 @@ I2S DMA (44.1 kHz, 32-bit slots, left) --> audio task (core 0) -----------------
   -> Hann 2048 -> real FFT -> |X| (1024 bins) -> log filterbank (81 bands) -> log10(1 + x)    |
   -> positive diff vs previous frame -> 162 features -> LSTM x3 (25) -> sigmoid activation    |
   -> online DBN forward step (5617 states) -> beat? (min-interval rule) -> silence gate        |
-  -> downbeat vote (bass onset + chroma change)                                               |
+  -> downbeat vote (bass onset + chroma change) -> beat confidence, stop gate (calm, stopped)   |
   -> BeatEvent{t_us, downbeat, strength, period_s} into a single-producer queue -------------+
                                                                                               v
+  + every hop: {level, gate, calm, stopped} into a one-slot mailbox -------------------------+
 draw loop (core 1, Arduino loop): pop events -> keep last few beats, bar count, last downbeat
-  -> wave colours for 450 bulbs at now -> leds[] -> FastLED.show()  (~50-60 frames/s)
+  -> wave colours mixed with the calm show for 450 bulbs at now -> leds[] -> FastLED.show()  (~50-60 frames/s)
 alexa.h: Sinric Pro task on core 0 (priority 1), sets FastLED brightness only (as today)
 ```
 
@@ -180,9 +181,10 @@ alexa.h: Sinric Pro task on core 0 (priority 1), sets FastLED brightness only (a
   probe with strong activations every 50 frames reports 0.50, 1.00, 1.50 s). Tempo = 60 / (this beat -
   previous reported beat). The board stamps each beat with its frame's capture time (above).
 - Silence gate (not madmom): a reported beat is dropped while the level meter is below
-  `SILENCE_DBFS` (default -60, `-DSILENCE_DBFS=`). The DBN keeps running so it stays locked.
-- Beat strength is 1 for every beat in v1: the owner judged the show in the player with madmom lite's
-  beats, which carried no strength (the spike's `_ev` fills ones), so every burst had the full radius.
+  `SILENCE_DBFS` (default -60, `-DSILENCE_DBFS=`) or the stop gate (below) is closed. The DBN keeps
+  running so it stays locked.
+- Beat strength comes from the beat confidence (section "Beat confidence, stop gate and calm show").
+  It replaces v1's strength 1, at the owner's request after the live portal.
 
 ### Downbeat (a revised, causal version of the spike's vote)
 
@@ -230,11 +232,87 @@ Exactly the spike's `colors(..., "wave")` (`beatlab.py`), on bulb positions from
   v1; tune on the tree.
 - Event times on the board are the frame's capture time in `esp_timer` microseconds; the draw loop
   renders at `now`, so latency = capture-to-detection (below) + draw.
-- Idle show (owner's choice): steady warm white on every bulb. `idle` in 0..1 blends the colours:
-  `out = (1 - idle) * wave + idle * WARM`, `WARM` = RGB (1.0, 0.62, 0.25) x 0.6 (tune on the tree).
-  `idle` ramps up to 1 over 1.5 s once the gate has been closed for 3 s with no beat, and back to 0
-  over 0.3 s at the first beat after the gate reopens. Boot starts idle (1). The same idle show runs
-  while the I2S init keeps failing. Brightness from Alexa applies as for the wave.
+- Idle show (owner's choice): steady warm white, `WARM` = RGB (1.0, 0.62, 0.25) x 0.6 (tune on the
+  tree). It is the calm show in silence. The calm show, the strength scaling and the mix that replaces
+  v1's idle ramp are in the next section. The same show runs while the I2S init keeps failing.
+  Brightness from Alexa applies as for the wave.
+
+### Beat confidence, stop gate and calm show (owner request, 2026-12-05, after the live portal)
+
+The owner tried the show live in the spike's portal (`spikes/music_beat/live_server.py` and `live.html`,
+commits 8350b52..9ae8d64) and asked for three things: stop blinking when the beat confidence or the
+volume is low and show a calmer pattern instead; burst unsure beats more faintly, so the change is
+gradual; and fade out quickly when the music suddenly stops. The definitions below are the portal's
+(`Session._hop`, `Session._confidence`, `idleStep`, `calmColor`, `colors`), which the owner approved;
+the Python twin restates them. Confidence and the stop gate live in the host-compilable `BeatTracker`,
+the calm show in `wave.h`, so all of it is tested on the host.
+
+**Beat confidence.** It is computed for every beat the DBN reports, gated or not. `act` is the
+network's activation per frame, kept for the last 600 frames.
+
+- Scoring time: a beat at frame f whose previous reported beat is at f0 is scored at frame f + 3. On
+  music the activation peak lands 0-3 frames after the fired beat. A beat with no previous beat, or
+  with fewer than 20 frames of history, is not scored.
+- `contrast = max(act[f-3 .. f+3]) - median(act over frames f0+4 .. f-4)`. If that range is empty, the
+  contrast is 0.
+- `periodicity` = the normalised autocorrelation, at lag `L = f - f0`, of the last 500 frames of `act`
+  up to the scoring frame, with the mean removed:
+  `sum(w[L:] * w[:-L]) / (sqrt(sum(w[L:]^2) * sum(w[:-L]^2)) + 1e-9)`. It is 0 unless `L > 10` and the
+  window holds more than `L + 50` frames.
+- C and R are moving averages over scored beats, `x = 0.75 x + 0.25 new`, starting at 0.
+- Beat strength: `s = clip(max((C - 0.15) / 0.40, (R - 0.10) / 0.50), 0, 1)`. An event carries the `s`
+  current when it is emitted, which comes from the beats scored before it.
+- A scored beat is unsure when `C < 0.30` and `R < 0.35`. `calm` starts true. It becomes true after 8
+  unsure scored beats in a row, and false after 2 sure ones in a row. It also becomes true, and the
+  sure count resets, when no beat has been reported for 4 s.
+- `calm` never drops events; it only drives the show.
+
+**Stop gate.** It runs per hop, on the same high-passed, pre-gain hop energy as the level meter.
+
+- `fast` = 10 log10 of the mean of the last 10 hops' mean squares (100 ms), with a floor of 1e-12.
+- `ref` = a peak hold of `fast` that decays 3 dB/s: `ref = max(fast, ref - 0.03)` per hop. It is frozen
+  during a stop until the stop has lasted 2 s.
+- Order per hop, which the twin follows exactly:
+  1. Update `ref` unless stopped for at most 200 hops.
+  2. `below` = count of consecutive hops with `fast < ref - 18`.
+  3. If not stopped, `below > 10` and `ref > -60`: stopped, and remember this hop.
+  4. Else, if stopped and `fast > ref - 6`: released. The music is back, and the show returns without
+     waiting for confidence.
+  5. `ended` = stopped for more than 200 hops (2 s). Then `calm` = true and the sure count resets.
+- Events are not emitted while stopped, as with the silence gate. Beats are not scored while stopped
+  and not ended, so a break in the music does not lower the confidence.
+- `TrackerConfig.stop_gate` is on by default. It is off in conformance tests 1-5, so their beats are
+  unchanged.
+- In the spike:
+  - A cut to room noise (-50 dBFS) or to speech 12 dB down is caught within 0.15 s.
+  - Four of the five songs trigger it only at their real endings.
+  - "Choice" has 0.2-0.5 s breaks 30 dB deep, and they trigger it. Dimming in those breaks is what the
+    owner asked for.
+
+**Calm show and the mix** (`wave.h`). Bar colour, `z_n` and WARM are as in the wave section above.
+
+- Bursts and band scale with strength:
+  - a burst's radius is multiplied by `(0.6 + 0.4 s)`, as before;
+  - both of a burst's brightness terms are multiplied by `(0.12 + 0.88 s)`;
+  - the downbeat band's fade is multiplied by `(0.15 + 0.85 s_d)`, where `s_d` is the last downbeat's
+    strength.
+- Calm colour per bulb:
+  - `band = max(0, sin(2 pi (0.8 z_n - t / 8)))^3`, with `t / 8` taken modulo 1 from integer
+    microseconds since boot, so long uptimes keep precision;
+  - `calm = min(1, (1 + 0.25 b) WARM + 0.35 band b bar_colour)`.
+- Breath `b`: `loud = gate_open ? clip((level_dbfs + 50) / 30, 0, 1) : 0`, then per draw frame
+  `b += (loud - b) min(1, dt / 1 s)`. In silence `b` is 0 and the calm show is exactly WARM, the owner's
+  steady warm white.
+- Mix: `out = (1 - m) wave + m calm`. Per draw frame, `m` follows the first matching rule, then is
+  clamped to 0..1:
+  1. Stopped: `m += dt / 0.25`.
+  2. Quiet (the gate has been closed for at least 3 s with no beat since) or calm: `m += dt / 1.5`.
+  3. The last beat came after the gate last reopened: `m -= dt / 0.3`.
+
+  Boot starts at `m = 1` and calm. This replaces the idle ramp. Quiet and I2S failure still give steady
+  warm white, because `b` is 0.
+- The draw loop reads `{level_dbfs, gate_open, calm, stopped}` from a one-slot mailbox
+  (`xQueueOverwrite`, length 1) that the audio task overwrites every hop.
 
 ### Tasks, timing, memory
 
@@ -270,7 +348,7 @@ A later version may fire early from the DBN's tempo (non-goal now).
 ### Files
 
 - `Arduino/music_3d/`: `platformio.ini` (`src_dir = .`, `min_spiffs.csv`, the pinned libraries),
-  `music_3d.ino` (setup, draw loop), `wave.h` (the wave colours, host-compilable),
+  `music_3d.ino` (setup, draw loop), `wave.h` (the wave colours, calm show and mix, host-compilable),
   `beat_tracker.h/.cpp` (level meter, gate, AGC, front end, network, DBN, downbeat, discontinuity
   resets; no Arduino or FreeRTOS includes, so the host can compile it), `audio_task.h/.cpp` (I2S,
   sample clock, queue; board only), `model_data.h` (generated: weights, scales, filterbank, DBN tables,
@@ -278,7 +356,8 @@ A later version may fire early from the DBN's tempo (non-goal now).
   Includes `../patterns_3d/coordinates.h` and `../common/alexa.h`.
 - `src/xmas_lights/music.py`: the Python twin and exporter. `export_header(path)` writes
   `model_data.h` from madmom; `golden(path)` writes the test fixture; `downbeat_vote` and
-  `wave_colors` twins matching the C++ definitions above. Imports madmom lazily (only the exporter
+  `wave_colors` twins matching the C++ definitions above, plus the confidence/stop-gate and calm-show
+  twins. Imports madmom lazily (only the exporter
   and `golden` need it). CLI: `xmas-music-export [--header PATH] [--golden PATH]`.
 - `tests/data/music_golden.npz` (committed, small): a deterministic synthetic 12 s clip (generated
   from a seed by `music.py`: kick/snare/hat pattern at 128 bpm in 4/4 with a bass line and chord
@@ -306,7 +385,9 @@ All against the golden fixture unless noted; tolerances absorb float32 vs float6
    or at most one frame off for at most 2 % of beats (argmax ties in float32).
 4. End to end: audio in -> beat frames out, same rule as 3.
 5. Downbeat: C++ vote vs `music.downbeat_vote` on the golden beats: identical flags.
-6. Wave and idle: C++ colours vs `music.wave_colors` (including the idle blend across the silent tail) at the fixture's instants: max abs error < 1e-3 (0..1).
+6. Wave and calm show: C++ colours vs the twin (`music.wave_colors` plus the calm show and the mix,
+   including strengths, calm, the stop fade, breath and the silent tail) at the fixture's instants: max
+   abs error < 1e-3 (0..1).
 7. Header and fixture (ordinary CI, no madmom): `model_data.h` parses back to the tensors stored in the
    fixture, and the model hash and madmom commit it records match the fixture's. Regeneration from
    madmom (byte-for-byte equal header and fixture) is a separate test, skipped unless madmom at the
@@ -317,11 +398,34 @@ All against the golden fixture unless noted; tolerances absorb float32 vs float6
 9. Level and recovery (host, CI): the gate, AGC and discontinuity resets on deterministic input: a
    step of +20 dB and -20 dB settles within the stated time constants and stays within -20..+40 dB;
    a signal below the gate yields no beats; a simulated 50 ms and a 2 s gap reset exactly the state
-   listed under Discontinuities.
+   listed under Discontinuities. Stop gate:
+   - the clip cut to -50 dBFS noise is stopped within 20 hops of the cut, with no event after it;
+   - a 300 ms break at -70 dBFS inside the clip is stopped, then released within 2 hops of the
+     music's return, with `calm` unchanged;
+   - a stop longer than 2 s sets `calm`.
 10. On the board (manual, recorded in the plan's checklist): build and flash, boot report within the
     RAM/flash pass marks, `MUSIC_DEBUG` within the CPU, draw and event-age pass marks for 10 minutes of
     music including the WiFi, Sinric and Alexa disturbances, beats visibly in time from 2-3 m away,
-    Alexa on/off and dimming still work, I2S unplugged at boot gives the idle show and a serial error.
+    Alexa on/off and dimming still work, I2S unplugged at boot gives the idle show and a serial error,
+    talking near the tree gives the calm show, and stopping the music fades the show within ~0.5 s.
+11. Confidence (host, CI): the C++ vs the twin, per hop, on the golden clip and the stop-gate inputs of
+    test 9. The twin is fed the C++'s own activations, reported beats and hop energies. calm, stopped,
+    ended and emitted must be identical; contrast, periodicity and strength within 1e-4.
+12. Calm and stop accuracy (not CI, with test 8): with the C++ on the spike's clips, the calm fraction
+    after 8 s is within 0.10 of the portal's figures:
+
+    | Clip | Portal calm fraction |
+    |---|---|
+    | choice | 0.00 |
+    | vibeace | 0.09 |
+    | fishin | 0.00 |
+    | nutcracker | 0.25 |
+    | sweetwaltz | 0.00 |
+    | vibeace_talk | 0.70 |
+    | nutcracker_talk | 0.60 |
+    | talk | 1.00 |
+
+    A song cut at 15 s to -50 dBFS noise, and to speech 12 dB down, is stopped within 0.2 s.
 
 ## Left to the builder
 
@@ -341,11 +445,17 @@ All against the golden fixture unless noted; tolerances absorb float32 vs float6
 - Microphone: INMP441.
 - Wave style: downbeat band rising from the base, a burst at a random bulb on every beat including
   downbeats, no off-beats, no left/right.
+- After the live portal (2026-12-05): a calm show when the beat confidence or the volume is low;
+  unsure beats drawn fainter (beat strength from the confidence); a fast fade when the music suddenly
+  stops. Approved in the portal, which is the reference.
 
 ## Calls made by the designer (correct these if wrong)
 
 - INMP441 on GPIO 26/25/33; silence gate at -60 dBFS; AGC target -20 dBFS, range -20..+40 dB.
-- No gamma; burst colour = the bar colour lightened (not random per burst); burst strength 1 (as judged).
+- No gamma; burst colour = the bar colour lightened (not random per burst).
+- Calm show in silence = exactly WARM, so the owner's steady warm white still holds; the stop gate
+  freezes its reference during a stop and releases at 6 dB, so talk after a song does not restart
+  the show (both tuned in the portal).
 - The downbeat is a revised causal vote (definitions above) with a quality bar, not a literal port.
 - Bulb positions: all 450 from `master`'s recalibrated `coordinates.h` (merged); the test fixture keeps
   its own frozen copy.
@@ -364,3 +474,5 @@ All against the golden fixture unless noted; tolerances absorb float32 vs float6
   AGC that also attenuates, with attack/release; regeneration test optional with a pinned madmom commit
   and model hash; draw-interval and event-age pass marks under WiFi/Sinric/Alexa disturbances; 450
   calibrated bulbs; flash pass mark 85 % (the 70 % mark left ~115 KB, below the estimate).
+- Amendment 2026-12-05 (owner request after the live portal): beat confidence, stop gate and calm show
+  (section above), tests 6, 9, 10 amended and 11, 12 added. Codex review of the amendment below.
