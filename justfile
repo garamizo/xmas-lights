@@ -92,6 +92,13 @@ lights-3d *args:
     port="$1"; shift
     exec {{just_executable()}} pio "$port" patterns_3d "$@"
 
+# Flash the layered 3D patterns (warm glow + rotating patterns), with Alexa: `just lights-layered <port> [-D flags]`
+lights-layered *args:
+    #!/usr/bin/env bash
+    if [[ $# -eq 0 ]]; then exec {{just_executable()}} pio; fi
+    port="$1"; shift
+    exec {{just_executable()}} pio "$port" patterns_layered "$@"
+
 # Flash the calibration-free patterns (twinkle, rainbow, red/green, candy cane), with Alexa: `just lights-1d <port> [-D flags]`
 lights-1d *args:
     #!/usr/bin/env bash
