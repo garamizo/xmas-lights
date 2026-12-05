@@ -7,6 +7,7 @@ HEAD = """<!DOCTYPE html><html><head><meta charset="utf-8"><title>Music-reactive
 section{margin-bottom:36px}h2{margin:6px 0}.row{display:flex;gap:16px;flex-wrap:wrap;align-items:flex-start}
 small{color:#999}</style></head><body>
 <h1>Music-reactive tree: beat tracker spike</h1>
+<p style="font-size:17px">▶ <a href="player.html" style="color:#ffd76a">Live player</a>: pick song, tracker and style; plays the music and draws the tree in real time.</p>
 <p><b>Wave</b> (down / on / off beat, the main view): downbeat = a band in the bar's colour (red, green, gold, ice
 blue) rising from the base; on-beat = soft flash on the left half; off-beat = softer warm-white flash on the right half,
 scaled by the song's off-beat groove. Fixed front view (left/right need one).<br>

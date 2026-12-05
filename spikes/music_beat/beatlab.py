@@ -290,6 +290,8 @@ def run(tracker, name, **kw):
     comes from REF_OF."""
     if tracker == "reference" and name in REF_OF:
         return run("reference", REF_OF[name]) if REF_OF[name] else _ev([])
+    if not kw and (tracker, name) in _RUN:
+        return _RUN[tracker, name]
     path = os.path.join(CACHE, f"{name}__{tracker}.pkl")
     if not kw and os.path.exists(path):
         ev = pickle.load(open(path, "rb"))
@@ -299,7 +301,12 @@ def run(tracker, name, **kw):
             os.makedirs(CACHE, exist_ok=True)
             pickle.dump(ev, open(path, "wb"))
     ev.off_t, ev.off_s = offbeats(name, ev, tracker)
+    if not kw:
+        _RUN[tracker, name] = ev
     return ev
+
+
+_RUN = {}  # default-parameter results of this process
 
 
 NO_TEMPO = {"energy_avg", "flux_peaks"}  # onset detectors: no beat period, so no off-beats

@@ -1,0 +1,169 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Tree music player (spike)</title>
+<style>
+body{background:#0b0d14;color:#ddd;font:14px system-ui;margin:0;display:flex;flex-direction:column;align-items:center}
+.bar{display:flex;gap:12px;flex-wrap:wrap;align-items:center;justify-content:center;padding:10px 8px 4px}
+select{background:#1c2030;color:#eee;border:1px solid #333;border-radius:6px;padding:5px 8px;font:inherit}
+#score{color:#9c9;font-size:13px;min-height:18px;text-align:center;padding:0 8px}
+#c{width:min(96vw,calc(62vh*0.75));height:auto}
+#strip{width:min(96vw,calc(62vh*0.75));height:auto}
+audio{width:min(720px,95vw);margin:6px 0 4px}
+small{color:#888;max-width:720px;text-align:center;padding:0 10px 14px}
+</style></head><body>
+<div class="bar">
+  <label>Song <select id="song"></select></label>
+  <label>Tracker <select id="tracker"></select></label>
+  <label>Style <select id="style">
+    <option value="wave">wave: downbeat rises, on-beat left, off-beat right</option>
+    <option value="fireworks">fireworks</option></select></label>
+</div>
+<div id="score"></div>
+<audio id="audio" controls preload="auto"></audio>
+<canvas id="c" width="600" height="800"></canvas>
+<canvas id="strip" width="600" height="44"></canvas>
+<small>Drawn live from each tracker's beat events (the same events as the videos), timed by the audio clock.
+Strip: top = reference (grey, red = downbeat, short = off-beat; ahead of "now" shows what is coming);
+bottom = what the tracker fired (white, red = its downbeat guess, pink = off-beat, taller = stronger groove).
+Wave uses a fixed front view: left/right are the viewer's. Space = play/pause.</small>
+<script>
+const $ = id => document.getElementById(id)
+const W = 600, H = 800
+let D, P, N, zn, ev, ref, song
+
+// upper bound: number of entries <= t (a is sorted)
+function ub(a, t) { let lo = 0, hi = a.length; while (lo < hi) { const m = (lo + hi) >> 1; if (a[m] <= t) lo = m + 1; else hi = m } return lo }
+// hue 0..1 -> [r, g, b] 0..1 (same formula as beatlab._hsv)
+const hsv = (h, s = 1, v = 1) => [5, 3, 1].map(n => { const k = ((n + h * 6) % 6 + 6) % 6; return v * (1 - s * Math.max(0, Math.min(1, Math.min(k, 4 - k)))) })
+function mulberry(a) { return () => { a |= 0; a = a + 0x6D2B79F5 | 0; let t = Math.imul(a ^ a >>> 15, 1 | a); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296 } }
+
+function prep(e) {  // add cumulative downbeat counts and last-downbeat indexes
+  e.cumDown = [0]; e.lastDown = []
+  let c = 0, last = -1
+  e.t.forEach((_, i) => { if (e.down[i]) { c++; last = i } e.cumDown.push(c); e.lastDown.push(last) })
+  return e
+}
+function periodAt(e, t) {  // beatlab.period_at
+  if (e.bpm_t.length && e.bpm_t[0] <= t) return 60 / e.bpm[ub(e.bpm_t, t) - 1]
+  const n = ub(e.t, t)
+  if (n > 2) {
+    const d = []; for (let i = Math.max(1, n - 8); i < n; i++) d.push(e.t[i] - e.t[i - 1])
+    d.sort((a, b) => a - b); const m = d.length >> 1
+    return d.length % 2 ? d[m] : (d[m - 1] + d[m]) / 2
+  }
+  return 0.5
+}
+
+function colors(e, t, style) {  // per-bulb [r, g, b] 0..1, as beatlab.colors
+  const out = new Float32Array(N * 3).fill(0.02), np = ub(e.t, t)
+  const add = (i, k, c) => { out[3 * i] += k * c[0]; out[3 * i + 1] += k * c[1]; out[3 * i + 2] += k * c[2] }
+  if (style === 'wave') {
+    const nbar = e.cumDown[np], col = hsv(D.xmas_hues[nbar % D.xmas_hues.length], 0.9), Pd = periodAt(e, t)
+    const tint = col.map(c => 0.6 * c + 0.4)
+    const ld = np ? e.lastDown[np - 1] : -1
+    const aw = ld >= 0 ? t - e.t[ld] : 1e9
+    const h = 0.7 * Math.min(1, aw / (1.1 * Pd)), fade = aw < 1.6 * Pd ? Math.pow(1 - aw / (1.6 * Pd), 1.5) : 0
+    const aon = np ? t - e.t[np - 1] : 1e9, on = 0.55 * Math.exp(-aon / (0.22 * Pd))
+    const no = ub(e.off_t, t), aoff = no ? t - e.off_t[no - 1] : 1e9
+    const off = no ? 0.45 * e.off_s[no - 1] * Math.exp(-aoff / (0.18 * Pd)) : 0
+    for (let i = 0; i < N; i++) {
+      add(i, 0.05, col)
+      if (fade > 0) add(i, fade * (Math.exp(-(((zn[i] - h) / 0.09) ** 2)) + (zn[i] < h ? 0.35 : 0)), col)
+      const left = 1 / (1 + Math.exp(P[i][0] / 4))
+      add(i, on * left, tint)
+      add(i, off * (1 - left), [1, 0.8, 0.55])
+    }
+  } else {  // fireworks
+    for (let k = Math.max(0, np - 8); k < np; k++) {
+      const a = t - e.t[k], dn = e.down[k], D_ = dn ? 1.4 : 0.8
+      if (a > D_) continue
+      const rng = mulberry(Math.round(e.t[k] * 1000))
+      const c = dn ? [rng() * 20 - 10, rng() * 20 - 10, 55 + 40 * rng()] : P[Math.floor(rng() * N)]
+      const r = (dn ? 90 : 45) * (1 - Math.exp(-a / 0.25)) * (0.6 + 0.4 * e.s[k]), w = dn ? 9 : 6
+      const col = hsv(rng(), dn ? 0.6 : 0.85), g = (1 - a / D_) ** 2 * (dn ? 1.4 : 1)
+      const flash = dn ? 0.45 * Math.exp(-a / 0.1) : 0
+      for (let i = 0; i < N; i++) {
+        const d = Math.hypot(P[i][0] - c[0], P[i][1] - c[1], P[i][2] - c[2])
+        add(i, g * Math.exp(-(((d - r) / w) ** 2)), col)
+        if (flash) add(i, flash, [1, 1, 1])
+      }
+    }
+  }
+  for (let i = 0; i < 3 * N; i++) out[i] = Math.min(1, out[i])
+  return out
+}
+
+// ---- drawing: dim bulbs + their colour, then a soft glow from two downscaled copies of the lit layer
+const ctx = $('c').getContext('2d')
+const g1 = Object.assign(document.createElement('canvas'), { width: W / 6, height: H / 6 }), c1 = g1.getContext('2d')
+const g2 = Object.assign(document.createElement('canvas'), { width: W / 16, height: H / 16 }), c2 = g2.getContext('2d')
+let U, V, depth, order
+function layout() {  // fixed front view (draw_tree at angle 0): x right, z up, +y toward the viewer
+  const s = 0.86 * H / 110, ys = P.map(p => p[1]), y0 = Math.min(...ys), y1 = Math.max(...ys)
+  U = P.map(p => W / 2 + s * p[0]); V = P.map(p => H - 0.06 * H - s * p[2])
+  depth = P.map(p => 0.55 + 0.45 * (p[1] - y0) / (y1 - y0 + 1e-9))
+  order = [...Array(N).keys()].sort((a, b) => depth[a] - depth[b])
+}
+function draw(rgb) {
+  const s = 0.86 * H / 110
+  ctx.globalCompositeOperation = 'source-over'
+  ctx.fillStyle = 'rgb(9,11,18)'; ctx.fillRect(0, 0, W, H)
+  ctx.fillStyle = 'rgb(13,28,15)'; ctx.beginPath()
+  ctx.moveTo(W / 2, H - 0.06 * H - s * 108); ctx.lineTo(W / 2 + s * 38, H - 0.06 * H); ctx.lineTo(W / 2 - s * 38, H - 0.06 * H); ctx.fill()
+  for (const c of [c1, c2]) { c.globalCompositeOperation = 'source-over'; c.fillStyle = '#000'; c.fillRect(0, 0, c.canvas.width, c.canvas.height); c.globalCompositeOperation = 'lighter' }
+  for (const i of order) {
+    const k = depth[i], r = rgb[3 * i] * k, g = rgb[3 * i + 1] * k, b = rgb[3 * i + 2] * k
+    ctx.fillStyle = `rgb(${255 * (0.16 + 0.84 * r) | 0},${255 * (0.16 + 0.84 * g) | 0},${255 * (0.16 + 0.84 * b) | 0})`
+    ctx.beginPath(); ctx.arc(U[i], V[i], 3.2, 0, 6.283); ctx.fill()
+    if (Math.max(r, g, b) > 0.05) {
+      const col = `rgb(${255 * r | 0},${255 * g | 0},${255 * b | 0})`
+      c1.fillStyle = col; c1.beginPath(); c1.arc(U[i] / 6, V[i] / 6, 1.3, 0, 6.283); c1.fill()
+      c2.fillStyle = col; c2.beginPath(); c2.arc(U[i] / 16, V[i] / 16, 0.9, 0, 6.283); c2.fill()
+    }
+  }
+  ctx.globalCompositeOperation = 'lighter'; ctx.imageSmoothingEnabled = true; ctx.imageSmoothingQuality = 'high'
+  ctx.drawImage(g1, 0, 0, W, H); ctx.drawImage(g1, 0, 0, W, H); ctx.drawImage(g2, 0, 0, W, H)
+}
+
+const sctx = $('strip').getContext('2d')
+function strip(t) {
+  const w = 600, h = 44, past = 2, ahead = 1, x = tt => (tt - t + past) / (past + ahead) * w
+  sctx.fillStyle = '#121212'; sctx.fillRect(0, 0, w, h)
+  const tick = (tt, y0, y1, col, lw) => { sctx.strokeStyle = col; sctx.lineWidth = lw; sctx.beginPath(); sctx.moveTo(x(tt), y0); sctx.lineTo(x(tt), y1); sctx.stroke() }
+  ref.t.forEach((tt, i) => { if (tt > t - past && tt < t + ahead) tick(tt, 3, h / 2 - 2, ref.down[i] ? '#e65050' : '#6e6e6e', 2) })
+  ref.off_t.forEach(tt => { if (tt > t - past && tt < t + ahead) tick(tt, h / 4, h / 2 - 2, '#6e6e6e', 1) })
+  ev.t.forEach((tt, i) => { if (tt > t - past && tt <= t) tick(tt, h / 2 + 2, h - 3, ev.down[i] ? '#ff3c3c' : '#f0f0f0', 2) })
+  ev.off_t.forEach((tt, i) => { if (tt > t - past && tt <= t) tick(tt, h / 2 + 2, h / 2 + 5 + 9 * ev.off_s[i], '#ff9ff3', 2) })
+  tick(t, 0, h, '#ffc800', 1)
+}
+
+function pick() {
+  song = $('song').value
+  const S = D.songs[song], k = $('tracker').value
+  ev = prep(S.events[k]); ref = S.events.reference
+  const sc = S.scores[k], f = v => v == null ? '-' : v.toFixed(2)
+  $('score').textContent = song === 'talk' ? `speech only: ${D.trackers[k].label} fires ${Math.round(sc.per_min)}/min (should be 0)` :
+    `${D.trackers[k].label}: beat F ${f(sc.beat_f)} · downbeat F ${f(sc.down_f)} · off-beat F ${f(sc.off_f)}`
+}
+function loop() {
+  const t = $('audio').currentTime
+  draw(colors(ev, t, $('style').value)); strip(t)
+  requestAnimationFrame(loop)
+}
+
+(async () => {
+  D = await (await fetch('player/data.json')).json()
+  P = D.bulbs; N = P.length
+  const zmax = Math.max(...P.map(p => p[2])); zn = P.map(p => p[2] / zmax)
+  layout()
+  for (const s of Object.keys(D.songs)) $('song').add(new Option(s, s))
+  for (const [k, v] of Object.entries(D.trackers)) $('tracker').add(new Option((v.esp32 ? '[ESP32] ' : '[PC] ') + v.label, k))
+  $('song').value = 'vibeace'; $('tracker').value = 'madmom_online'
+  const load = () => { const a = $('audio'), playing = !a.paused; a.src = D.songs[$('song').value].audio; pick(); if (playing) a.play() }
+  $('song').onchange = load; $('tracker').onchange = pick
+  load()
+  document.addEventListener('keydown', e => { if (e.key === ' ' && e.target.tagName !== 'SELECT') { e.preventDefault(); const a = $('audio'); a.paused ? a.play() : a.pause() } })
+  requestAnimationFrame(loop)
+})()
+</script>
+</body></html>
