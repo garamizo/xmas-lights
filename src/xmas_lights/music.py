@@ -130,6 +130,55 @@ def frontend(x, tables):
     return np.hstack([spec, diff]).astype(np.float32), mag.astype(np.float32)
 
 
+BASS_ACC_DECAY = 0.85  # per bar, spread over the meter: 0.85 ** (1 / m) per beat
+
+
+def downbeat_vote(feats, mag, beat_frames, tables, meter="auto") -> np.ndarray:
+    """numpy twin of the C++ `DownbeatVote` (spec "Downbeat"), run offline on whole-clip arrays.
+    `feats` (T, 162) and `mag` (T, 1024) come from `frontend`; `beat_frames` are the DBN's reported beat
+    frames. `meter` is "auto" (3 or 4 from the 8th beat) or 3 / 4. Returns one bool per beat."""
+    if meter not in ("auto", 3, 4):
+        raise ValueError(f"meter must be 'auto', 3 or 4, not {meter!r}")
+    feats = np.asarray(feats, np.float64)
+    mag = np.asarray(mag, np.float64)
+    pc = np.asarray(tables["chroma_pc"])
+    nb = int(tables["bass_bands"])
+    T = len(feats)
+    bass = feats[:, NBANDS:NBANDS + nb].sum(axis=1)
+    chroma = np.zeros((T, 12))
+    for c in range(12):
+        chroma[:, c] = (mag[:, pc == c] ** 2).sum(axis=1)
+    tot = chroma.sum(axis=1, keepdims=True)
+    chroma = np.where(tot > 0, chroma / np.where(tot > 0, tot, 1), 0.0)
+    csum = np.vstack([np.zeros(12), np.cumsum(chroma, axis=0)])
+    bsum = np.concatenate([[0.0], np.cumsum(bass)])
+
+    def seg(a, b):  # mean chroma over frames [a, b)
+        return (csum[b] - csum[a]) / max(b - a, 1)
+
+    f = [int(v) for v in beat_frames]
+    acc = {3: np.zeros(3), 4: np.zeros(4)}
+    m = 4 if meter == "auto" else meter
+    bass_ref = 1e-6
+    out = np.zeros(len(f), bool)
+    for j in range(len(f)):
+        if j >= 2:
+            a, b = seg(f[j - 2], f[j - 1]), seg(f[j - 1], f[j])
+            chg = 1 - a @ b / (np.linalg.norm(a) * np.linalg.norm(b) + 1e-9)
+            lo, hi = max(f[j - 1] - 3, 0), min(f[j - 1] + 3, T)
+            bs = bsum[hi] - bsum[lo]
+            bass_ref = max(bass_ref * 0.995, bs, 1e-6)
+            v = 0.5 * bs / bass_ref + 4.0 * chg
+            for mm in (3, 4):
+                acc[mm] *= BASS_ACC_DECAY ** (1 / mm)
+                acc[mm][(j - 1) % mm] += v
+        if meter == "auto" and j >= 8:
+            con = {mm: (acc[mm].max() - acc[mm].mean()) / (acc[mm].mean() + 1e-9) for mm in (3, 4)}
+            m = 3 if con[3] > 1.25 * con[4] else 4
+        out[j] = j >= 4 and j % m == int(np.argmax(acc[m]))
+    return out
+
+
 # --- host build of the C++ core --------------------------------------------------------------------
 
 def build_host(out_dir) -> Path:

@@ -177,3 +177,122 @@ bool BeatDBN::step(float act) {
 }
 
 }  // namespace music
+
+// --- DownbeatVote and BeatTracker ---------------------------------------------------------------------
+
+namespace music {
+
+void DownbeatVote::reset() {
+  memset(bass_hist_, 0, sizeof bass_hist_);
+  bass_cur_ = 0;
+  bass_left_ = 0;
+  memset(seg_sum_, 0, sizeof seg_sum_);
+  seg_n_ = 0;
+  memset(prev_seg_, 0, sizeof prev_seg_);
+  memset(cur_seg_, 0, sizeof cur_seg_);
+  bass_ref_ = 1e-6f;
+  memset(acc3_, 0, sizeof acc3_);
+  memset(acc4_, 0, sizeof acc4_);
+  meter_ = 4;
+  beats_ = 0;
+}
+
+void DownbeatVote::on_frame(const float* feat, const float* mag) {
+  float bass = 0.f;
+  for (int b = 0; b < model::bass_bands; b++) bass += feat[kBands + b];
+  if (bass_left_ > 0) {
+    bass_cur_ += bass;
+    bass_left_--;
+  }
+  bass_hist_[0] = bass_hist_[1];
+  bass_hist_[1] = bass_hist_[2];
+  bass_hist_[2] = bass;
+
+  float e[kPc] = {0};
+  float total = 0.f;
+  for (int k = 0; k < kBins; k++) {
+    const int pc = model::chroma_pc[k];
+    if (pc < 0) continue;
+    const float p = mag[k] * mag[k];
+    e[pc] += p;
+    total += p;
+  }
+  if (total > 0.f)
+    for (int c = 0; c < kPc; c++) seg_sum_[c] += e[c] / total;
+  seg_n_++;
+}
+
+bool DownbeatVote::on_beat(uint32_t) {
+  const int j = beats_;
+  if (j >= 1) {  // close [f_{j-1}, f_j)
+    memcpy(prev_seg_, cur_seg_, sizeof prev_seg_);
+    const float inv = 1.0f / (float)(seg_n_ > 0 ? seg_n_ : 1);
+    for (int c = 0; c < kPc; c++) cur_seg_[c] = seg_sum_[c] * inv;
+  }
+  memset(seg_sum_, 0, sizeof seg_sum_);
+  seg_n_ = 0;
+
+  if (j >= 2) {  // score beat j-1
+    float ab = 0.f, aa = 0.f, bb = 0.f;
+    for (int c = 0; c < kPc; c++) {
+      ab += prev_seg_[c] * cur_seg_[c];
+      aa += prev_seg_[c] * prev_seg_[c];
+      bb += cur_seg_[c] * cur_seg_[c];
+    }
+    const float chg = 1.0f - ab / (sqrtf(aa) * sqrtf(bb) + 1e-9f);
+    const float bass = bass_cur_;
+    float ref = bass_ref_ * 0.995f;
+    if (bass > ref) ref = bass;
+    if (ref < 1e-6f) ref = 1e-6f;
+    bass_ref_ = ref;
+    const float v = 0.5f * bass / ref + 4.0f * chg;
+    const float d3 = powf(0.85f, 1.0f / 3), d4 = powf(0.85f, 1.0f / 4);
+    for (int i = 0; i < 3; i++) acc3_[i] *= d3;
+    for (int i = 0; i < 4; i++) acc4_[i] *= d4;
+    acc3_[(j - 1) % 3] += v;
+    acc4_[(j - 1) % 4] += v;
+  }
+  // beat j's bass window: frames f-3..f-1 are in the history, f..f+2 arrive through on_frame
+  bass_cur_ = bass_hist_[0] + bass_hist_[1] + bass_hist_[2];
+  bass_left_ = 3;
+
+  if (j >= 8) {
+    float m3 = 0, m4 = 0, x3 = acc3_[0], x4 = acc4_[0];
+    for (int i = 0; i < 3; i++) { m3 += acc3_[i]; if (acc3_[i] > x3) x3 = acc3_[i]; }
+    for (int i = 0; i < 4; i++) { m4 += acc4_[i]; if (acc4_[i] > x4) x4 = acc4_[i]; }
+    m3 /= 3; m4 /= 4;
+    const float c3 = (x3 - m3) / (m3 + 1e-9f), c4 = (x4 - m4) / (m4 + 1e-9f);
+    meter_ = c3 > 1.25f * c4 ? 3 : 4;
+  }
+  beats_++;
+  if (j < 4) return false;
+  const float* acc = meter_ == 3 ? acc3_ : acc4_;
+  int best = 0;
+  for (int i = 1; i < meter_; i++)
+    if (acc[i] > acc[best]) best = i;  // ties keep the lowest position
+  return j % meter_ == best;
+}
+
+bool BeatTracker::push_hop(const float* x441, int64_t t_end_us, BeatEvent* out) {
+  float buf[kHop];
+  const float g = powf(10.0f, cfg_.fixed_gain_db / 20.0f);
+  for (int i = 0; i < kHop; i++) buf[i] = x441[i] * g;
+  fe_.push_hop(buf);
+  act_ = net_.step(fe_.features());
+  const uint32_t f = dbn_.frame();
+  const bool beat = dbn_.step(act_);
+  bool down = false;
+  if (beat) down = vote_.on_beat(f);
+  vote_.on_frame(fe_.features(), fe_.mag());
+  if (!beat) return false;
+  out->t_us = t_end_us;
+  out->frame = f;
+  out->downbeat = down;
+  out->strength = 1.0f;
+  out->period_s = have_beat_ ? (float)(f - last_beat_frame_) / 100.0f : 0.5f;
+  last_beat_frame_ = f;
+  have_beat_ = true;
+  return true;
+}
+
+}  // namespace music

@@ -239,3 +239,59 @@ def test_dbn_survives_saturation(host, fix):
     skip = 600 + 500
     f = _f_measure([b for b in got if b >= skip], [b for b in ref if b >= skip])
     assert f >= 0.9, f
+
+
+# --- Task 5: downbeat vote and the end-to-end tracker -------------------------------------------------
+
+CONFORMANCE = dict(agc=0, gain=0, dc=0, silence=-999)
+
+
+def _track(host, fix):
+    """C++ BeatTracker on the conformance audio of the golden clip: rows (frame, downbeat, period_s)."""
+    x = music.synth_clip(int(fix["seed"]))
+    return music.run_host(host, "track", _conformance_audio(x), cols=3, **CONFORMANCE)
+
+
+@needs_cxx
+def test_end_to_end_beats(host, fix):
+    rows = _track(host, fix)
+    got = rows[:, 0].astype(int)
+    ref = np.asarray(fix["beat_frames"]).astype(int)
+    assert len(got) == len(ref), (len(got), len(ref))
+    off = np.abs(got - ref)
+    assert off.max() <= 1
+    assert (off > 0).sum() <= 0.02 * len(ref), (off > 0).sum()
+    assert rows[0, 2] == pytest.approx(0.5)
+    assert np.allclose(rows[1:, 2], np.diff(got) / 100.0)
+
+
+@needs_cxx
+def test_downbeat_matches_twin(host, fix, parsed):
+    rows = _track(host, fix)
+    frames = rows[:, 0].astype(int)
+    feats, mag = music.frontend(music.synth_clip(int(fix["seed"])), parsed)
+    twin = music.downbeat_vote(feats, mag, frames, parsed)
+    assert twin.dtype == bool and twin.shape == frames.shape
+    assert twin.any()
+    assert np.array_equal(twin, rows[:, 1].astype(bool))
+
+
+@needs_cxx
+def test_downbeat_waits_for_fifth_beat(host, fix):
+    rows = _track(host, fix)
+    assert len(rows) > 8
+    assert not rows[:4, 1].any()
+
+
+def test_twin_vote_rejects_unknown_meter(fix, parsed):
+    feats, mag = music.frontend(music.synth_clip(int(fix["seed"])), parsed)
+    with pytest.raises(ValueError):
+        music.downbeat_vote(feats, mag, np.arange(10) * 50, parsed, meter="5")
+
+
+@needs_cxx
+def test_driver_rejects_unknown_key(host, tmp_path):
+    f = tmp_path / "a.f32"
+    f.write_bytes(np.zeros(441, "<f4").tobytes())
+    r = __import__("subprocess").run([str(host), "track", str(f), str(tmp_path / "o.f32"), "bogus=1"])
+    assert r.returncode == 2

@@ -1,6 +1,5 @@
 // beat_tracker.h -- madmom lite: online beat tracker core (host-compilable; no Arduino/FreeRTOS).
 // Model and algorithms: madmom, CPJKU, CC BY-NC-SA 4.0 (non-commercial use only).
-// Later tasks add BeatNet, BeatDBN, DownbeatVote and BeatTracker below FrontEnd.
 #pragma once
 #include <stdint.h>
 
@@ -79,6 +78,85 @@ class BeatDBN {
   uint32_t frame_ = 0;
   uint32_t last_beat_ = 0;  // frame of the last reported beat (madmom: seconds, starting at 0)
   bool uniform_ = true;
+};
+
+// Causal downbeat vote (spec "Downbeat"): runs on every beat the DBN reports. Per frame it keeps the
+// bass onset (sum of the difference half of the features over the bass bands) and a 12-bin chroma
+// (|X|^2 of the FFT bins, grouped by pitch class, normalised to sum 1). On beat j it closes the chroma
+// segment [f_{j-1}, f_j), scores beat j-1 (bass over frames f_{j-1}-3 .. f_{j-1}+2 against a decaying
+// running max, plus the chroma change between the two last segments) and adds the score to the bar
+// position of meters 3 and 4. Meter auto-selects from the 8th beat; a downbeat needs the 5th beat.
+// Call order per frame: on_beat(frame) first when the DBN reports a beat, then on_frame(...) of the same
+// frame (the beat's own frame belongs to the next segment). Memory is constant (no history).
+class DownbeatVote {
+ public:
+  DownbeatVote() { reset(); }
+  void reset();
+  void on_frame(const float* feat162, const float* mag1024);
+  bool on_beat(uint32_t frame);  // true = this beat is a downbeat
+  int beats() const { return beats_; }
+
+ private:
+  static constexpr int kPc = 12;
+  float bass_hist_[3];      // bass onset of the last 3 frames (oldest first)
+  float bass_cur_ = 0;      // bass strength of the latest beat, still collecting frames f..f+2
+  int bass_left_ = 0;       // frames still to add to bass_cur_
+  float seg_sum_[kPc];      // chroma sum since the latest beat
+  int seg_n_ = 0;
+  float prev_seg_[kPc];     // mean over [f_{j-2}, f_{j-1})
+  float cur_seg_[kPc];      // mean over [f_{j-1}, f_j)
+  float bass_ref_ = 1e-6f;
+  float acc3_[3];
+  float acc4_[4];
+  int meter_ = 4;
+  int beats_ = 0;
+};
+
+// Per-run configuration. Only fixed_gain_db is applied by this version (to the samples before the front
+// end); agc, dc_filter and silence_dbfs are read by Task 6 (AGC, DC high-pass, level meter, silence gate)
+// and have no effect yet: every DBN-reported beat is emitted.
+struct TrackerConfig {
+  bool agc = true;
+  float fixed_gain_db = 0;
+  bool dc_filter = true;
+  float silence_dbfs = -60;
+};
+
+struct BeatEvent {
+  int64_t t_us;      // end time of the hop that carried the beat
+  uint32_t frame;    // DBN frame index
+  bool downbeat;
+  float strength;    // 1 for now
+  float period_s;    // this reported beat minus the previous one (0.5 before the second beat)
+};
+
+// Audio hops -> beat events: FrontEnd -> BeatNet -> BeatDBN -> DownbeatVote.
+// The object is ~75 kB (FrontEnd ~29 kB, BeatDBN ~45 kB): it must live in static storage on the board
+// (never on a task stack).
+class BeatTracker {
+ public:
+  explicit BeatTracker(const TrackerConfig& cfg) : cfg_(cfg) {}
+  // One 441-sample hop ending at t_end_us. Returns true when *out holds an event.
+  bool push_hop(const float* x441, int64_t t_end_us, BeatEvent* out);
+  // void discontinuity(uint32_t lost_samples, int64_t t_us);  // Task 6
+  float activation() const { return act_; }
+  float level_dbfs() const { return -120.0f; }  // Task 6
+  float gain_db() const { return cfg_.fixed_gain_db; }
+  bool gate_open() const { return true; }       // Task 6
+  const FrontEnd& front() const { return fe_; }
+  const BeatNet& net() const { return net_; }
+  const BeatDBN& dbn() const { return dbn_; }
+  const DownbeatVote& vote() const { return vote_; }
+
+ private:
+  TrackerConfig cfg_;
+  FrontEnd fe_;
+  BeatNet net_;
+  BeatDBN dbn_;
+  DownbeatVote vote_;
+  float act_ = 0;
+  uint32_t last_beat_frame_ = 0;
+  bool have_beat_ = false;
 };
 
 }  // namespace music

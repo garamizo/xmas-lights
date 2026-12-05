@@ -7,6 +7,9 @@
 //   net       in: T x 162 features         out: T activations (BeatNet from its initial state)
 //   dbn       in: T activations            out: reported beat frame indices (float32); exits 1 on a
 //                                          non-finite forward vector
+//   track     in: audio, whole hops only  out: one row (frame, downbeat, period_s) per emitted beat event
+//             options: agc=0|1 gain=<dB> dc=0|1 silence=<dBFS> (TrackerConfig; conformance: agc=0 gain=0
+//             dc=0 silence=-999). Unknown keys exit with code 2 in every mode.
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -40,6 +43,17 @@ int main(int argc, char** argv) {
     return 2;
   }
   const char* mode = argv[1];
+  music::TrackerConfig cfg;
+  for (int i = 4; i < argc; i++) {
+    const char* eq = strchr(argv[i], '=');
+    const size_t n = eq ? (size_t)(eq - argv[i]) : 0;
+    const char* v = eq ? eq + 1 : "";
+    if (n == 3 && !strncmp(argv[i], "agc", n)) cfg.agc = atof(v) != 0;
+    else if (n == 4 && !strncmp(argv[i], "gain", n)) cfg.fixed_gain_db = (float)atof(v);
+    else if (n == 2 && !strncmp(argv[i], "dc", n)) cfg.dc_filter = atof(v) != 0;
+    else if (n == 7 && !strncmp(argv[i], "silence", n)) cfg.silence_dbfs = (float)atof(v);
+    else { fprintf(stderr, "unknown option %s\n", argv[i]); return 2; }
+  }
   std::vector<float> in = read_f32(argv[2]);
   std::vector<float> out;
 
@@ -67,6 +81,17 @@ int main(int argc, char** argv) {
       const uint32_t f = dbn.frame();
       if (dbn.step(in[i])) out.push_back((float)f);
       if (!dbn.is_finite()) { fprintf(stderr, "non-finite forward vector at frame %zu\n", i); return 1; }
+    }
+  } else if (!strcmp(mode, "track")) {
+    static music::BeatTracker trk(cfg);
+    const size_t t = in.size() / music::kHop;
+    for (size_t i = 0; i < t; i++) {
+      music::BeatEvent ev;
+      if (trk.push_hop(&in[i * music::kHop], (int64_t)(i + 1) * 10000, &ev)) {
+        out.push_back((float)ev.frame);
+        out.push_back(ev.downbeat ? 1.f : 0.f);
+        out.push_back(ev.period_s);
+      }
     }
   } else {
     fprintf(stderr, "unknown mode %s\n", mode);
