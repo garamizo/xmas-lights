@@ -219,17 +219,17 @@ used only y and z). The calibration does not know which side of the tree faces t
 The user's answer: the tree is watched mostly from one side, so these three stay flat and
 face a configured front.
 
-- Front (user's decision, 2026-12-05): the side where bulb 0 is, i.e. its azimuth
-  `atan2(y0, x0)` (degrees around the vertical axis, 0 = the +x axis of `coordinates.h`,
-  counter-clockwise seen from above), computed from `coordinates.h` at boot so it follows
-  recalibrations, plus `FRONT_DEG`, an offset in degrees in the same sense. `FRONT_DEG` is a
-  constant in `patterns_layered.ino` (default 0) the user edits, also settable with
-  `-DFRONT_DEG=N` like `LED_PIN`. The three flat patterns use the vertical plane
-  perpendicular to the front. Not in `coordinates.h`: the snippet the calibration writes for
-  a fresh header would drop it.
+- Front (user's decision, 2026-12-05): measured from bulb 0. The calibration export
+  (`export.face_x`) turns the tree about its vertical axis so bulb 0 lies on +x; `orient`
+  already fixes z (the axis of the camera walk circle), and bulb 0 fixes the heading. So
+  azimuths in `coordinates.h` are degrees from bulb 0, and `FRONT_DEG` (degrees around the
+  vertical axis, counter-clockwise seen from above; 0 = bulb 0 faces the viewer) is a constant
+  in `patterns_layered.ino` (default 0) the user edits, also settable with `-DFRONT_DEG=N`
+  like `LED_PIN`. The firmware needs no extra computation: `geometry_init(FRONT_DEG)`. The
+  three flat patterns use the vertical plane perpendicular to the front. `coordinates.h` was
+  regenerated with this export (the earlier one had bulb 0 at -69 degrees).
 - No measuring mode: the earlier `-DCOMPASS` sector display was dropped with this decision.
-- The host preview's fixed view looks from the front (bulb 0 plus `FRONT_DEG`); its
-  `--front-deg` option is an offset like `FRONT_DEG`.
+- The host preview's fixed view looks from `FRONT_DEG` (its `--front-deg` overrides it).
 
 ### Host preview
 
@@ -250,8 +250,7 @@ Host tests (pytest, skipped without a host C++ compiler, like
 
 - Each pattern alone, overlay only (no glow, no star): lights some bulbs, and its frames
   change over time. This catches a pattern that draws nothing even if the star twinkles.
-- Front: with no `FRONT_DEG`, the host build's front equals bulb 0's azimuth computed in
-  Python, and the preview adds the `.ino`'s offset.
+- Front: bulb 0 in `coordinates.h` lies on +x.
 - Star alone: lights only bulbs in the top 10 % of the height, and changes over time.
 - Composite: no bulb is ever darker than the glow.
 - Power budget above, for every pattern, on the composited frames.

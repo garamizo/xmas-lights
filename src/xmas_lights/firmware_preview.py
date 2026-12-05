@@ -12,18 +12,13 @@ from .firmware_host import ROOT, SKETCH, _coordinates, build_host, list_patterns
 
 
 def front_deg_default(text: str | None = None) -> float:
-    """The firmware's front as an absolute azimuth: bulb 0's azimuth plus the sketch's `#define FRONT_DEG <offset>`
-    (or the given .ino text's; offset 0 when absent)."""
+    """FRONT_DEG from the sketch's `#define FRONT_DEG <n>` (or the given .ino text's; 0 when absent).
+
+    Degrees from bulb 0's side: the calibration puts bulb 0 on +x."""
     if text is None:
         text = (SKETCH / "patterns_layered.ino").read_text()
     m = re.search(r"^\s*#define\s+FRONT_DEG\s+(-?\d+(?:\.\d*)?)", text, re.M)
-    return bulb0_deg() + (float(m.group(1)) if m else 0.0)
-
-
-def bulb0_deg() -> float:
-    """Azimuth of bulb 0 in degrees, like the firmware's bulb0_front_deg()."""
-    c = _coordinates()
-    return float(np.degrees(np.arctan2(c[0, 1], c[0, 0])))
+    return float(m.group(1)) if m else 0.0
 
 
 def write_video(frames: np.ndarray, out: Path, fps: int, front_deg: float, orbit: bool) -> Path:
@@ -61,14 +56,14 @@ def main(argv: list[str] | None = None) -> Path:
     ap.add_argument("--out", type=Path)
     ap.add_argument("--fps", type=int, default=20)
     ap.add_argument("--front-deg", type=float, default=None,
-                    help="front offset from bulb 0's side, as -DFRONT_DEG=N (default: FRONT_DEG in the .ino)")
+                    help="front, degrees from bulb 0's side, as -DFRONT_DEG=N (default: FRONT_DEG in the .ino)")
     ap.add_argument("--orbit", action="store_true", help="slowly orbit the camera")
     a = ap.parse_args(argv)
     exe = build_host()
     names = ["playlist", *list_patterns(exe)]
     if a.pattern not in names:
         ap.error(f"unknown pattern {a.pattern!r}; choose from: {', '.join(names)}")
-    front = front_deg_default() if a.front_deg is None else bulb0_deg() + a.front_deg
+    front = front_deg_default() if a.front_deg is None else a.front_deg
     pattern = None if a.pattern == "playlist" else a.pattern
     frames, _ = render(exe, "composite", pattern=pattern, seconds=a.seconds, fps=a.fps, front_deg=front)
     out = a.out or ROOT / f"build/preview_{a.pattern}.mp4"

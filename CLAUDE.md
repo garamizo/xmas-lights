@@ -26,9 +26,8 @@ of every bulb, so the firmware can draw space-dependent patterns.
     App at ~97.5 % of the 1.25 MB partition; if a future pattern does not fit, set
     `board_build.partitions = min_spiffs.csv` in its `platformio.ini` (1.875 MB app slots; SPIFFS shrinks to 128 KB).
     Files: `geometry.h`, `show.h`, `patterns.h`, `host/` (PC driver, FastLED stub). `just lights-layered <port>`.
-    Front (where windmill/splash/rays face): bulb 0's side (its azimuth, computed from `coordinates.h` at boot,
-    so it follows recalibration) plus `FRONT_DEG`, an offset in degrees CCW seen from above (`#define` in the
-    `.ino`, default 0, or `-DFRONT_DEG=N`). `just preview
+    Front (where windmill/splash/rays face): `FRONT_DEG`, degrees CCW seen from above from bulb 0's side
+    (the calibration puts bulb 0 on +x), `#define` in the `.ino` (default 0) or `-DFRONT_DEG=N`. `just preview
     [pattern|playlist] [seconds] [--front-deg OFFSET]` renders the firmware on the PC to `build/preview_<name>.mp4`
     (matplotlib + ffmpeg; default: playlist, 40 s, the `.ino`'s FRONT_DEG).
     Host tests (`tests/test_patterns_layered.py`) need the FastLED source: `pio pkg install -d Arduino/patterns_layered` once.
@@ -66,7 +65,7 @@ of every bulb, so the firmware can draw space-dependent patterns.
 1. Flash `calibrate_blinker` (`just pio <port> calibrate_blinker`).
 2. Record one handheld walk-around video (guide in README).
 3. `xmas-calibrate VIDEO [--header PATH] [--force]`: track blobs and decode IDs -> keyframes
-   -> pycolmap SfM on the bulbs (no room texture) -> triangulate bulbs -> orient/normalize, gap fill, quality gates ->
+   -> pycolmap SfM on the bulbs (no room texture) -> triangulate bulbs -> orient/normalize (z = walk-circle axis, bulb 0 on +x), gap fill, quality gates ->
    `<video-stem>_calib/` (report, results, snippet) and the header. Exit 0 ok, 2 gate
    failed (header untouched), 1 error.
 

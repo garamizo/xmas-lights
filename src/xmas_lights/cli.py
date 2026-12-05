@@ -11,7 +11,7 @@ import numpy as np
 from xmas_lights import CalibrationError
 from xmas_lights.blinkcode import MAX_BULBS
 from xmas_lights.export import (
-    coverage_deg, evaluate_gates, gap_fill, header_spans, normalize, orient, parse_num_leds, save_outputs, to_int8,
+    coverage_deg, evaluate_gates, face_x, gap_fill, header_spans, normalize, orient, parse_num_leds, save_outputs, to_int8,
     tree_dims, update_header, write_header_atomic)
 from xmas_lights.sfm_triangulate import bulb_keypoints, camera_centers, camera_ups, observations, run_sfm, triangulate
 from xmas_lights.track_decode import assign_ids, fit_clock, scan_video
@@ -81,6 +81,8 @@ def run(video: Path, header: Path | None, force: bool) -> int:
     if warning:
         log.warning("warning: %s", warning)
     points_tree, T = normalize(points_world, R)
+    T = face_x(T, gap_fill(points_tree)[0][0])  # bulb 0 (gap filled if unseen) on +x
+    points_tree = points_world @ T[:3, :3].T + T[:3, 3]
     centers_tree = camera_centers(cams) @ T[:3, :3].T + T[:3, 3]
     filled_pts, filled, flagged = gap_fill(points_tree)
     try:

@@ -89,6 +89,8 @@ def test_cli_full_orbit_writes_header(full_orbit, tmp_path, monkeypatch):
     got = best_z_rotation(header_cart(new, 100), truth)
     err = np.linalg.norm(got - truth, axis=1)[ok]
     assert np.quantile(err, 0.95) <= 3, np.sort(err)[-10:]
+    x0, y0, _ = header_cart(new, 100)[0]   # bulb 0 defines +x
+    assert x0 > 0 and abs(y0) <= 1
 
 
 def test_cli_half_orbit_exit_2(half_orbit, tmp_path, monkeypatch, capsys):

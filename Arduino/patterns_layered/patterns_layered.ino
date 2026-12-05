@@ -12,10 +12,9 @@
 #endif
 #define BRIGHTNESS  255  // Alexa's 100 %
 
-// Front of the tree (the direction it is viewed from), as an offset in degrees from the side where bulb 0
-// is (counter-clockwise seen from above; 0 = bulb 0 faces the viewer). Flat patterns (windmill, splash,
-// rays) use the vertical plane facing it. Bulb 0's side is computed from coordinates.h at boot, so it
-// follows recalibrations. Change it here or pass -DFRONT_DEG=N.
+// Front of the tree (the direction it is viewed from), in degrees counter-clockwise seen from above, from
+// the side where bulb 0 is: the calibration puts bulb 0 on +x, so 0 = bulb 0 faces the viewer. Flat
+// patterns (windmill, splash, rays) use the vertical plane facing it. Change it here or pass -DFRONT_DEG=N.
 #ifndef FRONT_DEG
 #define FRONT_DEG 0
 #endif
@@ -31,10 +30,8 @@ static uint32_t stats_worst_us = 0;
 void setup() {
   FastLED.addLeds<WS2811, LED_PIN, RGB>(leds, NUM_LEDS).setCorrection(TypicalLEDStrip);
   random16_add_entropy(esp_random());
-  const float front = bulb0_front_deg() + (float)(FRONT_DEG);
-  geometry_init(front);
+  geometry_init(FRONT_DEG);
   alexa_begin(BRIGHTNESS);  // also Serial.begin(115200)
-  Serial.printf("front %.1f deg (bulb 0 at %.1f, FRONT_DEG %.1f)\n", front, bulb0_front_deg(), (float)(FRONT_DEG));
   stats_start = stats_last = micros();
 }
 

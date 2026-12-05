@@ -61,6 +61,22 @@ def normalize(points_world: np.ndarray, R: np.ndarray) -> tuple[np.ndarray, np.n
     return points_world @ T[:3, :3].T + T[:3, 3], T
 
 
+
+def face_x(T: np.ndarray, p: np.ndarray) -> np.ndarray:
+    """Turn the tree frame `T` about z so the tree-frame point `p` (bulb 0) lies on +x.
+
+    `orient` fixes only the up axis; this fixes the heading, so azimuths in coordinates.h are
+    measured from bulb 0 (and FRONT_DEG in the firmware is an offset from it). A point on the
+    axis has no heading: `T` is returned unchanged."""
+    r = float(np.hypot(p[0], p[1]))
+    if not np.isfinite(r) or r < 1e-9:
+        return T
+    c, s = p[0] / r, p[1] / r
+    Rz = np.eye(4)
+    Rz[:2, :2] = [[c, s], [-s, c]]
+    return Rz @ T
+
+
 def coverage_deg(centers_tree: np.ndarray) -> float:
     az = np.sort(np.degrees(np.arctan2(centers_tree[:, 1], centers_tree[:, 0])))
     gaps = np.r_[np.diff(az), 360 - (az[-1] - az[0])]

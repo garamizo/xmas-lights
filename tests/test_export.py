@@ -10,6 +10,7 @@ from scipy.spatial.transform import Rotation
 from xmas_lights import CalibrationError
 from xmas_lights import export
 from xmas_lights.export import (
+    face_x,
     coverage_deg,
     evaluate_gates,
     gap_fill,
@@ -65,6 +66,25 @@ def test_orient_recovers_tilt():
     assert -1 <= cart[:20, 2].min() and cart[:20, 2].max() <= 1  # base ring
     assert 99 <= cart[-1, 2] <= 101  # apex
     assert np.abs(cart[-1, :2]).max() <= 2
+
+
+
+def test_face_x_turns_point_onto_plus_x():   # bulb 0 defines the x axis; only a turn about z
+    T = np.eye(4)
+    T[:3, :3] = 2 * Rotation.from_euler("z", 30, degrees=True).as_matrix()
+    T[:3, 3] = [1.0, 2.0, 3.0]
+    w = np.array([3.0, -1.0, 5.0])
+    p = T[:3, :3] @ w + T[:3, 3]
+    T2 = face_x(T, p)
+    q = T2[:3, :3] @ w + T2[:3, 3]
+    assert q[1] == pytest.approx(0, abs=1e-9) and q[0] > 0
+    assert q[2] == pytest.approx(p[2]) and np.hypot(*q[:2]) == pytest.approx(np.hypot(*p[:2]))
+    assert np.allclose(T2[2], T[2]) and np.isclose(np.linalg.det(T2[:3, :3]), np.linalg.det(T[:3, :3]))
+
+
+def test_face_x_point_on_axis_keeps_heading():
+    T = np.eye(4)
+    assert np.array_equal(face_x(T, np.array([0.0, 0.0, 4.0])), T)
 
 
 def test_orient_warns_on_disagreement():

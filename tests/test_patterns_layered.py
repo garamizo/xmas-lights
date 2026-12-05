@@ -153,29 +153,17 @@ def test_front_deg_default_parses():   # the shipped .ino, whatever FRONT_DEG it
     assert np.isfinite(front_deg_default())
 
 
-@pytest.mark.parametrize("text, offset", [("#define FRONT_DEG -45\n", -45.0),
-                                          ("// x\n  #define FRONT_DEG 135  // tuned\n", 135.0),
-                                          ("#ifndef FRONT_DEG\n#define FRONT_DEG 12.5\n#endif\n", 12.5)])
-def test_front_deg_is_offset_from_bulb0(text, offset):
-    assert front_deg_default(text) == pytest.approx(_bulb0_deg() + offset)
+@pytest.mark.parametrize("text, deg", [("#define FRONT_DEG -45\n", -45.0),
+                                       ("// x\n  #define FRONT_DEG 135  // tuned\n", 135.0),
+                                       ("#ifndef FRONT_DEG\n#define FRONT_DEG 12.5\n#endif\n", 12.5),
+                                       ("#define OTHER 3\n", 0.0)])
+def test_front_deg_parser(text, deg):   # FRONT_DEG: offset from bulb 0's side, 0 when absent
+    assert front_deg_default(text) == deg
 
 
-def _bulb0_deg():
-    c = _coordinates()
-    return float(np.degrees(np.arctan2(c[0, 1], c[0, 0])))
-
-
-def test_front_deg_defaults_to_bulb0():   # no #define: offset 0, the front is where bulb 0 is
-    assert front_deg_default("#define OTHER 3\n") == pytest.approx(_bulb0_deg())
-
-
-def test_driver_default_front_is_bulb0(exe):   # firmware (host build) and preview agree on the default
-    kw = dict(pattern="windmill", seconds=2, fps=5)
-    auto, _ = render(exe, "overlay", front_deg=None, **kw)
-    same, _ = render(exe, "overlay", front_deg=_bulb0_deg(), **kw)
-    zero, _ = render(exe, "overlay", front_deg=0.0, **kw)
-    assert np.abs(auto.astype(int) - same).max() <= 1
-    assert np.abs(auto.astype(int) - zero).max() > 50
+def test_coordinates_bulb0_on_plus_x():   # the calibration export puts bulb 0 at azimuth 0
+    x0, y0, _ = _coordinates()[0]
+    assert x0 > 0 and abs(y0) <= 1
 
 
 @pytest.mark.skipif(not shutil.which("ffmpeg"), reason="needs ffmpeg")
@@ -192,12 +180,12 @@ def test_preview_rejects_unknown_pattern(exe, args, capsys):   # a clean argpars
     assert e.value.code == 2 and "playlist" in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("args, deg", [([], None), (["--front-deg", "90"], 90.0)])   # --front-deg: offset like FRONT_DEG
+@pytest.mark.parametrize("args, deg", [([], None), (["--front-deg", "90"], 90.0)])
 def test_preview_front_deg(exe, monkeypatch, tmp_path, args, deg):
     import xmas_lights.firmware_preview as fp
     seen = {}
     monkeypatch.setattr(fp, "render", lambda *a, **k: (seen.update(k), (np.zeros((1, 1, 3), np.uint8), []))[1])
     monkeypatch.setattr(fp, "write_video", lambda frames, out, fps, front, orbit: seen.setdefault("video_front", front))
     fp.main(["playlist", "1", "--out", str(tmp_path / "p.mp4"), *args])
-    want = front_deg_default() if deg is None else _bulb0_deg() + deg
+    want = front_deg_default() if deg is None else deg
     assert seen["front_deg"] == want and seen["video_front"] == want and seen["pattern"] is None
