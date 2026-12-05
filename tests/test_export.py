@@ -11,6 +11,7 @@ from xmas_lights import CalibrationError
 from xmas_lights import export
 from xmas_lights.export import (
     face_x,
+    heading_warning,
     coverage_deg,
     evaluate_gates,
     gap_fill,
@@ -68,7 +69,6 @@ def test_orient_recovers_tilt():
     assert np.abs(cart[-1, :2]).max() <= 2
 
 
-
 def test_face_x_turns_point_onto_plus_x():   # bulb 0 defines the x axis; only a turn about z
     T = np.eye(4)
     T[:3, :3] = 2 * Rotation.from_euler("z", 30, degrees=True).as_matrix()
@@ -85,6 +85,17 @@ def test_face_x_turns_point_onto_plus_x():   # bulb 0 defines the x axis; only a
 def test_face_x_point_on_axis_keeps_heading():
     T = np.eye(4)
     assert np.array_equal(face_x(T, np.array([0.0, 0.0, 4.0])), T)
+
+
+def test_heading_warning():   # bulb 0 sets the x axis: say when it is a poor reference
+    a = np.linspace(0, 2 * np.pi, 20, endpoint=False)
+    pts = np.c_[20 * np.cos(a), 20 * np.sin(a), np.linspace(0, 100, 20)]
+    ok = np.zeros(20, bool)
+    assert heading_warning(pts, ok) is None
+    assert "not reconstructed" in heading_warning(pts, np.r_[True, ok[1:]])
+    near = pts.copy()
+    near[0, :2] = [3.0, 0.0]
+    assert "close to the vertical axis" in heading_warning(near, ok)
 
 
 def test_orient_warns_on_disagreement():

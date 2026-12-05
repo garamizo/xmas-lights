@@ -61,7 +61,6 @@ def normalize(points_world: np.ndarray, R: np.ndarray) -> tuple[np.ndarray, np.n
     return points_world @ T[:3, :3].T + T[:3, 3], T
 
 
-
 def face_x(T: np.ndarray, p: np.ndarray) -> np.ndarray:
     """Turn the tree frame `T` about z so the tree-frame point `p` (bulb 0) lies on +x.
 
@@ -75,6 +74,16 @@ def face_x(T: np.ndarray, p: np.ndarray) -> np.ndarray:
     Rz = np.eye(4)
     Rz[:2, :2] = [[c, s], [-s, c]]
     return Rz @ T
+
+
+def heading_warning(points_tree: np.ndarray, filled: np.ndarray) -> str | None:
+    """Why bulb 0 may be a poor reference for the x axis (`face_x`), or None."""
+    if filled[0]:
+        return "bulb 0 was not reconstructed; the x axis uses its position interpolated from its strip"
+    r = np.hypot(points_tree[:, 0], points_tree[:, 1])
+    if r[0] < 0.5 * np.median(r[~filled]):
+        return f"bulb 0 is close to the vertical axis (radius {r[0]:.1f}); the x axis may be noisy"
+    return None
 
 
 def coverage_deg(centers_tree: np.ndarray) -> float:

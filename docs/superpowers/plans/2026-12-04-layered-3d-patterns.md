@@ -1,5 +1,9 @@
 # Layered 3D Patterns Implementation Plan
 
+> **Superseded in part (2026-12-05):** the `-DCOMPASS` mode and measuring `FRONT_DEG` were removed. The
+> calibration now puts bulb 0 on +x and `FRONT_DEG` (default 0) is the angle from bulb 0's side; see the
+> spec's "Viewing direction (front)". This plan is kept as the record of how the sketch was built.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** a new sketch, `patterns_layered`, shows a warm glow on every bulb with twelve 3D patterns taking turns on top (30 s each, 1.5 s crossfade) and a gold star twinkle on top, plus a compass mode to set the viewing front and a host-rendered video preview.
