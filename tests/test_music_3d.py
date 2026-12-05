@@ -4,6 +4,7 @@ The fixture `tests/data/music_golden.npz` and `Arduino/music_3d/model_data.h` ar
 `xmas-music-export`; only `test_regenerates_byte_for_byte` needs madmom (at the pinned commit).
 """
 import hashlib
+import re
 import shutil
 from pathlib import Path
 
@@ -927,3 +928,67 @@ def test_conf_digital_silence(host, clip):
     assert np.isfinite(r).all()
     assert not (r[:, 8].astype(bool) & ~r[:, 9].astype(bool) & (ref <= -60)).any()
     assert not r[:300, 8].any() and not d["emitted"][:300].any()
+
+
+# --- Task 8: sample clock (DMA-stamped capture times) ----------------------------------------------
+
+def _clock(host, script):
+    """Replay a script of (kind, n, t_us) through the driver's `clock` mode: kind 1 = a DMA buffer of n
+    samples completed at t_us, 2 = n samples dropped (queue overflow), 3 = the task reads n samples.
+    Returns one row per completed hop: (t_end_us as int64, samples lost before it)."""
+    recs = [[k, n, *music._split_us(t)] for k, n, t in script]
+    rows = music.run_host(host, "clock", np.asarray(recs, np.float32), cols=3)
+    return rows[:, 0].astype(np.int64) * 16777216 + rows[:, 1].astype(np.int64), rows[:, 2]
+
+
+def _behind_script(nbuf, lag, drop_at=None, reads=(441,)):
+    """DMA buffers every 10 ms; the reader starts `lag` buffers behind; optional drop after buffer drop_at."""
+    s = []
+    for i in range(nbuf):
+        t = 1_000_000 + 10_000 * (i + 1)
+        s.append((1, 441, t))
+        if drop_at is not None and i == drop_at:
+            s.append((2, 441, 0))
+        if i >= lag:
+            s += [(3, r, 0) for r in reads]
+    return s
+
+
+@needs_cxx
+def test_sample_clock(host):
+    t0 = 1_000_000
+    # steady 10 ms reads: each hop ends at its own DMA stamp, 10000 us apart
+    t, lost = _clock(host, _behind_script(10, 0))
+    assert np.array_equal(t, t0 + 10_000 * np.arange(1, 11)) and not lost.any()
+    # a consumer 40 ms (4 buffers) behind: every hop is 40 ms older than the newest DMA stamp
+    t, lost = _clock(host, _behind_script(14, 4))
+    newest = t0 + 10_000 * np.arange(5, 15)
+    assert np.array_equal(t, newest - 40_000) and not lost.any()
+    assert np.array_equal(t, t0 + 10_000 * np.arange(1, 11))
+    # partial reads (100 + 341 samples) give the same times as whole hops
+    t2, _ = _clock(host, _behind_script(14, 4, reads=(100, 341)))
+    assert np.array_equal(t2, t)
+    # a drop of 441 samples (the oldest queued buffer) moves every later hop exactly 10 ms later. The read
+    # that sees the drop is discarded with it (it cannot tell which side of the gap its samples are on).
+    td, lost = _clock(host, _behind_script(14, 4, drop_at=7))
+    k = 3  # hops completed before the drop is seen (reads after buffers 4, 5, 6)
+    assert len(td) == len(t) - 1
+    assert np.array_equal(td[:k], t[:k])
+    assert lost[k] == 441 + 441 and not np.delete(lost, k).any()
+    assert np.array_equal(td[k:], t[k + 1:] + 10_000)
+    # a drop seen in the middle of a hop discards the partial hop with it (lost = drop + partial hop)
+    s = [(1, 441, t0 + 10_000), (3, 100, 0), (1, 441, t0 + 20_000), (2, 441, 0), (3, 341, 0),
+         (1, 441, t0 + 30_000), (3, 441, 0)]
+    t, lost = _clock(host, s)
+    assert len(t) == 1 and lost[0] == 441 + 441
+    assert t[0] == t0 + 30_000  # the read index skipped the dropped buffer: 3 buffers in, 3 accounted
+
+
+def test_core_has_no_board_includes():
+    """The host-compiled core must not include Arduino, FreeRTOS or ESP-IDF headers (board code lives in
+    audio_task.* and music_3d.ino)."""
+    fw = ROOT / "Arduino" / "music_3d"
+    bad = re.compile(r'#\s*include\s*[<"](Arduino|freertos/|esp_|driver/|FastLED|soc/|hal/)', re.I)
+    for name in ("beat_tracker.h", "beat_tracker.cpp", "fft.h", "wave.h", "sample_clock.h", "model_data.h"):
+        hits = [ln for ln in (fw / name).read_text().splitlines() if bad.search(ln)]
+        assert not hits, (name, hits)

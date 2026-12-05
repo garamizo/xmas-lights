@@ -55,9 +55,10 @@ struct ShowMix {
 
 class WaveShow {
  public:
-  // A beat event (capture time t_us, strength 0..1). `period_s` is the tracker's last tempo (the event's own
+  // A beat event (capture time t_us; strength 0..1, the event's own, no default: a forgotten argument would
+  // draw every beat at full strength). `period_s` is the tracker's last tempo (the event's own
   // period_s, gated beats included); it sets the downbeat band's speed.
-  void on_beat(int64_t t_us, bool downbeat, float period_s, float strength = 1.f) {
+  void on_beat(int64_t t_us, bool downbeat, float period_s, float strength) {
     for (int k = 0; k < 2; k++) {
       beat_[k] = beat_[k + 1];
       str_[k] = str_[k + 1];

@@ -39,6 +39,10 @@
 //             > 0 a short gap of that many frames before the hop, < 0 a full reset); out: one row of 12 per
 //             hop: calm, stopped, ended, contrast, periodicity, strength, stop_ref_db, history_len,
 //             score_pending, sure, unsure, has_beat.
+//   clock     in: records of 4 floats (kind, n, t_hi, t_lo), t = int64 us as above. kind 1 = a DMA buffer of n
+//             samples completed at t (SampleClock::on_dma with the running total), 2 = n samples dropped
+//             (on_drop), 3 = the audio task reads n samples (HopAssembler, split at hop ends). out: one row
+//             of 3 per completed hop: t_end_hi, t_end_lo, samples lost since the previous hop (0 = none).
 //   All modes also accept stop=0|1 (TrackerConfig::stop_gate, default 1).
 #include <stdio.h>
 #include <stdlib.h>
@@ -47,6 +51,7 @@
 #include <vector>
 
 #include "beat_tracker.h"
+#include "sample_clock.h"
 #include "wave.h"
 
 static std::vector<float> read_f32(const char* path) {
@@ -251,6 +256,34 @@ int main(int argc, char** argv) {
       float d = 0.f;
       for (int k = 0; k < music::kBands; k++) d += trk.front().features()[music::kBands + k];
       row(d);
+    }
+  } else if (!strcmp(mode, "clock")) {
+    static music::SampleClock clk;
+    music::HopAssembler hop;
+    uint64_t received = 0;
+    uint32_t lost = 0;
+    for (size_t i = 0; i + 4 <= in.size(); i += 4) {
+      const int kind = (int)in[i];
+      long n = (long)in[i + 1];
+      if (kind == 1) {
+        received += (uint64_t)n;
+        clk.on_dma(received, t64(in[i + 2], in[i + 3]));
+      } else if (kind == 2) {
+        clk.on_drop((uint32_t)n);
+      } else {
+        while (n > 0) {
+          const long k = n < music::HopAssembler::kHopSamples - hop.fill()
+                             ? n : music::HopAssembler::kHopSamples - hop.fill();
+          n -= k;
+          lost += hop.on_read(clk, (int)k);
+          if (hop.full()) {
+            put_t(out, hop.hop_end_us(clk));
+            out.push_back((float)lost);
+            lost = 0;
+            hop.next_hop();
+          }
+        }
+      }
     }
   } else {
     fprintf(stderr, "unknown mode %s\n", mode);

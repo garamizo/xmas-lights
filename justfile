@@ -67,14 +67,19 @@ pio *args:
       if (( ${#ports[@]} )); then printf '  %s\n' "${ports[@]}"; else echo "  none found (board plugged in?)"; fi
       echo "sketches:"
       for f in Arduino/*/platformio.ini; do f=${f%/platformio.ini}; echo "  ${f#Arduino/}"; done
-      echo "  (patterns_3d, patterns_layered and patterns_1d need Arduino/common/credentials.h)"
+      echo "  (patterns_3d, patterns_layered, patterns_1d and music_3d need Arduino/common/credentials.h)"
       echo "flags:"
       echo "  -DLED_PIN=N         data GPIO (default 13)"
       echo "  -DLED_COUNT=N       bulb count (default 450); calibrate_blinker: 1-512, must match coordinates.h"
-      echo "  -DLED_BRIGHTNESS=N  1-255, calibrate_blinker and strip_test (default 255), patterns_1d (default 128)"
+      echo "  -DLED_BRIGHTNESS=N  1-255, calibrate_blinker, strip_test and music_3d (default 255), patterns_1d (default 128)"
       echo "  -DFRONT_DEG=N       patterns_layered: viewing direction, degrees CCW from +x seen from above (default in the .ino)"
       echo "  -DCOMPASS           patterns_layered: show the eight azimuth sectors to measure FRONT_DEG"
       echo "  -DLED_GREEN=N, -DLED_RED=N  1-255, calibrate_blinker code colours (default 255)"
+      echo "  -DMIC_SCK=N, -DMIC_WS=N, -DMIC_SD=N  music_3d: INMP441 microphone GPIOs (default 26, 25, 33)"
+      echo "  -DMIC_GAIN_DB=N     music_3d: fixed microphone gain in dB (default: automatic gain)"
+      echo "  -DSILENCE_DBFS=N    music_3d: no beats below this input level (default -60)"
+      echo "  -DMUSIC_DEBUG=1     music_3d: audio and draw stats on serial once per second"
+      echo "  -DMUSIC_FAKE_I2S_FAIL=N  music_3d: the first N microphone inits fail (bring-up test)"
     }
     if [[ $# -eq 0 ]]; then usage; exit 0; fi
     port="$1"; sketch="${2-}"; shift; shift || true
@@ -100,6 +105,13 @@ lights-layered *args:
     if [[ $# -eq 0 ]]; then exec {{just_executable()}} pio; fi
     port="$1"; shift
     exec {{just_executable()}} pio "$port" patterns_layered "$@"
+
+# Flash the music-reactive show (INMP441 microphone, beat tracker, wave show), with Alexa: `just lights-music <port> [-D flags]`
+lights-music *args:
+    #!/usr/bin/env bash
+    if [[ $# -eq 0 ]]; then exec {{just_executable()}} pio; fi
+    port="$1"; shift
+    exec {{just_executable()}} pio "$port" music_3d "$@"
 
 # Render a pattern or the whole playlist (default, 40 s) on the PC into build/preview_<name>.mp4: `just preview [pattern|playlist] [seconds] [--out P] [--fps N] [--front-deg D] [--orbit]`
 preview *args:

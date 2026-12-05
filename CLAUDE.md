@@ -33,7 +33,20 @@ of every bulb, so the firmware can draw space-dependent patterns.
     [pattern|playlist] [seconds] [--front-deg D]` renders the firmware on the PC to `build/preview_<name>.mp4`
     (matplotlib + ffmpeg; default: playlist, 40 s, FRONT_DEG from the `.ino`).
     Host tests (`tests/test_patterns_layered.py`) need the FastLED source: `pio pkg install -d Arduino/patterns_layered` once.
-  - `common/` — shared by `patterns_3d`, `patterns_layered` and `patterns_1d`: `alexa.h` (Alexa on/off + brightness,
+  - `music_3d/` — PlatformIO music-reactive show: INMP441 I2S mic (SCK 26, WS 25, SD 33, L/R to GND) ->
+    "madmom lite" beat tracker on core 0 (`audio_task.cpp`: IDF std I2S driver, 8 x 441-frame DMA, hops dated
+    by `sample_clock.h` from DMA completion stamps, gaps -> `BeatTracker::discontinuity`, init retry every 5 s)
+    -> beat events (queue, depth 16) and a one-slot `ShowStatus` mailbox -> the draw loop on core 1 (`wave.h`:
+    wave show mixed with the calm show). Host-compilable core (no Arduino/IDF includes): `beat_tracker.h/.cpp`
+    (front end, LSTM, online DBN, downbeat vote, level/AGC/silence gate, beat confidence, stop gate), `fft.h`,
+    `wave.h`, `sample_clock.h`; `model_data.h` is generated (`xmas-music-export`, never hand-edit). Python twin
+    and exporter `src/xmas_lights/music.py`; tests `tests/test_music_3d.py` compile `tests/music_host.cpp` with
+    the core and compare with the golden fixture `tests/data/music_golden.npz`. `min_spiffs.csv` partitions
+    (app ~72 % of 1.875 MB); the ~80 kB `BeatTracker` is heap-allocated at boot (`audio_reserve()`, before WiFi):
+    as a static it overflows the ESP32's .bss segment. Flags `-DMIC_SCK/WS/SD`, `-DMIC_GAIN_DB` (unset = AGC),
+    `-DSILENCE_DBFS` (-60), `-DMUSIC_DEBUG=1`, `-DMUSIC_FAKE_I2S_FAIL=N`. `just lights-music <port>`.
+    Model CC BY-NC-SA 4.0 (non-commercial).
+  - `common/` — shared by `patterns_3d`, `patterns_layered`, `patterns_1d` and `music_3d`: `alexa.h` (Alexa on/off + brightness,
     background WiFi, Sinric Pro in its own core-0 task; patterns run without WiFi) and
     `credentials.h` (`WIFI_SSID`, `WIFI_PASS`, `APP_KEY`, `APP_SECRET`, `LIGHT_ID`; gitignored,
     template `credentials.example.h`).
@@ -81,6 +94,13 @@ Legacy: static videos + `notebooks/bundle_adjust_tree.ipynb` (`core.py`, `ba.py`
   and only `f` is refined in BA.
 - Tests: `.env/bin/pytest -q` (full suite ~6 min; the real-SfM test is `slow`, `-m "not slow"` to skip).
 - Never subclass cv2 native types (heap corruption).
+- madmom (only for regenerating `model_data.h` and the music fixture) installs from git only, pinned to
+  `music.MADMOM_COMMIT` (also in `model_data.h`): `pip install cython setuptools numpy`, then
+  `pip install --no-build-isolation "madmom @ git+https://github.com/CPJKU/madmom@<commit>"`. Tests and normal
+  installs never import it (lazy imports in `music.py`).
+- madmom framing: the tracker uses `origin='online'` (frame i ends at sample i*441; madmom's default centres
+  frames and reads 23 ms of future audio). The C++ frame ends at the newest sample of each pushed hop, so
+  conformance drivers feed `zeros(440) ++ x` (whole hops only) to get madmom's frames of `x` frame for frame.
 
 ## Setup
 
