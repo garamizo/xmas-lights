@@ -301,11 +301,12 @@ def aubio_tempo(name, win=1024, meter="auto", floor_db=-50):
 
 
 def madmom_online(name, meter="auto"):
-    """madmom RNN (unidirectional, online) + online DBN beat tracker; downbeat by downbeat_vote. PC-class only."""
+    """madmom RNN (unidirectional, online, all 8 networks) + online DBN beat tracker, past-only frames as when
+    streaming; downbeat by downbeat_vote. PC-class only."""
     from madmom.audio.signal import Signal
     from madmom.features.beats import RNNBeatProcessor, DBNBeatTrackingProcessor
     sig = Signal(load(name, 44100), sample_rate=44100, num_channels=1)
-    act = RNNBeatProcessor(online=True)(sig)
+    act = RNNBeatProcessor(online=True, origin="online")(sig)
     dbn = DBNBeatTrackingProcessor(fps=100, online=True)
     t = np.asarray(dbn.process_online(act, reset=True), float)
     fr = front(name)
@@ -324,15 +325,16 @@ def _quantize(nn, bits=8):
                     setattr(g, k, (np.round(w / sc) * sc).astype(w.dtype))
 
 
-def madmom_lite(name, net=0, bits=8, meter="auto"):
+def madmom_lite(name, net=0, bits=8, meter="auto", origin="online"):
     """What an ESP32 port of madmom would run: ONE of the 8 online beat networks (3 x 25-unit LSTM, 30k weights,
     rounded to `bits`-bit integers: ~29 KiB), 44.1 kHz, one 2048-point FFT per 10 ms, the online DBN beat tracker
-    (5.6k states); downbeat by downbeat_vote. Models CC BY-NC-SA (non-commercial use)."""
+    (5.6k states); downbeat by downbeat_vote. origin "online": each 2048-sample frame ends at its timestamp, as on
+    the board (madmom's default centres it: 23 ms of future audio). Models CC BY-NC-SA (non-commercial use)."""
     from madmom.models import BEATS_LSTM
     from madmom.audio.signal import Signal
     from madmom.features.beats import RNNBeatProcessor, DBNBeatTrackingProcessor
     net, bits = int(net), int(bits)
-    proc = RNNBeatProcessor(online=True, nn_files=[BEATS_LSTM[net]])
+    proc = RNNBeatProcessor(online=True, nn_files=[BEATS_LSTM[net]], origin=origin)
     if bits < 32:
         for n in proc.processors[-1].processors[0].processors:
             _quantize(n, bits)
