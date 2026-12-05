@@ -18,6 +18,8 @@
 #include <esp_heap_caps.h>
 #include <esp_http_server.h>
 #include <esp_timer.h>
+#include <stdarg.h>
+#include <stdio.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -178,22 +180,47 @@ esp_err_t on_page(httpd_req_t* req) {
   return httpd_resp_send(req, (const char*)kPortalPageGz, (ssize_t)kPortalPageGzLen);
 }
 
+// Collects text into a fixed buffer and sends it as response chunks. Every append is formatted into a small
+// scratch first and copied only when it fits (flushing first if needed), so n never passes the buffer.
+struct ChunkWriter {
+  httpd_req_t* req = nullptr;
+  char buf[512];
+  size_t n = 0;
+  bool ok = true;
+  void add(const char* fmt, ...) __attribute__((format(printf, 2, 3))) {
+    if (!ok) return;
+    char s[64];
+    va_list ap;
+    va_start(ap, fmt);
+    const int w = vsnprintf(s, sizeof s, fmt, ap);
+    va_end(ap);
+    if (w < 0 || (size_t)w >= sizeof s) {  // never for this handler's appends; fail rather than truncate
+      ok = false;
+      return;
+    }
+    if (n + (size_t)w > sizeof buf) flush();
+    if (!ok) return;
+    memcpy(buf + n, s, (size_t)w);
+    n += (size_t)w;
+  }
+  void flush() {
+    if (ok && n > 0) ok = httpd_resp_send_chunk(req, buf, (ssize_t)n) == ESP_OK;
+    n = 0;
+  }
+};
+
 // {"bulbs": [[x,y,z],...], "xmas_hues": [...]}, streamed in chunks (no buffer for the whole ~10 kB).
 esp_err_t on_data(httpd_req_t* req) {
   httpd_resp_set_type(req, "application/json");
   httpd_resp_set_hdr(req, "Cache-Control", "no-store");
-  char buf[512];
-  int n = snprintf(buf, sizeof buf, "{\"bulbs\": [");
-  for (int i = 0; i < NUM_LEDS; i++) {
-    if (n > (int)sizeof buf - 24) {  // room for one more bulb: "[-128,-128,-128]," is 17 chars
-      if (httpd_resp_send_chunk(req, buf, n) != ESP_OK) return ESP_FAIL;
-      n = 0;
-    }
-    n += snprintf(buf + n, sizeof buf - n, "%s[%d,%d,%d]", i ? "," : "", cartesian[i][0], cartesian[i][1],
-                  cartesian[i][2]);
-  }
-  n += snprintf(buf + n, sizeof buf - n, "], \"xmas_hues\": [0.0, 0.33, 0.12, 0.58]}");
-  if (httpd_resp_send_chunk(req, buf, n) != ESP_OK) return ESP_FAIL;
+  ChunkWriter w;
+  w.req = req;
+  w.add("{\"bulbs\": [");
+  for (int i = 0; i < NUM_LEDS; i++)
+    w.add("%s[%d,%d,%d]", i ? "," : "", cartesian[i][0], cartesian[i][1], cartesian[i][2]);
+  w.add("], \"xmas_hues\": [0.0, 0.33, 0.12, 0.58]}");
+  w.flush();
+  if (!w.ok) return ESP_FAIL;
   return httpd_resp_send_chunk(req, nullptr, 0);
 }
 
