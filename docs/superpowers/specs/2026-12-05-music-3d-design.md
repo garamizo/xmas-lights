@@ -40,8 +40,6 @@ chose it. Use is non-commercial, so madmom's CC BY-NC-SA models may be used and 
 - The hand-made BTrack-like tracker as a firmware fallback.
 - Predictive firing to cancel latency (see Latency).
 - Changing `patterns_3d`, `patterns_1d`, `alexa.h` or their partition tables.
-- Calibrating bulbs 400-449 (`coordinates.h` lists 400 positions for `NUM_LEDS` 450; the other 50
-  are zero-filled, so they sit at the base and light with the bottom of the band).
 - Replacing Sinric Pro (Espalexa saves ~145 KB but is not needed after the partition change).
 
 ## Anti-goals
@@ -109,17 +107,34 @@ alexa.h: Sinric Pro task on core 0 (priority 1), sets FastLED brightness only (a
 
 ### Audio front end (must match madmom exactly where marked =madmom)
 
-- I2S: Arduino-ESP32 3.x `ESP_I2S` (`I2SClass`), standard Philips mode, 44100 Hz, 32-bit slots, mono
-  left. INMP441 data is 24-bit left-justified: sample = `(int32 >> 8) / 2^23` as float in [-1, 1).
-  DMA buffering of at least 60 ms so core-0 WiFi bursts cannot overrun it.
+- I2S: the ESP-IDF standard-mode driver directly (`driver/i2s_std.h`: `i2s_new_channel`,
+  `i2s_channel_init_std_mode`, `i2s_channel_read`), not Arduino's `ESP_I2S`/`I2SClass`, whose DMA depth
+  is fixed at 6 x 240 frames (~33 ms, `ESP_I2S.cpp` `I2S_DEFAULT_CFG`) with no setter. Philips mode,
+  44100 Hz, 32-bit slots, mono left, `dma_desc_num` x `dma_frame_num` >= 60 ms (e.g. 8 x 441 = 80 ms) so
+  core-0 WiFi bursts cannot overrun it; an `on_recv_q_ovf` callback counts overruns. INMP441 data is
+  24-bit left-justified: sample = `(int32 >> 8) / 2^23` as float in [-1, 1).
+- Hop assembly and time: the task reads until it holds exactly 441 new samples (read timeout 50 ms).
+  Each hop gets a capture time from a sample clock: `t_end_us = t_anchor_us + 1e6 * samples_since_anchor
+  / 44100`, anchored at start to `esp_timer_get_time()` minus the audio still queued in DMA, and
+  re-anchored after any discontinuity or when it drifts more than 20 ms from `esp_timer` (checked once a
+  second). Events carry this capture time, never the processing time, so late-processed audio is not
+  dated as current.
+- Discontinuities (an overrun, a read error or timeout): count it; up to 100 ms lost: reset the frame
+  ring buffer and the previous-spectrum (difference) state, re-anchor the clock, keep the LSTM, DBN and
+  downbeat state; more than 1 s lost (or 10 discontinuities in 10 s): also reset the LSTM state, the DBN
+  to its initial distribution, the minimum-interval rule and the downbeat votes, and drop queued events.
+- I2S init failure (channel create or init returns an error): print it on serial, run the idle show
+  (below) and retry every 5 s. Alexa keeps working.
 - DC removal: one-pole high-pass at ~10 Hz (the INMP441 has a DC offset; the filterbank starts at
   30 Hz so this does not change features in the passband). Not in the conformance path (see Tests).
 - Level meter: RMS over the last 250 ms of the high-passed, pre-gain signal, in dBFS.
-- AGC: gain g so the slow RMS (time constant ~3 s) approaches -20 dBFS (the spike's songs sit near
-  there; madmom's `log10(1 + x)` features depend on absolute level). Gain limited to 0..+40 dB, frozen
-  while the silence gate is closed. A `-DMIC_GAIN_DB=<n>` flag replaces the AGC with a fixed gain
-  (bring-up, and for comparing). The AGC is applied before the ring buffer; conformance tests run with
-  gain fixed at 0 dB.
+- AGC: gain g so the RMS approaches -20 dBFS (the spike's songs sit near there; madmom's `log10(1 + x)`
+  features depend on absolute level). Range -20..+40 dB (attenuates loud input too). Gain changes are
+  smoothed: down (input got louder than target + 6 dB) with a 0.3 s time constant, up with 3 s, and
+  frozen while the silence gate is closed. A `-DMIC_GAIN_DB=<n>` flag replaces the AGC with a fixed gain
+  (bring-up, and for comparing). The AGC is applied before the ring buffer; the level meter, gate and AGC
+  live in the host-compilable core (below) so they are tested; conformance tests run with gain fixed at
+  0 dB.
 - Framing (=madmom, online): hop 441 samples (100 frames/s), frame 2048 samples ending at the newest
   sample (`FramedSignalProcessor(origin='online')`; madmom's default centres the frame on its
   timestamp and so reads 23 ms of future audio; the spike's final numbers use `online`).
@@ -158,36 +173,45 @@ alexa.h: Sinric Pro task on core 0 (priority 1), sets FastLED brightness only (a
 - Forward step per frame: `fwd[s] = obs(s) * sum_k prev[states[k]] * prob[k]` over `k` in
   `pointers[s]..pointers[s+1]`, then normalise to sum 1. Initial distribution uniform. float32 on the
   board (madmom uses float64; tests allow for it, below).
-- Beat decision (=madmom `process_online`): state = argmax(fwd); a beat when that state's observation
-  pointer is 1, reported at `(frame index) / 100` s only if at least `60 / 215` s after the last
-  reported beat (madmom's rule, which also skips the very first candidate). Tempo = 60 / (this beat -
-  last beat).
+- Beat decision (=madmom `process_online`): state = argmax(fwd); a candidate when that state's
+  observation pointer is 1, at time `frame / 100` s (frame counted from the tracker's start or last full
+  reset). With `last_beat` starting at 0 s, a candidate is reported when `t >= last_beat + 60 / 215`,
+  then `last_beat = t`. So no candidate before 0.279 s is reported, and the first one after it is (a
+  probe with strong activations every 50 frames reports 0.50, 1.00, 1.50 s). Tempo = 60 / (this beat -
+  previous reported beat). The board stamps each beat with its frame's capture time (above).
 - Silence gate (not madmom): a reported beat is dropped while the level meter is below
   `SILENCE_DBFS` (default -60, `-DSILENCE_DBFS=`). The DBN keeps running so it stays locked.
-- Beat strength = the network activation at the beat frame (0..1), used for the burst size.
+- Beat strength is 1 for every beat in v1: the owner judged the show in the player with madmom lite's
+  beats, which carried no strength (the spike's `_ev` fills ones), so every burst had the full radius.
 
-### Downbeat
+### Downbeat (a revised, causal version of the spike's vote)
 
-The spike's `downbeat_vote` (`spikes/music_beat/beatlab.py`), ported, with features recomputed from
-this front end so it needs no second STFT:
+The spike's `downbeat_vote` (`spikes/music_beat/beatlab.py`) used its own 16 kHz / 512-point front end,
+librosa chroma and a whole-song percentile for the bass (which needs the future). The firmware uses a
+revised, causal vote on this front end's features, so it needs no second STFT:
 
-- At each beat j: bass onset strength = sum over the frames `[j-3, j+2]` of the positive log-magnitude
-  difference in bins 30-200 Hz; chroma = per frame, the energy `|X|²` of bins 60 Hz-5 kHz summed into
-  12 pitch classes by nearest semitone (A4 = 440 Hz), normalised to sum 1.
-- When beat j arrives, beat j-1's vote is complete: `v = 0.5 * bass(j-1) / bass_p90 + 4.0 * (1 - cos(chroma
-  mean over [j-2, j-1], chroma mean over [j-1, j]))`, where `bass_p90` is a running 90th percentile
-  (or a slow running max) of bass strength. Votes accumulate per bar position for meters 3 and 4 with
-  decay 0.85 per bar; meter "auto" picks 3 when its contrast exceeds 1.25 x that of 4 (after 8
-  beats); a beat is a downbeat when its position (beat index mod meter) has the most votes (from the
-  5th beat on).
-- Known weak (spike: downbeat F 0.33 with madmom lite's beats; fails on the electronic track and the
-  waltz). The Python twin (`xmas_lights.music`, below) uses the same definitions so the C++ can be
-  compared exactly.
+- Bass onset per frame = the sum of the 162-feature vector's difference half (`log10(1 + x)` scale) over
+  the bands whose centre frequency is <= 200 Hz. Bass strength of beat j = the sum of that over frames
+  `[j-3, j+2]` (2 frames after the beat: the vote for beat j is only used from beat j+1 on, so this is
+  causal).
+- Chroma per frame = the energy `|X|²` of FFT bins 60 Hz-5 kHz summed into 12 pitch classes by nearest
+  semitone (A4 = 440 Hz), normalised to sum 1.
+- Normalisation: `bass_ref` = a running max of beat bass strength that decays by 0.995 per beat (floor
+  1e-6); the bass term is `bass(j) / bass_ref`.
+- When beat j arrives, beat j-1's vote is complete: `v = 0.5 * bass(j-1) / bass_ref + 4.0 * (1 -
+  cos(chroma mean over [j-2, j-1], chroma mean over [j-1, j]))`. Votes accumulate per bar position for
+  meters 3 and 4 with decay 0.85 per bar; meter "auto" picks 3 when its contrast `(max - mean) / mean`
+  exceeds 1.25 x that of 4 (from the 8th beat); a beat is a downbeat when its position (beat index mod
+  meter) has the most votes (from the 5th beat on).
+- Quality bar (test 8): with the C++ beats on the spike's five songs and two mixes, mean downbeat F >=
+  0.33 (the spike's madmom lite figure). The waltz's result is reported separately (the spike failed it).
+  If the revised vote falls short, tuning its weights and decays is in scope; the chosen values are
+  then written back into this section and the Python twin.
 
 ### Light show: wave
 
 Exactly the spike's `colors(..., "wave")` (`beatlab.py`), on bulb positions from `coordinates.h`
-(int8 x, y, z with z up; only the first 400 rows are calibrated):
+(int8 x, y, z with z up; all 450 rows calibrated since `master`'s faf3b52, merged into this branch):
 
 - `z_n = z / max(z)`. Bar colour = HSV(hue `XMAS_HUES[bars % 4]`, saturation 0.9), hues
   `[0.0, 0.33, 0.12, 0.58]` (red, green, gold, ice blue); `bars` = downbeats so far. Base glow 0.02
@@ -197,15 +221,16 @@ Exactly the spike's `colors(..., "wave")` (`beatlab.py`), on bulb positions from
   `h = 0.7 * min(1, a / (1.1 P))`, fade `(1 - a / 1.6P)^1.5`, add
   `fade * (exp(-((z_n - h) / 0.09)^2) + 0.35 * [z_n < h]) * bar colour`.
 - Burst on every beat (downbeats too), for the last 3 beats younger than 0.9 s: centre bulb
-  `((round(t_ms) * 2654435761) mod 2^32) * N >> 32` (t = the beat's time in ms since boot, N = 400
-  calibrated bulbs), radius `32 * (1 - exp(-a / 0.18)) * (0.6 + 0.4 * strength)`, add
+  `((round(t_ms) * 2654435761) mod 2^32) * N >> 32` (t = the beat's capture time in ms since boot,
+  N = `NUM_LEDS`), radius `32 * (1 - exp(-a / 0.18)) * (0.6 + 0.4 * strength)` (= 32 with strength 1), add
   `1.5 * (exp(-((d - r) / 6)^2) * (1 - a / 0.9)^2 + exp(-(d / 8)^2) * exp(-a / 0.08)) * (0.6 * bar colour + 0.4)`
   (d = distance to the centre bulb in coordinate units).
 - Clip to [0, 1], scale to 0..255 per channel. `FastLED.setCorrection(TypicalLEDStrip)` as
   `patterns_3d`; brightness from `alexa.h` (`LED_BRIGHTNESS` = Alexa's 100 %, default 255). No gamma in
   v1; tune on the tree.
-- Event times on the board are `esp_timer` microseconds of the frame's end; the draw loop renders at
-  `now`, so latency = frame-end-to-detection (below) + draw.
+- Event times on the board are the frame's capture time in `esp_timer` microseconds; the draw loop
+  renders at `now`, so latency = capture-to-detection (below) + draw.
+- Idle show: IDLE_DECISION (see "Open for the owner").
 
 ### Tasks, timing, memory
 
@@ -213,12 +238,16 @@ Exactly the spike's `colors(..., "wave")` (`beatlab.py`), on bulb positions from
   is the Arduino loop on core 1 (as `patterns_3d`). Events cross cores through a small FreeRTOS queue
   (depth ~16, non-blocking send; a full queue drops the oldest).
 - Budget (estimate, to be measured): per 10 ms hop ~80k float operations (FFT ~25k, filterbank ~1k,
-  LSTM ~30k MAC, DBN ~9k, rest small) -> 2-4 ms on core 0. Pass mark: mean < 5 ms, max < 9 ms per hop,
-  no I2S overruns over 10 minutes of music.
+  LSTM ~30k MAC, DBN ~9k, rest small) -> 2-4 ms on core 0. Pass marks over 10 minutes of music:
+  audio hop mean < 5 ms and max < 9 ms; no I2S overruns; draw-frame interval p99 < 25 ms and max
+  < 40 ms; event age at first display (capture time to the frame that first shows it) p95 < 60 ms.
+  The same marks hold while WiFi drops and reconnects (router off/on), Sinric Pro reconnects, and Alexa
+  on/off and dimming commands are sent during playback.
 - RAM: int8 weights ~30 KB, DBN forward vectors 2 x 22 KB, transition tables (float32 + uint16)
   <= 65 KB (less if compacted), FFT and frame buffers ~24 KB: target <= 160 KB. Pass mark: free heap
   after boot (WiFi and Sinric connected) >= 40 KB, printed at boot.
-- Flash: pass mark < 70 % of the 1.875 MB slot.
+- Flash: `patterns_3d` is already 1.26 MB, so `music_3d` is expected near 1.4 MB. Pass mark: < 85 % of
+  the 1.875 MB slot (compact the DBN tables first if it is over).
 
 ### Latency
 
@@ -230,17 +259,19 @@ A later version may fire early from the DBN's tempo (non-goal now).
 ### Bring-up and debugging
 
 - Serial (115200) at boot: free heap, partition, mic pins, gain mode.
-- `-DMUSIC_DEBUG=1`: once per second, the audio task's mean/max hop time, I2S overruns, level dBFS,
-  AGC gain, tempo, beats and downbeats in that second.
+- `-DMUSIC_DEBUG=1`: once per second, the audio task's mean/max hop time, I2S overruns and
+  discontinuities, level dBFS, AGC gain, tempo, beats and downbeats in that second, the draw loop's
+  p99/max frame interval and the p95 event age.
 
 ### Files
 
 - `Arduino/music_3d/`: `platformio.ini` (`src_dir = .`, `min_spiffs.csv`, the pinned libraries),
-  `music_3d.ino` (setup, draw loop, wave), `beat_tracker.h/.cpp` (front end, network, DBN, downbeat;
-  no Arduino or FreeRTOS includes, so the host can compile it), `audio_task.h/.cpp` (I2S, AGC, gate,
-  queue; board only), `model_data.h` (generated: weights, scales, filterbank, DBN tables, licence and
-  attribution comment, source model and exporter version). Includes `../patterns_3d/coordinates.h`
-  and `../common/alexa.h`.
+  `music_3d.ino` (setup, draw loop), `wave.h` (the wave colours, host-compilable),
+  `beat_tracker.h/.cpp` (level meter, gate, AGC, front end, network, DBN, downbeat, discontinuity
+  resets; no Arduino or FreeRTOS includes, so the host can compile it), `audio_task.h/.cpp` (I2S,
+  sample clock, queue; board only), `model_data.h` (generated: weights, scales, filterbank, DBN tables,
+  licence and attribution comment, the model file's SHA-256, the madmom commit, the exporter version).
+  Includes `../patterns_3d/coordinates.h` and `../common/alexa.h`.
 - `src/xmas_lights/music.py`: the Python twin and exporter. `export_header(path)` writes
   `model_data.h` from madmom; `golden(path)` writes the test fixture; `downbeat_vote` and
   `wave_colors` twins matching the C++ definitions above. Imports madmom lazily (only the exporter
@@ -249,12 +280,14 @@ A later version may fire early from the DBN's tempo (non-goal now).
   from a seed by `music.py`: kick/snare/hat pattern at 128 bpm in 4/4 with a bass line and chord
   changes every bar, then 2 s of near-silence), and for it madmom's per-frame features (162), the int8
   network's activations, the DBN's beat frames, the downbeat flags, and wave colours at a few hundred
-  instants.
+  instants. The fixture stores its own copy of the bulb positions used for the colours, so a later
+  `xmas-calibrate` run that rewrites `coordinates.h` does not break it.
 - `tests/test_music_3d.py`: host compile of `beat_tracker.cpp` with `c++` (skipped without a compiler,
   like `test_blinkcode.py`) plus a small C++ driver; Python-only tests of `music.py`.
 - `justfile`: `lights-music *args` (like `lights-3d`), and `just pio` lists `music_3d` and its flags.
 - `pyproject.toml`: an optional extra `music = ["librosa"]`; madmom documented as a manual git install
-  (it does not build with the normal isolation). `xmas-music-export` script entry.
+  pinned to one commit (it does not build with the normal isolation; the commit is recorded in
+  `model_data.h`). `xmas-music-export` script entry.
 - README: wiring, flags, licence, regeneration; CLAUDE.md: layout entry and the madmom gotchas
   (online framing, git install).
 
@@ -270,13 +303,21 @@ All against the golden fixture unless noted; tolerances absorb float32 vs float6
 4. End to end: audio in -> beat frames out, same rule as 3.
 5. Downbeat: C++ vote vs `music.downbeat_vote` on the golden beats: identical flags.
 6. Wave: C++ colours vs `music.wave_colors` at the fixture's instants: max abs error < 1e-3 (0..1).
-7. Exporter round trip (Python only): `model_data.h` parses back to the same tensors; regenerating
-   from madmom reproduces the committed header byte for byte.
+7. Header and fixture (ordinary CI, no madmom): `model_data.h` parses back to the tensors stored in the
+   fixture, and the model hash and madmom commit it records match the fixture's. Regeneration from
+   madmom (byte-for-byte equal header and fixture) is a separate test, skipped unless madmom at the
+   pinned commit is importable.
 8. Accuracy (not CI, documented command): the spike's evaluation on the five songs and two mixes,
-   run through the C++ via the host driver, beat F within 0.02 of the spike's 0.88.
-9. On the board (manual, recorded in the plan's checklist): build and flash, boot report within the
-   RAM/flash pass marks, `MUSIC_DEBUG` within the CPU pass marks for 10 minutes of music, beats
-   visibly in time from 2-3 m away, Alexa on/off and dimming still work.
+   run through the C++ via the host driver: beat F within 0.02 of the spike's 0.88; downbeat F per the
+   quality bar above; the waltz reported.
+9. Level and recovery (host, CI): the gate, AGC and discontinuity resets on deterministic input: a
+   step of +20 dB and -20 dB settles within the stated time constants and stays within -20..+40 dB;
+   a signal below the gate yields no beats; a simulated 50 ms and a 2 s gap reset exactly the state
+   listed under Discontinuities.
+10. On the board (manual, recorded in the plan's checklist): build and flash, boot report within the
+    RAM/flash pass marks, `MUSIC_DEBUG` within the CPU, draw and event-age pass marks for 10 minutes of
+    music including the WiFi, Sinric and Alexa disturbances, beats visibly in time from 2-3 m away,
+    Alexa on/off and dimming still work, I2S unplugged at boot gives the idle show and a serial error.
 
 ## Left to the builder
 
@@ -297,6 +338,24 @@ All against the golden fixture unless noted; tolerances absorb float32 vs float6
 
 ## Calls made by the designer (correct these if wrong)
 
-- INMP441 on GPIO 26/25/33; silence gate at -60 dBFS; AGC target -20 dBFS.
-- No gamma; burst colour = the bar colour lightened (not random per burst).
-- Bulbs 400-449 are drawn from their zero coordinates (base), not blanked.
+- INMP441 on GPIO 26/25/33; silence gate at -60 dBFS; AGC target -20 dBFS, range -20..+40 dB.
+- No gamma; burst colour = the bar colour lightened (not random per burst); burst strength 1 (as judged).
+- The downbeat is a revised causal vote (definitions above) with a quality bar, not a literal port.
+- Bulb positions: all 450 from `master`'s recalibrated `coordinates.h` (merged); the test fixture keeps
+  its own frozen copy.
+
+## Open for the owner
+
+- IDLE_DECISION: what the tree shows with no music (gate closed).
+- MIC_DECISION: which microphone, and roughly where it sits relative to the speakers.
+
+## Review record
+
+- Builder check (fresh subagent) and Codex adversarial review, 2026-12-05. Applied: ESP-IDF I2S driver
+  (Arduino's has a fixed ~33 ms DMA depth); sample-clock timestamps and a discontinuity/recovery and
+  init-failure policy; the downbeat restated as a revised causal algorithm with one normalisation rule
+  and a quality bar; burst strength 1 (what the owner watched); madmom's first-beat rule restated
+  (it reports the first candidate after 0.279 s; the earlier "skips the first" wording was wrong);
+  AGC that also attenuates, with attack/release; regeneration test optional with a pinned madmom commit
+  and model hash; draw-interval and event-age pass marks under WiFi/Sinric/Alexa disturbances; 450
+  calibrated bulbs; flash pass mark 85 % (the 70 % mark left ~115 KB, below the estimate).
