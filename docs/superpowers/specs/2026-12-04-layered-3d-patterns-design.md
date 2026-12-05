@@ -1,6 +1,7 @@
 # Layered 3D patterns: warm glow background, rotating pattern playlist
 
-Date: 2026-12-04. Branch `feat/layered-patterns`. Firmware: `Arduino/patterns_3d/`.
+Date: 2026-12-04. Branch `feat/layered-patterns`. Firmware: new sketch `Arduino/patterns_layered/`
+(the user's call: a new sketch; `patterns_3d` and its `coordinates.h` stay as they are).
 
 ## Intent
 
@@ -31,7 +32,8 @@ without anyone touching it, and Alexa on/off/brightness keeps working as today.
 ## Non-goals
 
 - No change to Alexa control (`common/alexa.h`), WiFi or Sinric Pro.
-- No change to `patterns_1d`, the calibration pipeline, or how `coordinates.h` values are written.
+- No change to `patterns_3d` (sketch and `coordinates.h`), `patterns_1d`, the calibration
+  pipeline, or how `coordinates.h` values are written.
 - No runtime pattern selection (Alexa modes, buttons, web UI). The playlist is fixed in code.
 - No general layer engine (arbitrary stacks, blend modes per layer).
 
@@ -64,8 +66,7 @@ without anyone touching it, and Alexa on/off/brightness keeps working as today.
 
 1. **Playlist of functions, like `patterns_1d` (picked).** Shared per-bulb geometry computed at
    boot; each pattern is a function that draws an overlay; a playlist with crossfade;
-   existing classes ported to this shape; pattern code moves out of `coordinates.h` into its
-   own header. One simple shape, same style as the 1D firmware; costs rewriting the classes.
+   existing classes ported to this shape, in a new sketch with its own headers. One simple shape, same style as the 1D firmware; costs rewriting the classes.
 2. Keep the existing classes and blend their HSV output over the glow in `loop()`. Least
    change, but the class style (per-class fade and timeout, per-bulb HSV getter) is clumsy
    for noise and particle patterns and shares no geometry.
@@ -78,12 +79,18 @@ The user picked 1.
 
 ### Files
 
-- `Arduino/patterns_3d/coordinates.h`: calibration data only (`NUM_LEDS`, `height`,
-  `diameter`, `cartesian`). The three classes are removed from it.
-- `Arduino/patterns_3d/patterns.h` (new): geometry, glow, patterns, star, playlist. Depends
-  on FastLED and `coordinates.h` only, no Arduino/ESP32 APIs beyond what FastLED provides
-  (time is passed in as milliseconds), so it compiles on the host.
-- `Arduino/patterns_3d/patterns_3d.ino`: `setup()` adds the LEDs, seeds FastLED's random
+- `Arduino/patterns_3d/coordinates.h`: unchanged, and the single source of bulb positions:
+  the new sketch includes `../patterns_3d/coordinates.h` (as both sketches include
+  `../common/alexa.h`), so a recalibration updates both. Its legacy classes call Arduino's
+  `random`, `map` and `constrain`; on the device they compile as today, and the host build
+  supplies those three in a small compatibility header included before it.
+- `Arduino/patterns_layered/` (new PlatformIO sketch, `platformio.ini` copied from
+  `patterns_3d` with `host/` excluded from the device build): headers with geometry, glow,
+  patterns, star and playlist. They depend on FastLED and `coordinates.h` only, no
+  Arduino/ESP32 APIs beyond what FastLED provides (time is passed in as milliseconds), so
+  they compile on the host. `just lights-layered <port> [flags]` flashes it, like
+  `just lights-3d`.
+- `Arduino/patterns_layered/patterns_layered.ino`: `setup()` adds the LEDs, seeds FastLED's random
   generator from `esp_random()` (FastLED starts from a fixed seed, so without this every boot
   plays the same sequence; `patterns_1d` already does this), calls the geometry init and
   `alexa_begin`; `loop()` calls one draw function with `millis()` and `FastLED.show()`.
@@ -213,7 +220,7 @@ face a configured front.
 - `FRONT_DEG`: the compass angle (degrees around the vertical axis, 0 = the +x axis of
   `coordinates.h`, counter-clockwise seen from above) that faces the room. The three flat
   patterns use the vertical plane perpendicular to that direction. Defined with a default
-  of 0 in `patterns_3d.ino` (edit it after measuring) and overridable with
+  of 0 in `patterns_layered.ino` (edit it after measuring) and overridable with
   `-DFRONT_DEG=N`, like `LED_PIN`. Not in `coordinates.h`: the snippet the calibration
   writes for a fresh header would drop it.
 - Finding it: building with `-DCOMPASS` replaces the playlist with a compass: the tree is
@@ -255,14 +262,11 @@ Host tests (pytest, skipped without a host C++ compiler, like
 
 Other checks:
 
-- `pio run` in `Arduino/patterns_3d` builds and fits the flash.
-- Existing tests that read the real `coordinates.h` look for the literal `class AngularPattern`
-  to check that text after `cartesian` survives a header update (`tests/test_export.py:187-192`,
-  `tests/test_cli.py:84-85` and `:167`). Rewrite them so preservation is checked with a
-  synthetic header carrying its own unrelated trailing text, and the real data-only header
-  is checked separately (it parses and updates). Also fix
-  `test_update_header_rejects_bad_structure` (`tests/test_export.py:211`): it removes
-  `const float diameter = 72;`, but the header says `66.4921`, so that case tests nothing.
+- `pio run` in `Arduino/patterns_layered` builds and fits the flash; `patterns_3d` still builds.
+- Header tests are untouched (`coordinates.h` keeps its classes), except a pre-existing bug:
+  `test_update_header_rejects_bad_structure` (`tests/test_export.py:211`) removes
+  `const float diameter = 72;`, but the header says `66.4921`, so that case is a no-op and
+  the test fails on `master`. Remove the definition by pattern instead.
 - On the tree: flash, watch a full round, check frame smoothness and that Alexa on/off and
   dimming still work.
 
