@@ -1,0 +1,293 @@
+# Layered 3D Patterns Implementation Plan
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+
+**Goal:** `patterns_3d` shows a warm glow on every bulb with twelve 3D patterns taking turns on top (30 s each, 1.5 s crossfade) and a gold star twinkle on top, plus a compass mode to set the viewing front and a host-rendered video preview.
+
+**Architecture:** Header-only pattern code in `Arduino/patterns_3d/` (`geometry.h`, `show.h`, `patterns.h`) that depends on FastLED and `coordinates.h` only and takes time as an argument, so the same code builds for the ESP32 and on the PC. A host driver (`Arduino/patterns_3d/host/patterns_host.cpp`) links it against FastLED's stub platform; Python (`src/xmas_lights/firmware_host.py`) builds and runs the driver for the pytest tests and the video preview.
+
+**Tech Stack:** C++ (Arduino-ESP32 3.3 via pioarduino, FastLED 3.10.3), host g++ with `-std=gnu++17`, Python 3 + numpy + matplotlib + ffmpeg, pytest, just, PlatformIO.
+
+**Spec:** `docs/superpowers/specs/2026-12-04-layered-3d-patterns-design.md` (read it; this plan argues from it).
+
+## Global Constraints
+
+- All work in the worktree `/home/garamizo/xmas-lights/.worktrees/layered-patterns` on `feat/layered-patterns`. Never touch the main checkout.
+- 450 bulbs (`NUM_LEDS` from `coordinates.h`), WS2811, data pin `LED_PIN` default 13. FastLED 3.10.3 exactly (pinned in `platformio.ini`).
+- Glow: `CRGB(40, 18, 3)` on every bulb, every frame, under everything (tunable; mean output ≈ 0.08).
+- Run 30 000 ms per pattern, crossfade 1 500 ms (tunable constants `RUN_MS`, `FADE_MS`).
+- Power budget, measured as mean(R, G, B over all bulbs)/255 of the **composited** frame (glow + overlay + star) at global brightness 255: ≤ 0.30 averaged over a pattern's run, ≤ 0.40 for any single frame.
+- Star: bulbs with normalised height `h >= 0.9` twinkle gold, added over every pattern.
+- Time: all elapsed times by unsigned 32-bit subtraction (`now - t0`); never multiply raw `millis()`; continuous phases use power-of-two shifts of `now` so they stay continuous across the `millis()` wrap.
+- Compositing: saturating add (`CRGB::operator+=`) of overlay and star onto the glow.
+- `FRONT_DEG`: degrees counter-clockwise from +x seen from above; `#ifndef FRONT_DEG / #define FRONT_DEG 0` in `patterns_3d.ino`, overridable with `-DFRONT_DEG=N`. Flat patterns (windmill, splash, rays) use the vertical plane facing it.
+- Device RNG seeded once with `random16_add_entropy(esp_random())`; host uses `random16_set_seed(seed)` from `--seed` (default 1).
+- No Arduino/ESP32 API inside `geometry.h`, `show.h`, `patterns.h` (no `millis`, `Serial`, `esp_random`): they must compile on the host.
+- Host FastLED build (verified working): `c++ -std=gnu++17 -O1 -ffunction-sections -fdata-sections -Wl,--gc-sections -DFASTLED_STUB_IMPL -DFASTLED_USE_STUB_ARDUINO -I<FastLED>/src -I Arduino/patterns_3d <driver> <FastLED>/src/{noise,hsv2rgb,colorpalettes,lib8tion,crgb}.cpp <FastLED>/src/fl/*.cpp -lpthread`. `--gc-sections` is required (without it unrelated FastLED objects fail to link).
+- FastLED source for the host: `Arduino/patterns_3d/.pio/libdeps/nodemcu-32s/FastLED` (from `pio pkg install -d Arduino/patterns_3d`), overridable with env `XMAS_FASTLED`.
+- Host tests skip (with a reason) when there is no `c++` or no FastLED source, like `test_firmware_encoder_matches`. During this work they must **run**, not skip: check the pytest summary.
+
+## Review Focus
+
+1. **Long uptime / `millis()` wrap:** the tree runs for weeks; a pattern switch or star phase across the 49.7-day wrap must not stall, jump, or stick. Test: Task 2 `test_playlist_across_wrap_with_jitter`.
+2. **Uneven frame timing:** WiFi/Sinric activity on core 0 can delay frames; particles (fireworks, snow) must move by elapsed time, not per frame. Test: Task 3 and Task 5 `test_particles_speed_independent_of_frame_rate`.
+3. **Pattern that draws nothing hidden by the star or glow:** each overlay is tested alone. Test: Task 3–5 `test_pattern_overlay_lights_and_moves` (parametrised over `list`).
+4. **Power over a full run, including crossfades:** two patterns blended must not exceed the frame cap. Test: Task 2 `test_playlist_power` plus per-pattern `test_pattern_power`.
+5. **Recalibration drops non-calibration header text / FRONT_DEG drift:** header splice must keep trailing text, and FRONT_DEG lives in the sketch, not the header. Test: Task 6 migrated header tests with a synthetic tail.
+
+---
+
+### Task 1: Worktree setup, geometry, playlist engine, host harness
+
+**Files:**
+- Create: `Arduino/patterns_3d/geometry.h`, `Arduino/patterns_3d/show.h`, `Arduino/patterns_3d/host/patterns_host.cpp`, `src/xmas_lights/firmware_host.py`, `tests/test_patterns_3d.py`
+- Modify: `Arduino/patterns_3d/platformio.ini` (exclude `host/` from the device build)
+
+**Interfaces:**
+- Produces (C++, all `static`/`inline` in headers, single translation unit):
+  - `geometry.h`: `struct Geometry { float x[NUM_LEDS], y[NUM_LEDS], z[NUM_LEDS]; float h[NUM_LEDS]; /* 0..1 from data min/max */ float angle[NUM_LEDS]; /* rad, atan2(y, x), around the x/y origin */ float radius[NUM_LEDS]; float u[NUM_LEDS]; /* horizontal coord in the plane facing FRONT: -x·sin f + y·cos f */ float zmin, zmax; };` `static Geometry geo;` `static void geometry_init(float front_deg);`
+  - `show.h`: `struct Pattern { const char *name; virtual void start() = 0; virtual void draw(uint32_t ms, CRGB *out) = 0; };` (`ms` = time since this run's `start`; `out` cleared to black by the caller). `constexpr uint32_t RUN_MS = 30000, FADE_MS = 1500;` `class Show { public: Show(Pattern *const *patterns, uint8_t n); void frame(uint32_t now, CRGB *out); /* overlay only, out cleared inside */ const Pattern *current() const; const Pattern *incoming() const; /* nullptr outside a fade */ };`
+- Produces (Python, `xmas_lights.firmware_host`): `ROOT: Path`, `fastled_dir() -> Path`, `build_host(build_dir: Path = ROOT / "build/patterns_host") -> Path` (raises `FileNotFoundError` naming `pio pkg install -d Arduino/patterns_3d` if FastLED is missing), `run(exe: Path, *args: str) -> str` (stdout; raises on nonzero exit with stderr).
+- Driver CLI produced here: `patterns_host selftest` (exit 0, prints `selftest ok`). Later tasks add subcommands to the same file.
+
+- [ ] **Step 1: Set up the worktree**
+
+```bash
+cd /home/garamizo/xmas-lights/.worktrees/layered-patterns
+python3 -m venv .env && .env/bin/pip install -q --upgrade pip setuptools wheel && .env/bin/pip install -q -e '.[dev]'
+cp ../../Arduino/common/credentials.h Arduino/common/credentials.h   # gitignored, needed by pio builds
+pio pkg install -d Arduino/patterns_3d
+.env/bin/pytest -q -m "not slow" 2>&1 | tail -2
+```
+Expected: the baseline suite passes (record the count).
+
+- [ ] **Step 2: Write the failing test**
+
+In `tests/test_patterns_3d.py`: a module-scoped fixture `exe` that skips if `shutil.which("c++")` is None or `fastled_dir()` does not exist, else returns `build_host()`. Test:
+
+```python
+def test_show_selftest(exe):
+    assert run(exe, "selftest").strip().endswith("selftest ok")
+```
+
+- [ ] **Step 3: Run it to verify it fails** — `.env/bin/pytest -q tests/test_patterns_3d.py` → FAIL (module `xmas_lights.firmware_host` missing).
+
+- [ ] **Step 4: Implement `geometry.h`, `show.h`, `firmware_host.py`, and the driver's `selftest`**
+
+`Show` behaviour (spec "Pattern interface and state", "Playlist"):
+- Works for any `n >= 1`; the no-self-follow rule applies only when `n >= 2`.
+- Lazily begins on the first `frame`: shuffles an order, starts `order[0]`, `t_cur = now`.
+- When `now - t_cur >= RUN_MS` and no fade is running: take the next index from the order (reshuffle at the end of a round; if the new round's first equals the previous pattern, swap it with the second), call its `start()` once, `t_in = now`.
+- During the fade, `w = min(255, (now - t_in) * 255 / FADE_MS)`; draw current (with `now - t_cur`) into buffer A and incoming (with `now - t_in`) into buffer B (both `static CRGB[NUM_LEDS]`, cleared each frame); `out[i] = blend(A[i], B[i], w)` (FastLED `blend`). When `now - t_in >= FADE_MS`: current = incoming, `t_cur = t_in` (no restart).
+- Shuffle: Fisher–Yates with `random8(k)`; order array sized `n` ≤ 16.
+- A pattern is visible about `RUN_MS` from its start to the next pattern's start (the fade is the last `FADE_MS` of that window plus the next pattern's first `FADE_MS`).
+
+`selftest` (inside `patterns_host.cpp`) uses fake patterns (`struct Fake : Pattern` that counts `start()` calls, records the last `ms`, and fills `out` with its own solid colour) and asserts with a message on failure (`fprintf(stderr, ...)`, `return 1`):
+- over 3 rounds with 4 fakes, each round contains every fake once, and no fake follows itself;
+- `start()` is called exactly once per run (count per fake equals runs observed);
+- at the frame where a fade begins the output equals the outgoing colour exactly; at `t_in + FADE_MS` it equals the incoming colour exactly;
+- after promotion, the promoted fake's next `ms` equals `now - t_in` (state survives, no restart).
+
+`build_host`: compile the driver with the Global Constraints command into `build_dir/patterns_host`, `-I Arduino/patterns_3d`. Add `+<*> -<.git/> -<.svn/> -<host/>` as `build_src_filter` in `platformio.ini`.
+
+- [ ] **Step 5: Run tests** — `.env/bin/pytest -q tests/test_patterns_3d.py` → PASS (not skipped). `pio run -d Arduino/patterns_3d` → SUCCESS (the sketch still uses the old classes; `host/` is excluded).
+
+- [ ] **Step 6: Commit** — `git add` the files above; `git commit -m "feat(patterns_3d): geometry, playlist engine and host test harness"`.
+
+### Task 2: Glow, star, compass, compositing, `render` subcommand
+
+**Files:**
+- Modify: `Arduino/patterns_3d/show.h`, `Arduino/patterns_3d/host/patterns_host.cpp`, `src/xmas_lights/firmware_host.py`, `tests/test_patterns_3d.py`
+
+**Interfaces:**
+- Consumes: Task 1 `Geometry`, `Pattern`, `Show`, `build_host`, `run`.
+- Produces (C++ in `show.h`): `constexpr CRGB GLOW = CRGB(40, 18, 3);` `static void draw_star(uint32_t now, CRGB *out);` (adds gold twinkle to bulbs with `geo.h[i] >= 0.9`, nothing elsewhere; per-bulb phase from the index; phase from `now >> k`) `static void draw_compass(CRGB *out);` (sector `s = floor(((angle_deg mod 360) + 22.5) / 45) mod 8`, colour `CHSV(s * 32, 255, 160)`; ignores FRONT_DEG) `static void compose(Show &show, uint32_t now, CRGB *leds);` (glow fill, `show.frame` into a static overlay, `+=`, `draw_star` into a static buffer, `+=`).
+- Produces (C++, new `patterns.h`): `static Pattern *const PATTERNS[]` and `constexpr uint8_t NUM_PATTERNS`. In this task it holds one temporary pattern, `Solid` named `solid` (`CRGB(60, 60, 60)` on every bulb; replaced in Task 3).
+- Produces (driver): `patterns_host list` (one name per line from `PATTERNS`).
+  `patterns_host render --layer composite|overlay|star|compass [--pattern NAME] --seconds S [--fps F=20] [--start-ms T=0] [--seed N=1] [--front-deg D=0] [--jitter] --out FILE`: writes `uint8` frames, shape `(frames, NUM_LEDS, 3)`, row-major. `--pattern` runs that pattern alone (its `start()` at `T`); `composite` without `--pattern` runs the playlist and prints `start <name> <now>` to stdout at every `start()`. `--jitter`: frame step drawn uniformly from 5..80 ms (`std::mt19937(seed)`), else `1000/F`.
+- Produces (Python): `render(exe, layer, *, pattern=None, seconds, fps=20, start_ms=0, seed=1, front_deg=0.0, jitter=False) -> tuple[np.ndarray, list[tuple[str, int]]]` (frames, start events); `list_patterns(exe) -> list[str]`; `bulb_fields(front_deg=0.0) -> dict[str, np.ndarray]` with `h` and `angle` (rad) computed from `Arduino/patterns_3d/coordinates.h` the same way as `geometry_init`; `glow() -> np.ndarray` = `[40, 18, 3]`; `output(frames) -> np.ndarray` = per-frame mean of all channels / 255.
+
+- [ ] **Step 1: Write the failing tests** (names and assertions):
+
+```python
+def test_star_alone(exe):
+    f, _ = render(exe, "star", seconds=10)
+    h = bulb_fields()["h"]
+    assert f[:, h < 0.9].max() == 0 and f[:, h >= 0.9].max() > 0
+    assert (np.diff(f.astype(int), axis=0) != 0).any()
+
+def test_compass_sectors(exe):
+    f, _ = render(exe, "compass", seconds=0.05)
+    a = np.degrees(bulb_fields()["angle"]) % 360
+    sector = (((a + 22.5) // 45) % 8).astype(int)
+    colours = {s: {tuple(c) for c in f[0, sector == s]} for s in range(8)}
+    assert all(len(c) == 1 for c in colours.values()) and len({next(iter(c)) for c in colours.values()}) == 8
+    r, g, b = next(iter(colours[0])); assert r > g and r > b   # sector 0 (+x) is red
+
+def test_composite_never_below_glow(exe):
+    f, _ = render(exe, "composite", seconds=70)
+    assert (f >= glow()).all()
+
+def test_playlist_power(exe):
+    f, _ = render(exe, "composite", seconds=70)
+    assert output(f).max() <= 0.40
+
+def test_playlist_across_wrap_with_jitter(exe):
+    _, ev = render(exe, "composite", seconds=100, start_ms=2**32 - 50_000, jitter=True)
+    t = np.array([ms for _, ms in ev], dtype=np.uint64)
+    gaps = np.diff(t.astype(np.int64)) % 2**32
+    assert len(ev) >= 4 and ((gaps >= 30_000) & (gaps <= 30_000 + 80)).all()
+```
+(Starts are `RUN_MS` apart; a fade begins on the first frame at or after the deadline, so jitter delays it by at most one 80 ms step.)
+
+- [ ] **Step 2: Run to verify they fail** — unknown subcommand `render`.
+- [ ] **Step 3: Implement** glow/star/compass/compose in `show.h`, the temporary `solid` pattern in `patterns.h`, `render`/`list` in the driver, the Python helpers.
+- [ ] **Step 4: Run** `.env/bin/pytest -q tests/test_patterns_3d.py` → all PASS.
+- [ ] **Step 5: Commit** — `feat(patterns_3d): warm glow, star topper, compass and host renderer`.
+
+### Task 3: Patterns 1–3 (stripes, windmill, fireworks) and per-pattern tests
+
+**Files:**
+- Modify: `Arduino/patterns_3d/patterns.h`, `tests/test_patterns_3d.py`
+
+**Interfaces:**
+- Consumes: `Pattern`, `geo`, `render`, `list_patterns`, `output`, `bulb_fields`.
+- Produces: `struct Stripes`, `struct Windmill`, `struct Fireworks` (all `: Pattern`, names `stripes`, `windmill`, `fireworks`), registered in `PATTERNS`; `solid` removed.
+
+Pattern notes (spec "Patterns"; values tunable, budget binding):
+- `stripes`: faithful port of `LinearPattern` (`coordinates.h:513-591`): random unit direction, `dist[i]` per run, period random 1000–2000 ms per tree height, 3–4 stripes, hue by position along the direction, sat 200; drop its own fade/timeout (the playlist fades). Phase from `ms` (≤ 31.5 s, no overflow).
+- `windmill`: port of `AngularPattern` (`coordinates.h:416-475`) with `atan2(geo.u[i], geo.z[i] - zc)`, `zc` at 64 % of height, 10 s per turn, 2 beams of 120°, random hue, sat 50.
+- Particle patterns draw random numbers only when a particle spawns (never per frame) and place each spawn at its scheduled time, not the frame time, so the same seed gives the same bursts at any frame rate.
+- `fireworks`: redesign: every 1–2 s (random) spawn a burst (max 6 alive, fixed array) at a random bulb with a random hue; shell brightness peaks where `|dist - r(t)|` is small, `r` grows to half the tree height over ~1.5 s while fading; advance by `ms - last_ms`.
+
+- [ ] **Step 1: Write the failing tests.** Module constant `PATTERN_NAMES = ["stripes", "windmill", "fireworks"]` (Tasks 4 and 5 extend it); `name` is `@pytest.mark.parametrize("name", PATTERN_NAMES)`.
+
+```python
+def test_listed_patterns_match(exe):
+    assert list_patterns(exe) == PATTERN_NAMES
+
+def test_pattern_overlay_lights_and_moves(exe, name):
+    f, _ = render(exe, "overlay", pattern=name, seconds=30)
+    assert f.max() > 0 and (np.diff(f.astype(int), axis=0) != 0).any()
+
+def test_pattern_power(exe, name):
+    o = output(render(exe, "composite", pattern=name, seconds=30)[0])
+    assert o.mean() <= 0.30 and o.max() <= 0.40
+
+def test_flat_patterns_follow_front(exe):   # windmill: rotating FRONT by 90° changes the picture
+    a = render(exe, "overlay", pattern="windmill", seconds=1, front_deg=0)[0]
+    b = render(exe, "overlay", pattern="windmill", seconds=1, front_deg=90)[0]
+    assert (a != b).any()
+
+def test_particles_speed_independent_of_frame_rate(exe):   # fireworks
+    slow = output(render(exe, "overlay", pattern="fireworks", seconds=20, fps=10)[0])
+    fast = output(render(exe, "overlay", pattern="fireworks", seconds=20, fps=40)[0][::4])
+    assert abs(slow.mean() - fast.mean()) < 0.25 * max(slow.mean(), 1e-3)
+```
+(The last one: same seed, same wall time, so the mean lit level must agree within 25 %; a per-frame step would make the 40 fps run 4× faster.)
+
+- [ ] **Step 2: Run to verify they fail** (`stripes` etc. not listed / tests error).
+- [ ] **Step 3: Implement** the three structs.
+- [ ] **Step 4: Run** `.env/bin/pytest -q tests/test_patterns_3d.py` → PASS. Render a quick sanity video is Task 7's job; not needed here.
+- [ ] **Step 5: Commit** — `feat(patterns_3d): stripes, windmill and fireworks patterns`.
+
+### Task 4: Patterns 4–7 (spiral, falling rings, splash, rays)
+
+**Files:**
+- Modify: `Arduino/patterns_3d/patterns.h`, `tests/test_patterns_3d.py`
+
+**Interfaces:**
+- Produces: `struct Spiral` (`spiral`), `FallingRings` (`rings`), `Splash` (`splash`), `Rays` (`rays`), registered.
+
+Each is `B = sin(ω·t + k·field)`, brightness `max(B, 0)` (spec: intentional change from the old `(1 - clip(B)) * 255`). `ω = π` rad/s as the old firmware. Fields: spiral `3·angle` (hue follows angle, drifting with time); rings `k·h` with two to three rings over the height, moving down; splash `-k·sqrt(u² + (z - zc)²)` with `zc` at 80 % height, rings moving outward; rays `k·atan2(u, z - zc)` (old `Kqq = 4`). Colour per pattern: rainbow-by-angle or gold (`CHSV(50, …)`), implementer's call.
+
+- [ ] **Step 1: Add the failing tests**: extend `PATTERN_NAMES` with `"spiral", "rings", "splash", "rays"`; parametrise `test_flat_patterns_follow_front` over `["windmill", "splash", "rays"]`.
+- [ ] **Step 2: Run to verify failure** (unknown patterns).
+- [ ] **Step 3: Implement** the four structs.
+- [ ] **Step 4: Run** tests → PASS.
+- [ ] **Step 5: Commit** — `feat(patterns_3d): spiral, falling rings, splash and rays from the 2020 firmware`.
+
+### Task 5: Patterns 8–12 (candy cane, fire, clouds, snow, fill)
+
+**Files:**
+- Modify: `Arduino/patterns_3d/patterns.h`, `tests/test_patterns_3d.py`
+
+**Interfaces:**
+- Produces: `CandyCane` (`candycane`), `Fire` (`fire`), `Clouds` (`clouds`), `Snowfall` (`snow`), `FillDrain` (`fill`), registered. Final `PATTERNS` order is the spec's 1–12.
+
+Notes: candy cane `angle + k·h` stripes, red and white, white dimmed to fit the budget; fire `inoise8(x·s, y·s, z·s - ms·v)` through `HeatColors_p`, scaled by `(1 - h)`; clouds `inoise8` drifting slowly through `OceanColors_p`/`ForestColors_p`/`PartyColors_p` (random per run), scaled down; snow ~30 flakes (fixed array) at random bulb columns `(x, y)`, falling at a fixed speed in height units per second, bulbs within a radius light white, respawn at the top, advance by elapsed time; fill: level rising 0→1 then 1→0 over the run, new random hue each cycle, scaled so a full tree fits the budget.
+
+- [ ] **Step 1: Write the failing tests**
+
+Extend `PATTERN_NAMES` to the final twelve: `["stripes", "windmill", "fireworks", "spiral", "rings", "splash", "rays", "candycane", "fire", "clouds", "snow", "fill"]` (so `test_listed_patterns_match` fails until all five exist).
+
+```python
+def test_snow_falls(exe):   # lit centroid height decreases over the first second
+    f, _ = render(exe, "overlay", pattern="snow", seconds=1, fps=20)
+    h = bulb_fields()["h"]; w = f.sum(axis=2).astype(float)
+    c = (w * h).sum(1) / np.maximum(w.sum(1), 1)
+    assert c[-1] < c[0]
+```
+Parametrise `test_particles_speed_independent_of_frame_rate` over `["fireworks", "snow"]`.
+
+- [ ] **Step 2: Run to verify failure.**
+- [ ] **Step 3: Implement** the five structs.
+- [ ] **Step 4: Run** tests → PASS (all twelve through the generic overlay and power tests).
+- [ ] **Step 5: Commit** — `feat(patterns_3d): candy cane, fire, clouds, snow and fill patterns`.
+
+### Task 6: Firmware integration, data-only `coordinates.h`, header-test migration
+
+**Files:**
+- Modify: `Arduino/patterns_3d/patterns_3d.ino`, `Arduino/patterns_3d/coordinates.h` (delete the three classes; keep `NUM_LEDS`, `height`, `diameter`, `cartesian`), `tests/test_export.py:187-216`, `tests/test_cli.py:17-24,84-85,161-167`
+
+**Interfaces:**
+- Consumes: `geometry_init`, `Show`, `compose`, `draw_compass`, `PATTERNS`, `NUM_PATTERNS`, `GLOW`.
+
+- [ ] **Step 1: Migrate the header tests (they fail as soon as the classes go)**
+  - `tests/test_export.py`: define `TAIL = "\n// non-calibration text the splice must keep\nstruct Keep { int x = 1; };\n"`. `test_update_header_real_file` uses `text = HEADER.read_text() + TAIL` and asserts `new.endswith(TAIL)`; add `test_real_header_is_data_only`: `HEADER.read_text()` has no `class ` and `update_header` on it succeeds. In `test_update_header_rejects_bad_structure` replace the `diameter = 72` case with `re.sub(r"const float diameter\s*=[^;]*;", "", text)` and assert that string differs from `text`.
+  - `tests/test_cli.py`: `make_tree` appends the same tail (`TAIL` defined locally); the two `class AngularPattern` assertions check `new.endswith(TAIL)` / bytes equivalent with `\r\n`.
+- [ ] **Step 2: Delete the classes from `coordinates.h`** and run `.env/bin/pytest -q tests/test_export.py tests/test_cli.py -m "not slow"` → PASS.
+- [ ] **Step 3: Rewrite `patterns_3d.ino`**: `#ifndef FRONT_DEG #define FRONT_DEG 0 #endif` with a comment on how to measure it (compass, recalibration resets it); include `coordinates.h`, `geometry.h`, `show.h`, `patterns.h`, `../common/alexa.h`; `setup()`: `addLeds` as today, `random16_add_entropy(esp_random())`, `geometry_init(FRONT_DEG)`, `alexa_begin(BRIGHTNESS)` (keeps `Serial.begin`), then under `#ifdef COMPASS` print the sector table (`sector s: centre s*45°, hue s*32` plus a colour word) on `Serial`. `loop()`: `#ifdef COMPASS` fill glow + `draw_compass` + `+=`, else `compose(show, millis(), leds)`; `FastLED.show()`; every 10 s print frames per second on `Serial`.
+- [ ] **Step 4: Build both variants**
+```bash
+pio run -d Arduino/patterns_3d 2>&1 | grep -E "Flash:|RAM:|SUCCESS|FAILED"
+PLATFORMIO_BUILD_FLAGS=-DCOMPASS pio run -d Arduino/patterns_3d 2>&1 | grep -E "Flash:|SUCCESS|FAILED"
+```
+Expected: SUCCESS twice, Flash < 100 %. If it does not fit, add `board_build.partitions = min_spiffs.csv` to `platformio.ini` and rebuild.
+- [ ] **Step 5: Full host suite** `.env/bin/pytest -q -m "not slow"` → PASS.
+- [ ] **Step 6: Commit** — `feat(patterns_3d): layered playlist firmware with compass mode; data-only coordinates.h`.
+
+### Task 7: Video preview, just recipes, docs
+
+**Files:**
+- Create: `src/xmas_lights/firmware_preview.py`
+- Modify: `justfile` (new `preview` recipe; `just pio` flag list gains `-DFRONT_DEG=N` and `-DCOMPASS`), `CLAUDE.md` (patterns_3d bullet), `README.md` if it describes patterns_3d
+- Test: `tests/test_patterns_3d.py`
+
+**Interfaces:**
+- Consumes: `build_host`, `render`, `bulb_fields`.
+- Produces: `python -m xmas_lights.firmware_preview [PATTERN] [SECONDS=40] [--out PATH] [--fps 20] [--orbit]`; `front_deg_default() -> float` (parses `#define FRONT_DEG <n>` from `patterns_3d.ino`); `write_video(frames: np.ndarray, out: Path, fps: int, front_deg: float, orbit: bool) -> Path`. Default `PATTERN` = whole playlist (`composite`), else that pattern alone composited. Default output `build/preview_<pattern|playlist>.mp4`. Matplotlib 3D scatter of the calibrated positions on black, marker colour = frame colour, camera azimuth from `FRONT_DEG` (or slowly orbiting with `--orbit`), ffmpeg writer.
+- `just preview *args`: `.env/bin/python -m xmas_lights.firmware_preview "$@"`.
+
+- [ ] **Step 1: Write the failing tests**
+
+```python
+def test_front_deg_default_parses():
+    assert front_deg_default() == 0.0
+
+def test_preview_writes_video(exe, tmp_path):
+    out = main(["stripes", "2", "--out", str(tmp_path / "p.mp4")])
+    assert out.exists() and out.stat().st_size > 1000
+```
+(`main` returns the written path; skip the second if `shutil.which("ffmpeg")` is None.)
+
+- [ ] **Step 2: Run to verify failure.**
+- [ ] **Step 3: Implement** the module, the recipes and the docs. CLAUDE.md patterns_3d bullet: files (`geometry.h`, `show.h`, `patterns.h`, `host/`), the playlist, `-DFRONT_DEG`, `-DCOMPASS` and that recalibration requires re-measuring FRONT_DEG, `just preview`, the host tests' FastLED requirement (`pio pkg install -d Arduino/patterns_3d`).
+- [ ] **Step 4: Run** `.env/bin/pytest -q -m "not slow"` → PASS; `just preview fire 5` writes `build/preview_fire.mp4`.
+- [ ] **Step 5: Commit** — `feat(preview): host-rendered pattern video, just preview, docs`.
+
+### Task 8: Final verification (before reviews)
+
+- [ ] `.env/bin/pytest -q` (full, including slow) → record the count; host pattern tests show as passed, not skipped.
+- [ ] Both `pio run` variants SUCCESS; record Flash %.
+- [ ] Hand the user the on-tree checklist (spec "Tests"): flash with `-DCOMPASS`, set `FRONT_DEG`, flash normally, watch a full round (~6.3 min), check serial FPS, Alexa on/off/dim.
