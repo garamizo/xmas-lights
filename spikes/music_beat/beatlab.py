@@ -454,8 +454,8 @@ def colors(P, ev: Events, t, style="fireworks"):
             out += (mask * ev.off_s[k] * np.exp(-a / 0.09))[:, None] * _hsv(np.full(N, (bar_hue + 0.5) % 1), 0.5)
     elif style == "wave":
         # calm: downbeat = a band in the bar's colour rising from the base through the lower two thirds;
-        # on-beat = soft flash on the left half, off-beat = softer warm-white flash on the right half (groove-scaled).
-        # Left/right are in the viewer's frame: x < 0 is left from the front (render with view_angle(style) = 0).
+        # on-beat = soft flash on the left half (no off-beats: too flashy).
+        # Left is in the viewer's frame: x < 0 is left from the front (render with view_angle(style) = 0).
         nbar = np.count_nonzero(ev.down[past]) if len(past) else 0
         col = _hsv(XMAS_HUES[nbar % len(XMAS_HUES)], 0.9)
         Pd = period_at(ev, t)
@@ -472,10 +472,6 @@ def colors(P, ev: Events, t, style="fireworks"):
         if len(past):
             a = t - ev.t[past[-1]]
             out += (0.55 * np.exp(-a / (0.22 * Pd)) * left)[:, None] * (0.6 * col + 0.4)
-        po = np.nonzero(ev.off_t <= t)[0]
-        if len(po):
-            a = t - ev.off_t[po[-1]]
-            out += (0.45 * ev.off_s[po[-1]] * np.exp(-a / (0.18 * Pd)) * (1 - left))[:, None] * np.array([1.0, 0.8, 0.55])
     return np.clip(out, 0, 1)
 
 

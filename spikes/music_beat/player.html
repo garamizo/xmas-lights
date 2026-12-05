@@ -15,7 +15,7 @@ small{color:#888;max-width:720px;text-align:center;padding:0 10px 14px}
   <label>Song <select id="song"></select></label>
   <label>Tracker <select id="tracker"></select></label>
   <label>Style <select id="style">
-    <option value="wave">wave: downbeat rises, on-beat left, off-beat right</option>
+    <option value="wave">wave: downbeat rises, on-beat left</option>
     <option value="fireworks">fireworks</option></select></label>
 </div>
 <div id="score"></div>
@@ -64,14 +64,11 @@ function colors(e, t, style) {  // per-bulb [r, g, b] 0..1, as beatlab.colors
     const aw = ld >= 0 ? t - e.t[ld] : 1e9
     const h = 0.7 * Math.min(1, aw / (1.1 * Pd)), fade = aw < 1.6 * Pd ? Math.pow(1 - aw / (1.6 * Pd), 1.5) : 0
     const aon = np ? t - e.t[np - 1] : 1e9, on = 0.55 * Math.exp(-aon / (0.22 * Pd))
-    const no = ub(e.off_t, t), aoff = no ? t - e.off_t[no - 1] : 1e9
-    const off = no ? 0.45 * e.off_s[no - 1] * Math.exp(-aoff / (0.18 * Pd)) : 0
     for (let i = 0; i < N; i++) {
       add(i, 0.05, col)
       if (fade > 0) add(i, fade * (Math.exp(-(((zn[i] - h) / 0.09) ** 2)) + (zn[i] < h ? 0.35 : 0)), col)
       const left = 1 / (1 + Math.exp(P[i][0] / 4))
       add(i, on * left, tint)
-      add(i, off * (1 - left), [1, 0.8, 0.55])
     }
   } else {  // fireworks
     for (let k = Math.max(0, np - 8); k < np; k++) {
