@@ -230,7 +230,11 @@ Exactly the spike's `colors(..., "wave")` (`beatlab.py`), on bulb positions from
   v1; tune on the tree.
 - Event times on the board are the frame's capture time in `esp_timer` microseconds; the draw loop
   renders at `now`, so latency = capture-to-detection (below) + draw.
-- Idle show: IDLE_DECISION (see "Open for the owner").
+- Idle show (owner's choice): steady warm white on every bulb. `idle` in 0..1 blends the colours:
+  `out = (1 - idle) * wave + idle * WARM`, `WARM` = RGB (1.0, 0.62, 0.25) x 0.6 (tune on the tree).
+  `idle` ramps up to 1 over 1.5 s once the gate has been closed for 3 s with no beat, and back to 0
+  over 0.3 s at the first beat after the gate reopens. Boot starts idle (1). The same idle show runs
+  while the I2S init keeps failing. Brightness from Alexa applies as for the wave.
 
 ### Tasks, timing, memory
 
@@ -302,7 +306,7 @@ All against the golden fixture unless noted; tolerances absorb float32 vs float6
    or at most one frame off for at most 2 % of beats (argmax ties in float32).
 4. End to end: audio in -> beat frames out, same rule as 3.
 5. Downbeat: C++ vote vs `music.downbeat_vote` on the golden beats: identical flags.
-6. Wave: C++ colours vs `music.wave_colors` at the fixture's instants: max abs error < 1e-3 (0..1).
+6. Wave and idle: C++ colours vs `music.wave_colors` (including the idle blend across the silent tail) at the fixture's instants: max abs error < 1e-3 (0..1).
 7. Header and fixture (ordinary CI, no madmom): `model_data.h` parses back to the tensors stored in the
    fixture, and the model hash and madmom commit it records match the fixture's. Regeneration from
    madmom (byte-for-byte equal header and fixture) is a separate test, skipped unless madmom at the
@@ -333,6 +337,8 @@ All against the golden fixture unless noted; tolerances absorb float32 vs float6
 - Separate firmware, music-only; patterns stay in `patterns_3d` (option 1 of three).
 - Keep Sinric Pro; `min_spiffs` partition for `music_3d` only.
 - madmom lite (one network, int8) ported by hand (approach A); non-commercial use of madmom models.
+- Idle (no music): steady warm white, fading in after 3 s of quiet.
+- Microphone: INMP441.
 - Wave style: downbeat band rising from the base, a burst at a random bulb on every beat including
   downbeats, no off-beats, no left/right.
 
@@ -344,10 +350,9 @@ All against the golden fixture unless noted; tolerances absorb float32 vs float6
 - Bulb positions: all 450 from `master`'s recalibrated `coordinates.h` (merged); the test fixture keeps
   its own frozen copy.
 
-## Open for the owner
+## Owner's answers after review
 
-- IDLE_DECISION: what the tree shows with no music (gate closed).
-- MIC_DECISION: which microphone, and roughly where it sits relative to the speakers.
+- Answered 2026-12-05: idle show = steady warm white (above); microphone = INMP441.
 
 ## Review record
 
