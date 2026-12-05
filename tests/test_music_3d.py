@@ -101,6 +101,42 @@ def test_table_shapes(parsed):
     assert len(p["model_sha256"]) == 64
 
 
+DBN_FULL = ("dbn_states", "dbn_pointers", "dbn_probs", "dbn_beat")
+DBN_COMPACT = ("dbn_block_first", "dbn_block_beats", "dbn_entry_pointers", "dbn_entry_states",
+               "dbn_entry_probs")
+
+
+def test_header_dbn_is_compact_and_expands_exactly(fix):
+    """model_data.h stores the DBN compactly (tempo blocks: one explicit transition list per block entry
+    state, every other state from s - 1 with probability 1; beat states = a leading run per block). Expanded,
+    it is madmom's full CSR transition model and observation pointers, value for value."""
+    raw = music.parse_header(HEADER, expand=False)
+    assert not set(DBN_FULL) & set(raw)
+    c = {k: raw[k] for k in DBN_COMPACT}
+    nb = len(c["dbn_block_beats"])
+    assert nb == 82
+    assert c["dbn_block_first"].shape == c["dbn_entry_pointers"].shape == (nb + 1,)
+    assert c["dbn_block_first"][0] == 0 and c["dbn_block_first"][-1] == 5617
+    assert c["dbn_entry_pointers"][0] == 0 and c["dbn_entry_pointers"][-1] == len(c["dbn_entry_states"])
+    assert len(c["dbn_entry_states"]) == len(c["dbn_entry_probs"]) == 8934 - (5617 - nb)
+    full = music.dbn_expand(c)
+    for k in DBN_FULL:
+        ref = fix[f"tab_{k}"]
+        assert full[k].dtype == ref.dtype and full[k].shape == ref.shape, k
+        assert np.array_equal(full[k], ref), k
+    # the compaction of the fixture's full tables is what the header holds
+    comp = music.dbn_compact({k: fix[f"tab_{k}"] for k in DBN_FULL})
+    for k in DBN_COMPACT:
+        assert comp[k].dtype == c[k].dtype and np.array_equal(comp[k], c[k]), k
+
+
+def test_dbn_compact_rejects_a_non_block_model(fix):
+    full = {k: fix[f"tab_{k}"].copy() for k in DBN_FULL}
+    full["dbn_beat"][5] = 1 - full["dbn_beat"][5]  # a beat state outside its block's leading run
+    with pytest.raises(AssertionError):
+        music.dbn_compact(full)
+
+
 def test_fixture_contents(fix):
     T = 12 * 100
     assert fix["features"].shape == (T, 162) and fix["features"].dtype == np.float32
@@ -221,6 +257,13 @@ def test_dbn_matches_madmom(host, fix):
     off = np.abs(got - ref)
     assert off.max() <= 1
     assert (off > 0).sum() <= 0.02 * len(ref), (off > 0).sum()
+
+
+@needs_cxx
+def test_dbn_beat_states_from_compact_tables(host, fix):
+    """BeatDBN::is_beat_state (the compact block lookup the argmax uses) for every state."""
+    got = music.run_host(host, "dbnbeat", np.zeros(0, np.float32))
+    assert np.array_equal(got.astype(np.uint8), fix["tab_dbn_beat"])
 
 
 @needs_cxx
@@ -932,13 +975,15 @@ def test_conf_digital_silence(host, clip):
 
 # --- Task 8: sample clock (DMA-stamped capture times) ----------------------------------------------
 
-def _clock(host, script):
+def _clock(host, script, with_dropped=False):
     """Replay a script of (kind, n, t_us) through the driver's `clock` mode: kind 1 = a DMA buffer of n
     samples completed at t_us, 2 = n samples dropped (queue overflow), 3 = the task reads n samples.
-    Returns one row per completed hop: (t_end_us as int64, samples lost before it)."""
+    Returns one row per completed hop: (t_end_us as int64, samples lost before it), and with `with_dropped`
+    the clock's dropped-sample total at each hop."""
     recs = [[k, n, *music._split_us(t)] for k, n, t in script]
-    rows = music.run_host(host, "clock", np.asarray(recs, np.float32), cols=3)
-    return rows[:, 0].astype(np.int64) * 16777216 + rows[:, 1].astype(np.int64), rows[:, 2]
+    rows = music.run_host(host, "clock", np.asarray(recs, np.float32), cols=4)
+    t = rows[:, 0].astype(np.int64) * 16777216 + rows[:, 1].astype(np.int64)
+    return (t, rows[:, 2], rows[:, 3]) if with_dropped else (t, rows[:, 2])
 
 
 def _behind_script(nbuf, lag, drop_at=None, reads=(441,)):
@@ -982,6 +1027,57 @@ def test_sample_clock(host):
     t, lost = _clock(host, s)
     assert len(t) == 1 and lost[0] == 441 + 441
     assert t[0] == t0 + 30_000  # the read index skipped the dropped buffer: 3 buffers in, 3 accounted
+
+
+@needs_cxx
+def test_sample_clock_coalesced_completions(host):
+    """A delayed RX interrupt handles only the newest EOF: one callback 30 ms after the previous one carries
+    one buffer, the two before it are gone without a queue overflow. The clock counts them as dropped (two
+    buffers), the hops after the gap keep their real capture times, and the read that sees the drop is
+    discarded with it (as for any drop: its samples may lie on either side of the gap)."""
+    t0 = 1_000_000
+    s = [(1, 441, t0 + 10_000), (3, 441, 0), (1, 441, t0 + 20_000), (3, 441, 0),
+         (1, 441, t0 + 50_000), (3, 441, 0),  # buffers at 30 and 40 ms lost inside the driver
+         (1, 441, t0 + 60_000), (3, 441, 0), (1, 441, t0 + 70_000), (3, 441, 0)]
+    t, lost, dropped = _clock(host, s, with_dropped=True)
+    assert list(t - t0) == [10_000, 20_000, 60_000, 70_000]
+    assert list(lost) == [0, 0, 2 * 441 + 441, 0]
+    assert list(dropped) == [0, 0, 2 * 441, 2 * 441]  # a discontinuity of two buffers
+    # the gap span from the capture times agrees with the counted loss
+    assert _gap_span(host, [(t0 + 20_000, t0 + 60_000, int(lost[2]))]) == [3 * 441]
+    # ISR jitter is not a loss: a callback 4 ms late (1.4 periods, then 0.6) and a buffer of another size
+    s = [(1, 441, t0 + 10_000), (3, 441, 0), (1, 441, t0 + 24_000), (3, 441, 0), (1, 441, t0 + 30_000),
+         (3, 441, 0), (1, 882, t0 + 50_000), (3, 882, 0), (1, 882, t0 + 70_000), (3, 882, 0)]
+    t, lost, dropped = _clock(host, s, with_dropped=True)
+    assert list(t - t0) == [10_000, 24_000, 30_000, 40_000, 50_000, 60_000, 70_000]
+    assert not lost.any() and not dropped.any()
+    # 2.6 periods -> round(2.6) - 1 = 2 buffers missed; 1.6 -> 1
+    s = [(1, 441, t0 + 10_000), (1, 441, t0 + 36_000), (1, 441, t0 + 52_000)]
+    _, _, dropped = _clock(host, s + [(3, 441, 0)] * 3 + [(1, 441, t0 + 62_000), (3, 441, 0)], with_dropped=True)
+    assert dropped[-1] == 3 * 441
+
+
+def _gap_span(host, cases):
+    """`music::gap_lost_samples(prev_end_us, end_us, counted)` for (prev_end_us, end_us, counted) tuples."""
+    recs = [[*music._split_us(a), *music._split_us(b), c] for a, b, c in cases]
+    rows = music.run_host(host, "gapspan", np.asarray(recs, np.float32), cols=2)
+    return [int(hi) * 16777216 + int(lo) for hi, lo in rows]
+
+
+@needs_cxx
+def test_gap_span(host):
+    t0 = 5_000_000
+    got = _gap_span(host, [
+        (t0, t0 + 10_000, 0),          # adjacent hops: nothing lost
+        (t0, t0 + 40_000, 1323),       # 3 buffers lost, counted
+        (t0, t0 + 40_000, 0),          # a stalled clock or re-created channel: the times give the loss
+        (t0, t0 + 15_000, 0),          # truncated to whole samples: 661 - 441
+        (t0, t0 + 10_000, 882),        # the counted samples are a floor
+        (t0 + 1_000_000, t0, 441),     # the clock restarted (times went back): the counted samples
+        (t0, t0 + 3_600_000_000, 0),   # an hour
+        (t0, t0 + 86_400_000_000, 0),  # a day: clamped to INT32_MAX (a full reset anyway)
+    ])
+    assert got == [0, 1323, 1323, 220, 882, 441, 3_600 * 44_100 - 441, 2**31 - 1]
 
 
 def test_core_has_no_board_includes():

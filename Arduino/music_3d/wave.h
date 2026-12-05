@@ -34,6 +34,8 @@ struct ShowMix {
   // `last_beat_us` is the newest beat's capture time (kNever before the first); the edges come from the
   // status (capture time). The breath follows the loudness with a 1 s time constant and is never reset.
   // dt = time since the previous update; the first update has dt = 0.
+  // A closed gate with no close edge and no beat yet (ref = kNever) counts as quiet immediately: boot (and
+  // capture unavailable before any hop) is already m = 1 and calm, so nothing waits 3 s there.
   void update(int64_t now_us, const ShowStatus& st, int64_t last_beat_us) {
     const float dt = started_ ? (float)(now_us - prev_us_) * 1e-6f : 0.f;
     started_ = true;

@@ -60,9 +60,10 @@ class BeatNet {
 
 constexpr int kDbnStates = 5617;
 
-// madmom's online DBN beat tracker: forward algorithm over the sparse transition tables, argmax state,
-// reported beats at least 60 / 215 s apart (=DBNBeatTrackingProcessor.process_online). float32 only; the
-// two forward vectors (2 x 5617 x 4 = ~45 kB) live inside the object, so place it in static storage.
+// madmom's online DBN beat tracker: forward algorithm over the transition model (stored compactly as tempo
+// blocks, model_data.h), argmax state, reported beats at least 60 / 215 s apart
+// (=DBNBeatTrackingProcessor.process_online). float32 only; the two forward vectors (2 x 5617 x 4 = ~45 kB)
+// live inside the object (inside BeatTracker, heap-allocated once on the board).
 // The frame counter is uint32_t at 100 frames/s: it wraps after ~497 days of uptime.
 class BeatDBN {
  public:
@@ -73,6 +74,7 @@ class BeatDBN {
   bool is_uniform() const { return uniform_; }  // forward vector is exactly uniform (reset or guard)
   bool is_finite() const;             // every forward value is finite (always true after step())
   void skip_frames(uint32_t n) { frame_ += n; }  // a gap in time: no forward steps
+  static bool is_beat_state(int s);   // s is a beat state (madmom's observation pointer 1)
 
  private:
   float fwd_[kDbnStates];
@@ -195,8 +197,8 @@ class BeatConfidence {
 };
 
 // Audio hops -> beat events: FrontEnd -> BeatNet -> BeatDBN -> DownbeatVote.
-// The object is ~75 kB (FrontEnd ~29 kB, BeatDBN ~45 kB): it must live in static storage on the board
-// (never on a task stack).
+// The object is ~80 kB (FrontEnd ~29 kB, BeatDBN ~45 kB, BeatConfidence ~5 kB): on the board it is
+// heap-allocated once in audio_reserve() (never a static: it overflows .bss; never on a task stack).
 class BeatTracker {
  public:
   explicit BeatTracker(const TrackerConfig& cfg) : cfg_(cfg), conf_(cfg.stop_gate) {}

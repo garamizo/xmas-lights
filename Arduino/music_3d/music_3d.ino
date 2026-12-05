@@ -4,6 +4,7 @@
 // show when the beats are unsure or it is quiet, on the calibrated bulbs. Alexa (Sinric Pro) turns it on/off
 // and sets the brightness (alexa.h); it runs without WiFi too.
 #include <FastLED.h>
+#include <esp_heap_caps.h>
 #include <esp_ota_ops.h>
 #include <esp_timer.h>
 
@@ -53,13 +54,16 @@ static void print_stats(int64_t now) {
   const float fps = n_frames * 1e6f / (float)(now - stats_us);
   const float fp99 = percentile(frame_ms, n_frames, 0.99f);
   const float ap95 = percentile(age_ms, n_ages, 0.95f);
-  Serial.printf("audio: hop %.2f/%.2f ms (mean/max, %u hops), overruns %u, disc %u (full %u), inits failed %u, "
-                "level %.1f dBFS, gain %.1f dB, tempo %.1f bpm, beats %u down %u, gate %d calm %d stop %d "
-                "(stops %u)%s | draw: %.1f fps, p99 %.1f ms, max %.1f ms, age p95 %.1f ms (%d) | heap %u min %u\n",
-                a.hop_mean_us / 1000.f, a.hop_max_us / 1000.f, a.hops, a.overruns, a.discontinuities,
-                a.full_resets, a.init_failures, a.level_dbfs, a.gain_db, a.tempo_bpm, a.beats, a.downbeats,
-                a.gate_open, a.calm, a.stopped, a.stops, a.capturing ? "" : " NO CAPTURE", fps, fp99, fmax, ap95,
-                n_ages, ESP.getFreeHeap(), ESP.getMinFreeHeap());
+  // heap: free now / minimum ever (read it after "Connected to SinricPro"); stack: the audio task's unused bytes
+  Serial.printf("audio: hop %.2f/%.2f ms (mean/max, %u hops), overruns %u, missed %u, yields %u, disc %u "
+                "(full %u), inits failed %u, level %.1f dBFS, gain %.1f dB, tempo %.1f bpm, beats %u down %u, "
+                "gate %d calm %d stop %d (stops %u), stack free %u B%s | draw: %.1f fps, p99 %.1f ms, max %.1f ms, "
+                "age p95 %.1f ms (%d) | heap %u min %u\n",
+                a.hop_mean_us / 1000.f, a.hop_max_us / 1000.f, a.hops, a.overruns, a.missed, a.yields,
+                a.discontinuities, a.full_resets, a.init_failures, a.level_dbfs, a.gain_db, a.tempo_bpm, a.beats,
+                a.downbeats, a.gate_open, a.calm, a.stopped, a.stops, a.stack_free,
+                a.capturing ? "" : " NO CAPTURE", fps, fp99, fmax, ap95, n_ages, ESP.getFreeHeap(),
+                ESP.getMinFreeHeap());
   n_frames = n_ages = 0;
   stats_us = now;
 }
@@ -68,6 +72,7 @@ static void print_stats(int64_t now) {
 static inline uint8_t to8(float v) { return (uint8_t)(v * 255.f + 0.5f); }  // v is 0..1
 
 void setup() {
+  const unsigned largest_before = heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);
   const bool reserved = audio_reserve();  // ~80 kB contiguous, before WiFi takes the heap
   FastLED.addLeds<WS2811, LED_PIN, RGB>(leds, NUM_LEDS).setCorrection(TypicalLEDStrip);
   Serial.setTxBufferSize(1024);  // before alexa_begin's Serial.begin: prints must not stall the draw loop
@@ -75,6 +80,11 @@ void setup() {
   st = music::safe_status(esp_timer_get_time());
   events = xQueueCreate(kEventQueueDepth, sizeof(music::BeatEvent));
   status = xQueueCreate(1, sizeof(music::ShowStatus));
+  Serial.printf("music_3d: largest free heap block %u bytes at boot; beat tracker %u bytes: %s\n", largest_before,
+                (unsigned)sizeof(music::BeatTracker), reserved ? "allocated" : "ALLOCATION FAILED");
+  if (!reserved)
+    Serial.printf("music_3d: audio_reserve() needs %u contiguous bytes; largest free block now %u bytes\n",
+                  (unsigned)sizeof(music::BeatTracker), (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
   const bool ok = reserved && events && status && audio_begin(events, status);
   const esp_partition_t* part = esp_ota_get_running_partition();
   Serial.printf("music_3d: %d bulbs, LED pin %d, brightness %d; mic SCK %d WS %d SD %d; gain %s, silence %d dBFS\n",

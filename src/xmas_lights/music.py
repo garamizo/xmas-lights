@@ -32,7 +32,7 @@ NUNITS = 25  # LSTM units per layer
 FPS = 100
 
 MADMOM_COMMIT = "27f032e8947204902c675e5e341a3faf5dc86dae"
-EXPORTER_VERSION = 1
+EXPORTER_VERSION = 2  # 2: compact DBN tables (tempo blocks)
 SEED = 2026
 
 GATES = ("input_gate", "forget_gate", "cell", "output_gate")  # order of the stacked LSTM tensors
@@ -675,11 +675,86 @@ _LAYOUT = """\
 //     output gate; the cell gate has none). lstmL_p[g][j], g in (input, forget, output): peephole =
 //     int8 * lstmL_p_scale[g]. lstmL_h0/c0: initial output and cell state.
 //   ff_w[j] * ff_scale, ff_b: output = sigmoid(h.w + b).
-//   dbn_states/dbn_probs[k] for k in dbn_pointers[s] .. dbn_pointers[s+1]-1: transitions into state s
-//     (from dbn_states[k], with probability dbn_probs[k]); dbn_beat[s] = 1 for the beat states.
+//   DBN, compact (madmom's tempo blocks): block b holds states dbn_block_first[b] .. dbn_block_first[b+1]-1.
+//     Its first state (the tempo entry) has the transitions k in dbn_entry_pointers[b] ..
+//     dbn_entry_pointers[b+1]-1 (from dbn_entry_states[k], with probability dbn_entry_probs[k]); every other
+//     state s has exactly one, from s - 1 with probability 1. The first dbn_block_beats[b] states of block b
+//     are the beat states. Expanded (music.dbn_expand) this is madmom's full CSR model exactly.
 //   dbn_obs_lambda: beat states get density act, the others (1 - act) / (lambda - 1).
 //   dbn_max_bpm: reported beats are at least 60 / dbn_max_bpm s apart.
 """
+
+
+DBN_FULL = ("dbn_states", "dbn_pointers", "dbn_probs", "dbn_beat")
+
+
+def dbn_compact(t) -> dict:
+    """The compact DBN tables `model_data.h` stores, from madmom's full CSR model (`dbn_states`,
+    `dbn_pointers`, `dbn_probs` by destination state, `dbn_beat`). A block starts at every state that is
+    not reached from s - 1 alone with probability exactly 1 (the tempo entries); the beat states must be
+    a leading run of each block. Asserts the structure and that `dbn_expand` gives the input back exactly."""
+    S, P, Pr, B = (np.asarray(t[k]) for k in DBN_FULL)
+    n = len(B)
+    cnt = np.diff(P.astype(np.int64))
+    head = P[:-1].astype(np.int64)
+    single = (cnt == 1) & (S[np.minimum(head, len(S) - 1)] == np.arange(n) - 1) & \
+        (Pr[np.minimum(head, len(S) - 1)] == np.float32(1))
+    first = np.nonzero(~single)[0]
+    assert len(first) and first[0] == 0
+    bounds = np.r_[first, n]
+    beats, ep, es, epr = [], [0], [], []
+    for b in range(len(first)):
+        blk = B[bounds[b]:bounds[b + 1]].astype(bool)
+        nbeat = int(np.argmin(blk)) if not blk.all() else len(blk)
+        assert not blk[nbeat:].any(), f"beat states of block {b} are not a leading run"
+        beats.append(nbeat)
+        s = first[b]
+        es.append(S[P[s]:P[s + 1]])
+        epr.append(Pr[P[s]:P[s + 1]])
+        ep.append(ep[-1] + int(cnt[s]))
+    c = {
+        "dbn_block_first": bounds.astype(np.uint16),
+        "dbn_block_beats": np.array(beats, np.uint8),
+        "dbn_entry_pointers": np.array(ep, np.uint16),
+        "dbn_entry_states": np.concatenate(es).astype(np.uint16),
+        "dbn_entry_probs": np.concatenate(epr).astype(np.float32),
+    }
+    back = dbn_expand(c)
+    for k in DBN_FULL:
+        assert back[k].dtype == np.asarray(t[k]).dtype and np.array_equal(back[k], t[k]), k
+    return c
+
+
+def dbn_expand(c) -> dict:
+    """madmom's full CSR DBN tables (`DBN_FULL`) from the compact ones (`dbn_compact`)."""
+    first = np.asarray(c["dbn_block_first"]).astype(np.int64)
+    ep = np.asarray(c["dbn_entry_pointers"]).astype(np.int64)
+    n = int(first[-1])
+    states, probs, ptr = [], [], [0]
+    beat = np.zeros(n, np.uint8)
+    for b in range(len(first) - 1):
+        f0, f1 = first[b], first[b + 1]
+        beat[f0:f0 + int(c["dbn_block_beats"][b])] = 1
+        states.append(np.asarray(c["dbn_entry_states"][ep[b]:ep[b + 1]], np.uint16))
+        probs.append(np.asarray(c["dbn_entry_probs"][ep[b]:ep[b + 1]], np.float32))
+        ptr.append(ptr[-1] + ep[b + 1] - ep[b])
+        states.append(np.arange(f0, f1 - 1, dtype=np.uint16))  # states f0+1 .. f1-1, each from s - 1
+        probs.append(np.ones(f1 - f0 - 1, np.float32))
+        ptr += list(ptr[-1] + np.arange(1, f1 - f0))
+    return {"dbn_states": np.concatenate(states), "dbn_pointers": np.array(ptr, np.uint16),
+            "dbn_probs": np.concatenate(probs), "dbn_beat": beat}
+
+
+def _header_tables(t) -> dict:
+    """`export_tables()` as `model_data.h` stores it: the full DBN tables replaced (in place) by the compact
+    ones."""
+    out = {}
+    for k, v in t.items():
+        if k == DBN_FULL[0]:
+            out.update(dbn_compact(t))
+        elif k not in DBN_FULL:
+            out[k] = v
+    return out
 
 
 def _fmt(v, ctype):
@@ -704,8 +779,10 @@ def _array(a, ctype, per_line):
 
 def write_header(tables: dict, path):
     """Write `model_data.h`: one `static const` per table (arrays with literal dimensions), `constexpr`
-    sizes, all inside `namespace model`. Deterministic text (floats as %.9g, exact for float32)."""
+    sizes, all inside `namespace model`. Deterministic text (floats as %.9g, exact for float32). The DBN is
+    written compactly (`dbn_compact`); `parse_header` expands it back."""
     t = tables
+    h = _header_tables(t)
     out = [
         "// model_data.h -- generated by xmas-music-export; do not edit.",
         "// Tables for Arduino/music_3d (madmom lite): filterbank, chroma map, int8 LSTM beat network,",
@@ -736,10 +813,12 @@ def write_header(tables: dict, path):
         f"constexpr int kDbnStates = {len(t['dbn_beat'])};",
         f"constexpr int kDbnTransitions = {len(t['dbn_states'])};",
         f"constexpr int kDbnBeatStates = {int(t['dbn_beat'].sum())};",
+        f"constexpr int kDbnBlocks = {len(h['dbn_block_beats'])};",
+        f"constexpr int kDbnEntryTransitions = {len(h['dbn_entry_states'])};",
         f"constexpr int kExporterVersion = {EXPORTER_VERSION};",
         "",
     ]
-    for name, v in t.items():
+    for name, v in h.items():
         if isinstance(v, str):
             out += [f'static const char {name}[] = "{v}";', ""]
             continue
@@ -759,8 +838,10 @@ def write_header(tables: dict, path):
 _DECL = re.compile(r"^static const (\w+) (\w+)(\[\]|(?:\[\d+\])*) = (.*?);$", re.M | re.S)
 
 
-def parse_header(path) -> dict:
-    """Read `model_data.h` back into the dict `export_tables` returns (same keys, dtypes, shapes)."""
+def parse_header(path, expand=True) -> dict:
+    """Read `model_data.h` back into the dict `export_tables` returns (same keys, dtypes, shapes): the
+    compact DBN tables are expanded to madmom's full ones (`dbn_expand`). `expand=False`: the tables as
+    stored."""
     t = {}
     for ctype, name, dims, body in _DECL.findall(Path(path).read_text()):
         if ctype == "char":
@@ -771,7 +852,16 @@ def parse_header(path) -> dict:
         vals = [float(s.rstrip("f")) if ctype == "float" else int(s) for s in vals if s]
         shape = tuple(int(d) for d in re.findall(r"\d+", dims))
         t[name] = np.array(vals, dt).reshape(shape)
-    return t
+    if not expand or "dbn_block_first" not in t:
+        return t
+    full = dbn_expand(t)
+    out = {}
+    for k, v in t.items():
+        if k == "dbn_block_first":
+            out.update(full)
+        elif not k.startswith(("dbn_block_", "dbn_entry_")):
+            out[k] = v
+    return out
 
 
 def export_header(path):

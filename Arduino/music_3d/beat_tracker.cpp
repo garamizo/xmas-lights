@@ -132,6 +132,8 @@ float BeatNet::step(const float* feat) {
 namespace music {
 
 static_assert(kDbnStates == model::kDbnStates, "BeatDBN size must match the exported tables");
+static_assert(model::kDbnStates - model::kDbnBlocks + model::kDbnEntryTransitions == model::kDbnTransitions,
+              "compact DBN: one transition per non-entry state");
 
 
 void BeatDBN::reset() {
@@ -147,17 +149,38 @@ bool BeatDBN::is_finite() const {
   return true;
 }
 
+bool BeatDBN::is_beat_state(int s) {
+  int lo = 0, hi = model::kDbnBlocks - 1;  // the block b with dbn_block_first[b] <= s < dbn_block_first[b+1]
+  while (lo < hi) {
+    const int mid = (lo + hi + 1) / 2;
+    if (model::dbn_block_first[mid] <= s) lo = mid;
+    else hi = mid - 1;
+  }
+  return s - model::dbn_block_first[lo] < model::dbn_block_beats[lo];
+}
+
+// The forward step over madmom's tempo blocks (model_data.h, compact DBN): the block's first state sums its
+// explicit tempo-entry transitions; every other state's only transition is from s - 1 with probability 1,
+// so its value is fwd[s - 1] * obs, the same float as the full CSR sum (0 + fwd * 1 is exact). States are
+// visited and summed in index order, so the result is bit-identical to the full model's step.
 bool BeatDBN::step(float act) {
   const float obs_beat = act;
   const float obs_other = (1.0f - act) / (model::dbn_obs_lambda - 1);
   float sum = 0.0f;
-  for (int s = 0; s < kDbnStates; s++) {
+  for (int b = 0; b < model::kDbnBlocks; b++) {
+    const int first = model::dbn_block_first[b], end = model::dbn_block_first[b + 1];
+    const int beat_end = first + model::dbn_block_beats[b];
     float acc = 0.0f;
-    for (int k = model::dbn_pointers[s]; k < model::dbn_pointers[s + 1]; k++)
-      acc += fwd_[model::dbn_states[k]] * model::dbn_probs[k];
-    acc *= model::dbn_beat[s] ? obs_beat : obs_other;
-    tmp_[s] = acc;
+    for (int k = model::dbn_entry_pointers[b]; k < model::dbn_entry_pointers[b + 1]; k++)
+      acc += fwd_[model::dbn_entry_states[k]] * model::dbn_entry_probs[k];
+    acc *= first < beat_end ? obs_beat : obs_other;
+    tmp_[first] = acc;
     sum += acc;
+    for (int s = first + 1; s < end; s++) {
+      const float v = fwd_[s - 1] * (s < beat_end ? obs_beat : obs_other);
+      tmp_[s] = v;
+      sum += v;
+    }
   }
   if (isfinite(sum) && sum > 1e-30f) {
     const float inv = 1.0f / sum;
@@ -173,7 +196,7 @@ bool BeatDBN::step(float act) {
   // 60 / max_bpm s in frames, rounded up: frame / 100 >= last / 100 + 60 / 215 <=> frame - last >= 27.9
   const uint32_t min_gap = (uint32_t)ceilf(6000.0f / model::dbn_max_bpm);
   const uint32_t f = frame_++;
-  if (!model::dbn_beat[best] || f - last_beat_ < min_gap) return false;
+  if (!is_beat_state(best) || f - last_beat_ < min_gap) return false;
   last_beat_ = f;
   return true;
 }

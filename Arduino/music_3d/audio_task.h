@@ -1,5 +1,6 @@
 // audio_task.h -- I2S microphone capture and the beat tracker on core 0 (board only).
-// INMP441 on the ESP-IDF standard-mode I2S driver (44.1 kHz, 32-bit slots, left channel, 8 x 441-frame DMA).
+// INMP441 on the ESP-IDF standard-mode I2S driver (44.1 kHz, 32-bit slots, left channel, 8 x 441-frame DMA;
+// -DMIC_SLOT_RIGHT reads the right slot instead, if the left-slot mapping is wrong on the board).
 // Every 441-sample hop goes through music::BeatTracker; beat events go to `events` (depth 16, the oldest is
 // dropped when full) and every hop overwrites the one-slot `status` mailbox with a music::ShowStatus.
 #pragma once
@@ -23,6 +24,7 @@
 #define SILENCE_DBFS -60  // silence gate: no beats below this level (dBFS, pre-gain)
 #endif
 // MIC_GAIN_DB: unset = AGC (target -20 dBFS, -20..+40 dB); set = that fixed gain in dB.
+// MIC_SLOT_RIGHT: defined = capture the right slot (L/R pin high, or a board whose left-slot mapping is off).
 #ifndef MUSIC_FAKE_I2S_FAIL
 #define MUSIC_FAKE_I2S_FAIL 0  // bring-up: the first N I2S inits fail
 #endif
@@ -35,6 +37,9 @@ struct AudioStats {
   float hop_mean_us, hop_max_us;  // BeatTracker::push_hop time per hop
   uint32_t beats, downbeats;  // events emitted since the previous call
   uint32_t overruns;          // I2S queue overflows (DMA buffers dropped) since boot
+  uint32_t missed;            // DMA buffers lost to coalesced completions (a late RX interrupt) since boot
+  uint32_t yields;            // overload sleeps (one tick, so core 0's IDLE task runs) since boot
+  uint32_t stack_free;        // audio task stack high-water mark: bytes never used (0 before the task)
   uint32_t discontinuities, full_resets;  // tracker discontinuities since boot (BeatTracker::stats)
   uint32_t init_failures;     // failed I2S inits since boot
   uint32_t stops;             // stop-gate stops since boot

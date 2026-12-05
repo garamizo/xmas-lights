@@ -7,6 +7,7 @@
 //   net       in: T x 162 features         out: T activations (BeatNet from its initial state)
 //   dbn       in: T activations            out: reported beat frame indices (float32); exits 1 on a
 //                                          non-finite forward vector
+//   dbnbeat   in: ignored                  out: 5617 values, BeatDBN::is_beat_state(s) (1/0) for every state
 //   track     in: audio, whole hops only  out: one row (frame, downbeat, period_s) per emitted beat event
 //             options: agc=0|1 gain=<dB> dc=0|1 silence=<dBFS> (TrackerConfig; conformance: agc=0 gain=0
 //             dc=0 silence=-999). Unknown keys exit with code 2 in every mode.
@@ -39,10 +40,12 @@
 //             > 0 a short gap of that many frames before the hop, < 0 a full reset); out: one row of 12 per
 //             hop: calm, stopped, ended, contrast, periodicity, strength, stop_ref_db, history_len,
 //             score_pending, sure, unsure, has_beat.
-//   clock     in: records of 4 floats (kind, n, t_hi, t_lo), t = int64 us as above. kind 1 = a DMA buffer of n
-//             samples completed at t (SampleClock::on_dma with the running total), 2 = n samples dropped
-//             (on_drop), 3 = the audio task reads n samples (HopAssembler, split at hop ends). out: one row
-//             of 3 per completed hop: t_end_hi, t_end_lo, samples lost since the previous hop (0 = none).
+//   clock     in: records of 4 floats (kind, n, t_hi, t_lo), t = int64 us as above. kind 1 = a DMA completion
+//             of n samples handled at t (SampleClock::on_dma), 2 = n samples dropped (on_drop), 3 = the audio
+//             task reads n samples (HopAssembler, split at hop ends). out: one row of 4 per completed hop:
+//             t_end_hi, t_end_lo, samples lost since the previous hop (0 = none), the clock's dropped() total.
+//   gapspan   in: records of 5 floats (prev_hi, prev_lo, end_hi, end_lo, counted) -> gap_lost_samples(prev,
+//             end, counted); out: hi, lo per record (value = hi * 2^24 + lo).
 //   All modes also accept stop=0|1 (TrackerConfig::stop_gate, default 1).
 #include <stdio.h>
 #include <stdlib.h>
@@ -131,6 +134,8 @@ int main(int argc, char** argv) {
       if (dbn.step(in[i])) out.push_back((float)f);
       if (!dbn.is_finite()) { fprintf(stderr, "non-finite forward vector at frame %zu\n", i); return 1; }
     }
+  } else if (!strcmp(mode, "dbnbeat")) {
+    for (int s = 0; s < music::kDbnStates; s++) out.push_back(music::BeatDBN::is_beat_state(s) ? 1.f : 0.f);
   } else if (!strcmp(mode, "track")) {
     static music::BeatTracker trk(cfg);
     const size_t t = in.size() / music::kHop;
@@ -260,14 +265,12 @@ int main(int argc, char** argv) {
   } else if (!strcmp(mode, "clock")) {
     static music::SampleClock clk;
     music::HopAssembler hop;
-    uint64_t received = 0;
     uint32_t lost = 0;
     for (size_t i = 0; i + 4 <= in.size(); i += 4) {
       const int kind = (int)in[i];
       long n = (long)in[i + 1];
       if (kind == 1) {
-        received += (uint64_t)n;
-        clk.on_dma(received, t64(in[i + 2], in[i + 3]));
+        clk.on_dma((uint32_t)n, t64(in[i + 2], in[i + 3]));
       } else if (kind == 2) {
         clk.on_drop((uint32_t)n);
       } else {
@@ -279,11 +282,18 @@ int main(int argc, char** argv) {
           if (hop.full()) {
             put_t(out, hop.hop_end_us(clk));
             out.push_back((float)lost);
+            out.push_back((float)clk.dropped());
             lost = 0;
             hop.next_hop();
           }
         }
       }
+    }
+  } else if (!strcmp(mode, "gapspan")) {
+    for (size_t i = 0; i + 5 <= in.size(); i += 5) {
+      const uint32_t v = music::gap_lost_samples(t64(in[i], in[i + 1]), t64(in[i + 2], in[i + 3]),
+                                                 (uint32_t)in[i + 4]);
+      put_t(out, (int64_t)v);
     }
   } else {
     fprintf(stderr, "unknown mode %s\n", mode);
