@@ -1,7 +1,7 @@
 # Music-reactive tree firmware (`music_3d`)
 
 Project: full design. Spike: `spikes/music_beat/` on this branch (`feat/music-beat`), with the live
-player, the lab and the gallery it was judged in.
+player, the lab and the gallery it was judged in (the lab and gallery were removed before merge; git history has them).
 
 ## Intent
 

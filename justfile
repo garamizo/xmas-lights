@@ -114,6 +114,17 @@ lights-music *args:
     port="$1"; shift
     exec {{just_executable()}} pio "$port" music_3d "$@"
 
+# Live portal: a phone or laptop mic drives the simulated tree in the browser (the music_3d show, run in Python).
+# Serves https on the tailnet with a `tailscale cert` (browsers open the mic only on https); needs madmom (README).
+live-portal port="8767":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    d=spikes/music_beat/certs; host=$(tailscale status --json | .env/bin/python -c 'import json,sys; print(json.load(sys.stdin)["Self"]["DNSName"].rstrip("."))')
+    mkdir -p "$d"
+    [[ -s "$d/cert.pem" ]] && openssl x509 -checkend 86400 -noout -in "$d/cert.pem" >/dev/null || tailscale cert --cert-file "$d/cert.pem" --key-file "$d/key.pem" "$host"
+    echo "open https://$host:{{port}}/"
+    cd spikes/music_beat && exec ../../.env/bin/python -u live_server.py --cert certs/cert.pem --key certs/key.pem --host "$(tailscale ip -4)" --port {{port}}
+
 # Render a pattern or the whole playlist (default, 40 s) on the PC into build/preview_<name>.mp4: `just preview [pattern|playlist] [seconds] [--out P] [--fps N] [--front-deg D] [--orbit]`
 preview *args:
     .env/bin/python -m xmas_lights.firmware_preview "$@"

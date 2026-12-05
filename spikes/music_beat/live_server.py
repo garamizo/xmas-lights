@@ -10,7 +10,8 @@ session's first sample, downbeat flag, beat period) and the level/gain/gate; the
 Browsers only open the mic on https (or localhost), so it serves TLS with a tailnet certificate:
   tailscale cert --cert-file C --key-file K <machine>.ts.net
   python live_server.py --cert C --key K --host <tailscale-ip> --port 8767   ->  https://<machine>.ts.net:8767/
-Needs madmom and soxr (the spike's .env). Spike code: not the firmware, not tested.
+Needs madmom and soxr (the project's .env). `just live-portal` does all of the above. Not the firmware; the
+firmware's C++ is tested against this `Session` (spec test 11, `music.portal_traces`).
 """
 import argparse, json, math, os, ssl, threading, time, uuid
 from collections import deque

@@ -144,6 +144,15 @@ counting up), try QIO, which only some modules support: change `board_build.flas
 `Arduino/music_3d/platformio.ini` and flash again. If the board then does not boot, put `dio` back and
 flash again (the serial bootloader is in ROM, so a wrong flash mode never bricks the board).
 
+**Live portal** (no board needed): `just live-portal` serves a page on the tailnet where a phone's or
+laptop's microphone drives a simulated tree in the browser. It runs the same pipeline and show in Python
+(`spikes/music_beat/live_server.py` and `live.html`; the C++ is tested against it) and shows the beat
+confidence (contrast, regularity, strength) and the mode (beats, calm, quiet, stopped), so you can try
+music, speech and silence before flashing. It needs madmom (install below) and a `tailscale cert` for
+https, which the recipe fetches into the gitignored `spikes/music_beat/certs/` (on some machines
+`tailscale cert` needs `sudo` or `sudo tailscale set --operator=$USER` once). Open the printed
+`https://<machine>.ts.net:8767/` URL and allow the microphone.
+
 Beat tracking is "madmom lite": one of [madmom](https://github.com/CPJKU/madmom)'s online beat networks
 (`beats_lstm_1`, weights rounded to 8 bits) and its online DBN beat tracker, ported to C++
 (`Arduino/music_3d/beat_tracker.cpp`); host tests compare every stage with madmom.
@@ -162,7 +171,7 @@ installs from git only, pinned to the commit recorded in `model_data.h`:
 .env/bin/xmas-music-export --header Arduino/music_3d/model_data.h --golden tests/data/music_golden.npz
 ```
 
-`--golden` also runs the spike's reference code in `spikes/music_beat/` (the live portal and the lab).
+`--golden` also runs the spike's reference code in `spikes/music_beat/` (the live portal and `beatlab.py`).
 The output is deterministic: `test_regenerates_byte_for_byte` (skipped without madmom
 at the pinned commit) checks it.
 
