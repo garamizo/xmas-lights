@@ -15,6 +15,8 @@ import argparse
 import hashlib
 import json
 import re
+import subprocess
+import tempfile
 from pathlib import Path
 
 import numpy as np
@@ -104,6 +106,53 @@ def synth_clip(seed: int = SEED) -> np.ndarray:
     y[:n_music] *= min(10 ** (-20 / 20) / np.sqrt(np.mean(music ** 2)), 0.95 / np.abs(music).max())
     y[n_music:] = noise(n - n_music) * 10 ** (-70 / 20) * np.sqrt(3)
     return y.astype(np.float32)
+
+
+# --- numpy twin of the front end -------------------------------------------------------------------
+
+def frontend(x, tables):
+    """numpy twin of the C++ `FrontEnd` on the audio `x` (float, [-1, 1)), madmom online framing:
+    frame i holds samples i*441-2047 .. i*441 (zeros before the start), `ceil(len/441)` frames.
+    Returns (features (T, 162) float32, magnitudes (T, 1024) float32). `tables` is `parse_header(...)`."""
+    x = np.asarray(x, np.float64)
+    t = -(-len(x) // HOP)
+    pad = np.concatenate([np.zeros(FRAME - 1), x])
+    idx = np.arange(t)[:, None] * HOP + np.arange(FRAME)[None, :]
+    mag = np.abs(np.fft.rfft(pad[idx] * np.hanning(FRAME), axis=1)[:, :NBINS])
+    fb = np.zeros((NBINS, NBANDS))
+    off = 0
+    for b in range(NBANDS):
+        s, n = int(tables["fb_start"][b]), int(tables["fb_len"][b])
+        fb[s:s + n, b] = tables["fb_w"][off:off + n]
+        off += n
+    spec = np.log10(1.0 + mag @ fb)
+    diff = np.maximum(np.diff(spec, axis=0, prepend=spec[:1]), 0)
+    return np.hstack([spec, diff]).astype(np.float32), mag.astype(np.float32)
+
+
+# --- host build of the C++ core --------------------------------------------------------------------
+
+def build_host(out_dir) -> Path:
+    """Compile `tests/music_host.cpp` + `Arduino/music_3d/beat_tracker.cpp` into `out_dir/music_host`."""
+    exe = Path(out_dir) / "music_host"
+    fw = ROOT / "Arduino" / "music_3d"
+    subprocess.run(["c++", "-std=c++17", "-O2", "-Wall", "-Wextra", "-I", str(fw),
+                    str(ROOT / "tests" / "music_host.cpp"), str(fw / "beat_tracker.cpp"),
+                    "-o", str(exe)], check=True)
+    return exe
+
+
+def run_host(exe, mode, data, cols=None, **kw) -> np.ndarray:
+    """Run `music_host <mode> in.f32 out.f32 key=value...`: `data` goes in as raw little-endian float32
+    (flattened), the output comes back as float32, shaped (-1, cols) when `cols` is given (the driver
+    files carry no header; modes and their row widths are listed in `tests/music_host.cpp`)."""
+    with tempfile.TemporaryDirectory() as d:
+        fi, fo = Path(d) / "in.f32", Path(d) / "out.f32"
+        fi.write_bytes(np.ascontiguousarray(data, "<f4").tobytes())
+        subprocess.run([str(exe), mode, str(fi), str(fo)] + [f"{k}={v}" for k, v in kw.items()],
+                       check=True)
+        out = np.frombuffer(fo.read_bytes(), "<f4").copy()
+    return out.reshape(-1, cols) if cols else out
 
 
 # --- madmom ---------------------------------------------------------------------------------------

@@ -4,6 +4,7 @@ The fixture `tests/data/music_golden.npz` and `Arduino/music_3d/model_data.h` ar
 `xmas-music-export`; only `test_regenerates_byte_for_byte` needs madmom (at the pinned commit).
 """
 import hashlib
+import shutil
 from pathlib import Path
 
 import numpy as np
@@ -139,3 +140,48 @@ def test_regenerates_byte_for_byte(tmp_path, fix):
     for k in keys:
         assert new[k].dtype == fix[k].dtype, k
         assert np.array_equal(new[k], fix[k]), k
+
+
+# --- Task 2: FFT and front end ---------------------------------------------------------------------
+
+needs_cxx = pytest.mark.skipif(not shutil.which("c++"), reason="needs a host C++ compiler")
+
+
+@pytest.fixture(scope="session")
+def host(tmp_path_factory):
+    """The compiled host driver `music_host` (once per session; later tasks add modes to it)."""
+    return music.build_host(tmp_path_factory.mktemp("music_host"))
+
+
+def _conformance_audio(x):
+    """What the C++ is fed so its frames equal madmom's frames of `x` (440 zeros, whole hops only)."""
+    y = np.concatenate([np.zeros(music.HOP - 1, np.float32), x])
+    return y[: len(y) // music.HOP * music.HOP]
+
+
+@needs_cxx
+def test_fft_matches_numpy(host):
+    rng = np.random.default_rng(1)
+    frames = rng.standard_normal((3, music.FRAME)).astype(np.float32)
+    frames[1] = np.sin(2 * np.pi * 1000 * np.arange(music.FRAME) / music.SR)
+    got = music.run_host(host, "fft", frames, cols=music.NBINS)
+    ref = np.abs(np.fft.rfft(frames.astype(np.float64), axis=1)[:, :music.NBINS])
+    assert got.shape == ref.shape
+    rel = np.abs(got - ref).max(axis=1) / ref.max(axis=1)
+    assert rel.max() < 1e-5, rel
+
+
+@needs_cxx
+def test_features_match_madmom(host, fix):
+    x = music.synth_clip(int(fix["seed"]))
+    got = music.run_host(host, "features", _conformance_audio(x), cols=music.NFEAT)
+    assert got.shape == fix["features"].shape
+    assert np.abs(got - fix["features"]).max() < 1e-4
+
+
+def test_numpy_frontend_matches_madmom(fix, parsed):
+    x = music.synth_clip(int(fix["seed"]))
+    feats, mag = music.frontend(x, parsed)
+    assert feats.shape == fix["features"].shape
+    assert mag.shape == (len(feats), music.NBINS)
+    assert np.abs(feats - fix["features"]).max() < 1e-4

@@ -1,0 +1,62 @@
+// music_host -- host test driver for Arduino/music_3d (compiled by tests/test_music_3d.py).
+//   music_host <mode> <in.f32> <out.f32> [key=value ...]
+// Files are raw little-endian float32, no header; the caller knows the column count.
+// Modes:
+//   fft       in: n x 2048 samples        out: n x 1024 magnitudes
+//   features  in: audio, whole hops only  out: T x 162 features (one row per 441-sample hop)
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include <vector>
+
+#include "beat_tracker.h"
+
+static std::vector<float> read_f32(const char* path) {
+  FILE* f = fopen(path, "rb");
+  if (!f) { perror(path); exit(1); }
+  fseek(f, 0, SEEK_END);
+  long n = ftell(f);
+  fseek(f, 0, SEEK_SET);
+  std::vector<float> v(n / sizeof(float));
+  if (fread(v.data(), sizeof(float), v.size(), f) != v.size()) { perror("read"); exit(1); }
+  fclose(f);
+  return v;
+}
+
+static void write_f32(const char* path, const std::vector<float>& v) {
+  FILE* f = fopen(path, "wb");
+  if (!f) { perror(path); exit(1); }
+  fwrite(v.data(), sizeof(float), v.size(), f);
+  fclose(f);
+}
+
+int main(int argc, char** argv) {
+  if (argc < 4) {
+    fprintf(stderr, "usage: music_host <mode> <in.f32> <out.f32> [key=value ...]\n");
+    return 2;
+  }
+  const char* mode = argv[1];
+  std::vector<float> in = read_f32(argv[2]);
+  std::vector<float> out;
+
+  if (!strcmp(mode, "fft")) {
+    const size_t n = in.size() / music::kFrame;
+    out.resize(n * music::kBins);
+    for (size_t i = 0; i < n; i++)
+      rfft_mag(&in[i * music::kFrame], &out[i * music::kBins]);
+  } else if (!strcmp(mode, "features")) {
+    static music::FrontEnd fe;
+    const size_t t = in.size() / music::kHop;
+    out.resize(t * music::kFeatures);
+    for (size_t i = 0; i < t; i++) {
+      fe.push_hop(&in[i * music::kHop]);
+      memcpy(&out[i * music::kFeatures], fe.features(), music::kFeatures * sizeof(float));
+    }
+  } else {
+    fprintf(stderr, "unknown mode %s\n", mode);
+    return 2;
+  }
+  write_f32(argv[3], out);
+  return 0;
+}
