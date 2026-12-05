@@ -221,17 +221,18 @@ face a configured front.
 
 - `FRONT_DEG`: the compass angle (degrees around the vertical axis, 0 = the +x axis of
   `coordinates.h`, counter-clockwise seen from above) that faces the room. The three flat
-  patterns use the vertical plane perpendicular to that direction. Defined with a default
-  of 0 in `patterns_layered.ino` (edit it after measuring) and overridable with
-  `-DFRONT_DEG=N`, like `LED_PIN`. Not in `coordinates.h`: the snippet the calibration
-  writes for a fresh header would drop it.
-- Finding it: building with `-DCOMPASS` replaces the playlist with a compass: the tree is
+  patterns use the vertical plane perpendicular to that direction. Default (user's decision,
+  2026-12-05): the front is where bulb 0 is, i.e. its azimuth `atan2(y0, x0)`, computed from
+  `coordinates.h` at boot, so it follows recalibrations. Overridable with `-DFRONT_DEG=N`
+  (like `LED_PIN`) or a `#define FRONT_DEG` in `patterns_layered.ino`. Not in `coordinates.h`:
+  the snippet the calibration writes for a fresh header would drop it.
+- Choosing another angle: building with `-DCOMPASS` replaces the playlist with a compass: the tree is
   coloured in eight 45° sectors of distinct hues (sector 0, centred on 0°, is red, then
   around the hue wheel), over the glow. Look from the usual viewing spot, note the colour
   facing you, set `FRONT_DEG` to that sector's angle and reflash. The hue-to-angle table is
   printed on the serial port at boot and documented in the sketch.
-- A new calibration can change the x axis, so `FRONT_DEG` must be measured again after
-  recalibrating; `CLAUDE.md` and the `just pio` flag list say so.
+- A new calibration can change the x axis; the bulb-0 default follows it, but an explicit
+  `FRONT_DEG` override must be measured again after recalibrating.
 - The host preview's fixed view looks from `FRONT_DEG`.
 
 ### Host preview

@@ -12,13 +12,14 @@ from .firmware_host import ROOT, SKETCH, _coordinates, build_host, list_patterns
 
 
 def front_deg_default(text: str | None = None) -> float:
-    """FRONT_DEG from the sketch's `#define FRONT_DEG <n>` (or from the given .ino text)."""
+    """The firmware's front: a `#define FRONT_DEG <n>` in the sketch (or the given .ino text), else bulb 0's azimuth."""
     if text is None:
         text = (SKETCH / "patterns_layered.ino").read_text()
     m = re.search(r"^\s*#define\s+FRONT_DEG\s+(-?\d+(?:\.\d*)?)", text, re.M)
-    if not m:
-        raise ValueError("no '#define FRONT_DEG <n>' in patterns_layered.ino")
-    return float(m.group(1))
+    if m:
+        return float(m.group(1))
+    c = _coordinates()
+    return float(np.degrees(np.arctan2(c[0, 1], c[0, 0])))
 
 
 def write_video(frames: np.ndarray, out: Path, fps: int, front_deg: float, orbit: bool) -> Path:
@@ -56,7 +57,7 @@ def main(argv: list[str] | None = None) -> Path:
     ap.add_argument("--out", type=Path)
     ap.add_argument("--fps", type=int, default=20)
     ap.add_argument("--front-deg", type=float, default=None,
-                    help="viewing direction, as -DFRONT_DEG=N (default: FRONT_DEG in patterns_layered.ino)")
+                    help="viewing direction, as -DFRONT_DEG=N (default: the firmware's, bulb 0's side)")
     ap.add_argument("--orbit", action="store_true", help="slowly orbit the camera")
     a = ap.parse_args(argv)
     exe = build_host()

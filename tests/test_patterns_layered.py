@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 
 from xmas_lights.firmware_preview import front_deg_default, main
-from xmas_lights.firmware_host import build_host, bulb_fields, fastled_dir, glow, list_patterns, output, render, run
+from xmas_lights.firmware_host import _coordinates, build_host, bulb_fields, fastled_dir, glow, list_patterns, output, render, run
 
 
 @pytest.fixture(scope="module")
@@ -169,9 +169,23 @@ def test_front_deg_parser(text, deg):
     assert front_deg_default(text) == deg
 
 
-def test_front_deg_parser_missing():
-    with pytest.raises(ValueError):
-        front_deg_default("#define OTHER 3\n")
+def _bulb0_deg():
+    c = _coordinates()
+    return float(np.degrees(np.arctan2(c[0, 1], c[0, 0])))
+
+
+def test_front_deg_defaults_to_bulb0():   # no #define: the front is where bulb 0 is
+    assert front_deg_default("#define OTHER 3\n") == pytest.approx(_bulb0_deg())
+    assert front_deg_default() == pytest.approx(_bulb0_deg())   # the shipped .ino has no override
+
+
+def test_driver_default_front_is_bulb0(exe):   # firmware (host build) and preview agree on the default
+    kw = dict(pattern="windmill", seconds=2, fps=5)
+    auto, _ = render(exe, "overlay", front_deg=None, **kw)
+    same, _ = render(exe, "overlay", front_deg=_bulb0_deg(), **kw)
+    zero, _ = render(exe, "overlay", front_deg=0.0, **kw)
+    assert np.abs(auto.astype(int) - same).max() <= 1
+    assert np.abs(auto.astype(int) - zero).max() > 50
 
 
 @pytest.mark.skipif(not shutil.which("ffmpeg"), reason="needs ffmpeg")

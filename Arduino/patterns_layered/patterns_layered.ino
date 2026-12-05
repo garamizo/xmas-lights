@@ -13,15 +13,11 @@
 #endif
 #define BRIGHTNESS  255  // Alexa's 100 %
 
-// Direction the tree is viewed from, in degrees counter-clockwise from +x seen from above.
-// Flat patterns (windmill, splash, rays) use the vertical plane facing it.
-// To measure it: build and flash with -DCOMPASS (just pio <port> patterns_layered -DCOMPASS), stand where
-// you normally look at the tree, read the colour facing you from the table printed on Serial, and set
-// FRONT_DEG to that sector's angle (or pass -DFRONT_DEG=N). A recalibration of coordinates.h changes the
-// axes, so FRONT_DEG must be measured again afterwards.
-#ifndef FRONT_DEG
-#define FRONT_DEG 0
-#endif
+// Front of the tree (the direction it is viewed from): by default the side where bulb 0 is, computed from
+// coordinates.h at boot, so it follows recalibrations. Flat patterns (windmill, splash, rays) use the
+// vertical plane facing it. To override, pass -DFRONT_DEG=N or uncomment the line below (degrees
+// counter-clockwise from +x seen from above; -DCOMPASS shows the eight sectors to read the angle).
+// #define FRONT_DEG 0
 
 CRGB leds[NUM_LEDS];
 static Show show(PATTERNS, NUM_PATTERNS);
@@ -42,8 +38,16 @@ static void print_sectors() {
 void setup() {
   FastLED.addLeds<WS2811, LED_PIN, RGB>(leds, NUM_LEDS).setCorrection(TypicalLEDStrip);
   random16_add_entropy(esp_random());
-  geometry_init(FRONT_DEG);
+#ifdef FRONT_DEG
+  const float front = FRONT_DEG;
+  const char *front_src = "FRONT_DEG";
+#else
+  const float front = bulb0_front_deg();
+  const char *front_src = "bulb 0";
+#endif
+  geometry_init(front);
   alexa_begin(BRIGHTNESS);  // also Serial.begin(115200)
+  Serial.printf("front %.1f deg (%s)\n", front, front_src);
 #ifdef COMPASS
   print_sectors();
 #endif

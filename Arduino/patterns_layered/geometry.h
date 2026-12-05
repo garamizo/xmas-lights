@@ -15,6 +15,11 @@ struct Geometry {
 
 static Geometry geo;
 
+// Default front: the azimuth of bulb 0 (degrees CCW from +x seen from above), so it follows any recalibration.
+static float bulb0_front_deg() {
+  return atan2f((float)cartesian[0][1], (float)cartesian[0][0]) * 180.0f / (float)M_PI;
+}
+
 static void geometry_init(float front_deg) {
   const float f = front_deg * (float)M_PI / 180.0f;
   const float sf = sinf(f), cf = cosf(f);

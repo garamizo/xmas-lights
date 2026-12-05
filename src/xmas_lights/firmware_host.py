@@ -50,13 +50,16 @@ def list_patterns(exe: Path) -> list[str]:
 
 
 def render(exe: Path, layer: str, *, pattern: str | None = None, seconds: float, fps: float = 20,
-           start_ms: int = 0, seed: int = 1, front_deg: float = 0.0, jitter: bool = False):
-    """Run the host renderer: (frames uint8 (n, NUM_LEDS, 3), [(pattern name, start now), ...])."""
+           start_ms: int = 0, seed: int = 1, front_deg: float | None = None, jitter: bool = False):
+    """Run the host renderer: (frames uint8 (n, NUM_LEDS, 3), [(pattern name, start now), ...]).
+
+    front_deg None: the firmware's default front (bulb 0's azimuth)."""
     with tempfile.TemporaryDirectory() as d:
         out = Path(d) / "frames.bin"
         args = ["render", "--layer", layer, "--seconds", repr(float(seconds)), "--fps", repr(float(fps)),
-                "--start-ms", str(start_ms), "--seed", str(seed), "--front-deg", repr(float(front_deg)),
-                "--out", str(out)]
+                "--start-ms", str(start_ms), "--seed", str(seed), "--out", str(out)]
+        if front_deg is not None:
+            args += ["--front-deg", repr(float(front_deg))]
         if pattern:
             args += ["--pattern", pattern]
         if jitter:

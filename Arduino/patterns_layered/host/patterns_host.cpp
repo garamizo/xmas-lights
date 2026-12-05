@@ -145,7 +145,8 @@ static int render(int argc, char **argv) {
   const double seconds = atof(secs), fps = atof(num("--fps", "20"));
   const uint32_t start_ms = (uint32_t)strtoull(num("--start-ms", "0"), nullptr, 10);
   const uint32_t seed = (uint32_t)strtoul(num("--seed", "1"), nullptr, 10);
-  const float front = (float)atof(num("--front-deg", "0"));
+  const char *front_arg = arg_of(argc, argv, "--front-deg");
+  const float front = front_arg ? (float)atof(front_arg) : bulb0_front_deg();  // firmware default: bulb 0
   const bool jitter = has_flag(argc, argv, "--jitter");
   if (strcmp(layer, "composite") && strcmp(layer, "overlay") && strcmp(layer, "star") && strcmp(layer, "compass")) {
     fprintf(stderr, "render: unknown layer %s\n", layer); return 2;
