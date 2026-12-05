@@ -122,7 +122,7 @@ static uint32_t g_now = 0;
 static std::vector<std::pair<std::string, uint32_t>> g_events;
 struct Spy : Pattern {
   Pattern *inner;
-  explicit Spy(Pattern *p) : inner(p) { name = p->name; }
+  Spy() : inner(nullptr) { name = ""; }
   void start() override { g_events.emplace_back(name, g_now); inner->start(); }
   void draw(uint32_t ms, CRGB *out) override { inner->draw(ms, out); }
 };
@@ -154,10 +154,10 @@ static int render(int argc, char **argv) {
   random16_set_seed((uint16_t)seed);
   geometry_init(front);
 
-  static Spy spies[NUM_PATTERNS] = {Spy(PATTERNS[0])};
+  static Spy spies[NUM_PATTERNS];
   static Pattern *list[NUM_PATTERNS];
   for (uint8_t i = 0; i < NUM_PATTERNS; i++) {
-    if (i) spies[i] = Spy(PATTERNS[i]);
+    spies[i].inner = PATTERNS[i]; spies[i].name = PATTERNS[i]->name;
     list[i] = &spies[i];
   }
   Pattern *alone = nullptr;
