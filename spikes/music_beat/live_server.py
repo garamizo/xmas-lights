@@ -116,6 +116,7 @@ class Session:
         self.level = -120.0
         self.gate = False
         self.prev_beat_s = None
+        self.to_score = None        # (beat frame, previous beat frame): scored LOOK_AHEAD frames after the beat
         self.act = 0.0
         self.acts = []              # activations of the current chunk, for the page's trace
         self.chunks = self.samples = self.nbeats = 0
@@ -169,7 +170,8 @@ class Session:
         self.first = False
         out = None
         if beat:
-            self._confidence(f)
+            if self.prev_beat_s is not None:
+                self.to_score = (f, int(round(self.prev_beat_s * 100)))
             down = self.down.on_beat(f)
             t_beat = f / 100
             period = t_beat - self.prev_beat_s if self.prev_beat_s is not None else 0.5
@@ -178,33 +180,37 @@ class Session:
             if self.gate:  # silence gate: only suppresses emitting the event
                 out = dict(t=(f + 1) * HOP / SR, down=bool(down), period=round(period, 4), s=round(self.strength, 2))
         self.down.add_chroma(ch)
+        if self.to_score and f >= self.to_score[0] + LOOK_AHEAD:
+            self._confidence(*self.to_score)
+            self.to_score = None
         if self.prev_beat_s is not None and f / 100 - self.prev_beat_s > BEATS_STOP_S:  # beats stopped
             self.calm, self.conf_beats = True, 0
         return out
 
-    def _confidence(self, f):
-        """Beat confidence at a reported beat: contrast = activation peak at the beat minus the median between
-        the last two beats; periodicity = normalised autocorrelation of the last 3 s of activation at the beat
-        period. Both as EMAs over beats. Calm while both are low (speech: contrast ~0.2, periodicity < 0.3;
+    def _confidence(self, f, f0):
+        """Beat confidence of the beat fired at frame f (previous beat f0), scored LOOK_AHEAD frames later because
+        the activation peak often arrives 0-3 frames after the fired beat: contrast = activation peak within
+        +-LOOK_AHEAD frames of the beat minus the median between the two beats; periodicity = normalised
+        autocorrelation of the last 5 s of activation at the beat period. Both as EMAs over beats. Calm while both are low (speech: contrast ~0.2, periodicity < 0.3;
         music with drums: contrast >= 0.35 or periodicity >= 0.5)."""
         a = np.array([v for _, v in self.hist])
         fr = np.array([k for k, _ in self.hist])
-        if self.prev_beat_s is None or len(a) < 20:
+        if len(a) < 20:
             return
-        f0 = int(round(self.prev_beat_s * 100))
-        pk = a[fr >= f - 3].max()
+        pk = a[(fr >= f - LOOK_AHEAD) & (fr <= f + LOOK_AHEAD)].max()
         mid_m = (fr > f0 + 3) & (fr < f - 3)
         mid = float(np.median(a[mid_m])) if mid_m.any() else pk
         lag = f - f0
-        w = a[fr > f - PERIODICITY_FRAMES]
+        w = a[fr > fr[-1] - PERIODICITY_FRAMES]
         r = 0.0
         if 10 < lag and len(w) > lag + 50:
             w = w - w.mean()
             r = float(w[lag:] @ w[:-lag] / (np.sqrt((w[lag:] ** 2).sum() * (w[:-lag] ** 2).sum()) + 1e-9))
         self.contrast = 0.75 * self.contrast + 0.25 * (pk - mid)
         self.periodicity = 0.75 * self.periodicity + 0.25 * r
-        # strength: 0 well below the thresholds, ~0.6 at them, 1 for clear beats (contrast 0.45 or regularity 0.6)
-        self.strength = float(np.clip(max((self.contrast - 0.10) / 0.35, (self.periodicity - 0.10) / 0.50), 0, 1))
+        # strength: 0 for speech (contrast ~0.19, regularity ~0.1), ~0.4-0.5 at the thresholds, 1 for clear beats
+        # (contrast 0.55 or regularity 0.6)
+        self.strength = float(np.clip(max((self.contrast - 0.15) / 0.40, (self.periodicity - 0.10) / 0.50), 0, 1))
         low = self.contrast < CONTRAST_MIN and self.periodicity < PERIODICITY_MIN
         self.conf_beats = 0 if low else self.conf_beats + 1
         self.low_beats = self.low_beats + 1 if low else 0
@@ -219,6 +225,7 @@ CONTRAST_MIN, PERIODICITY_MIN = 0.30, 0.35
 CALM_AFTER, CALM_LEAVE = 8, 2      # unsure beats in a row to go calm; sure beats in a row to leave it
 BEATS_STOP_S = 4.0                 # no beat for this long: calm
 PERIODICITY_FRAMES = 500           # autocorrelation window (5 s)
+LOOK_AHEAD = 3                     # contrast window +-30 ms around the fired beat; scored 30 ms after it
 
 SESSIONS = {}
 SLOCK = threading.Lock()
