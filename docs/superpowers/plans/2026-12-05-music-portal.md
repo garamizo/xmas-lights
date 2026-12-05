@@ -17,14 +17,14 @@
 - Audio: 44100 Hz mono; hop 441 samples; wire samples int16 LE; float = int16 / 32768.0f; quantisation (page and host driver) `clamp(round_half_even(x * 32768), -32768, 32767)`.
 - Frame: `uint32 LE first_sample` + 1..2048 int16 samples (6..4100 bytes, even payload); anything else closes the socket with `bad frame`.
 - Loss counted from stream positions only; hop boundaries at multiples of 441 from position 0.
-- Board clock: `t = origin + pos * 1000000 / 44100` (int64, floor); `origin = min(origin, arrival - frame_end_time)`; drift: after each 2 s window in which every frame's `arrival - mapped(frame end)` exceeded `origin`, `origin += min(excess_min, 2000 us)`.
-- Stale: a hop with `arrival - t_end > 1 000 000 us` is dropped (counted as loss); stale hops for 2 000 000 us of arrival time in a row -> close `stale`.
+- Board clock: `t = origin + pos * 1000000 / 44100` (int64, floor); `origin = min(origin, arrival - frame_end_time)`; drift: lateness of a frame = `arrival - (origin + frame_end * 1000000 / 44100)`; a window opens at the first frame after the session start or the last correction and closes with the first frame whose arrival is >= 2 000 000 us after the window's first arrival; when it closes, if the window's minimum lateness (that closing frame included, computed before any correction) is > 0, `origin += min(min_lateness, 2000)`, applied before that frame's hops are mapped; then a new window opens with the next frame. Order per frame: min-anchor, drift window, map hops.
+- Stale: a hop with `arrival - t_end > 1 000 000 us` is dropped (counted as loss). A stale run starts at the arrival of the first stale hop and is ended by any non-stale hop; when a stale hop arrives with `arrival - run_start >= 2 000 000 us`, `push` returns `kStale` (close `stale`). A burst arriving at one instant never closes.
 - Page shedding: unsent audio above 250 ms (`bufferedAmount` bytes / 2 + queued samples > 11025) -> drop oldest, position jumps. Capture clock behind wall clock by > 250 ms -> position advances by the deficit.
 - Board hop queue: 16 hops; the WS receive handler waits up to 50 ms for room, then drops the hop (`overruns`).
 - Tasks: audio core 0 priority 3, stack 8192; httpd core 0 priority 2, stack 6144, `max_open_sockets` 3, `lru_purge_enable` true, `recv_wait_timeout` 1, `send_wait_timeout` 1; Arduino loop core 1.
 - Sender: every 100 ms via `esp_timer` -> `httpd_queue_work`; one static send buffer, one pending send; a tick finding one pending is skipped and counted.
-- Close reasons (code 4000 + text): `taken over` (4001), `bad frame` (4002), `stale` (4003), `server restart` (4004).
-- Silence: no hop for 500 ms -> `music::safe_status` (warm white).
+- Close reasons (code + text; payload = 2-byte code in network order + UTF-8 text, sent as an `HTTPD_WS_TYPE_CLOSE` frame via `httpd_ws_send_frame_async(handle, fd, ...)` then `httpd_sess_trigger_close`): `taken over` (4001), `bad frame` (4002), `stale` (4003). (The spec's `server restart` is dropped: no path restarts the server under a live session; amended in the spec.)
+- Silence: no hop for 500 ms -> `music::safe_status` published; the reused `ShowMix` then fades to the calm show (warm white) over ~1.5 s (`wave.h`).
 - Boot allocation order: tracker, hop queue, telemetry queue, receive buffer, send buffer, audio task, then `WiFi.begin`. Failure: no server, warm white, serial line naming what failed + largest free block.
 - Board acceptance: min free heap >= 20 KB over a 10-minute session.
 - Copy: the insecure-origin help names `chrome://flags/#unsafely-treat-insecure-origin-as-secure` and `location.origin`; the takeover message is "another browser took over"; the lag label is "board backlog seen by the browser".
@@ -103,14 +103,19 @@ def test_backwards_frame_is_rejected(portal_host):
     assert out.codes == [1]
 
 def test_origin_never_dates_after_arrival_and_drift_is_bounded(portal_host):
-    # random delays 0..80 ms over 60 s, then a board clock 200 ppm slow: lateness >= 0 always,
-    # origin rises by at most 2000 us per 2 s window, and lateness stays < 100 ms at the end
+    # random delays 0..80 ms over 60 s, in two runs: (a) phone sample clock 200 ppm slow against the board
+    # (lateness grows -> upward corrections, each <= 2000 us per window, lateness at the end < 100 ms);
+    # (b) phone clock 200 ppm fast (arrivals earlier -> the min-anchor moves origin down, no upward step).
+    # In both: lateness >= 0 for every hop (t_end <= arrival).
     ...
 
-def test_stall_burst_drops_stale_and_closes(portal_host):
-    # frames stop for 1.5 s then arrive in a burst: hops later than 1 s are not emitted, the first
-    # emitted hop after them carries their samples as loss; a 2.5 s stall of continuous stale hops
-    # produces code 2 (stale) once the stale run reaches 2 s of arrival time
+def test_stall_burst_drops_stale_and_closes(portal_host):  # three scripts
+    # (a) 20 ms frames on time, then none for 1.5 s, then the 1.5 s of frames in one burst at one instant:
+    #     hops with lateness > 1 s are not emitted, the first emitted hop carries their samples as loss,
+    #     no code 2; later on-time frames give lost == 0 again.
+    # (b) frames keep arriving every 20 ms but 1.2 s late (stale) for 2.1 s: code 2 exactly on the first
+    #     stale hop whose arrival is >= 2 000 000 us after the run's first stale hop, not before.
+    # (c) as (b) but one on-time frame at 1.5 s: the run restarts, no code 2 until 2 s after it.
     ...
 ```
 
@@ -122,7 +127,7 @@ The `...` bodies build frame scripts with small helpers in the test file (`conti
 
 ```python
 def test_frames_give_the_same_beats_as_hops(host, portal_host, fix):
-    x = music.synth_clip(int(fix["seed"]))  # 12 s, 128 bpm 4/4 (as _track in test_music_3d.py)
+    x = music.synth_clip(int(fix["seed"]))  # 12 s, 128 bpm 4/4; default config, no zero prefix (unlike _track)
     x = x[: len(x) // 441 * 441]
     q = np.clip(np.round(x * 32768), -32768, 32767).astype(np.float32) / 32768
     ref = music.run_host(host, "track", q, cols=3)
@@ -168,10 +173,10 @@ git commit -m "feat(portal): stream assembler: frames to hops on the position gr
 - Produces (namespace `portal`, host-compilable):
   - `struct Record { uint32_t gen; uint32_t end_pos; float act; bool beat, down; float period_s, strength; };`
   - `struct Snapshot { uint32_t gen, processed; float level_dbfs, gain_db, contrast, periodicity, strength; bool gate, calm, stopped, ended; int meter; uint32_t discontinuities, full_resets; };`
-  - `struct Consumed { bool processed; bool new_session; bool emitted; music::BeatEvent ev; Record rec; };`
-  - `class HopConsumer { public: explicit HopConsumer(music::BeatTracker& trk); Consumed consume(const Hop& h, uint32_t live_gen); Snapshot snapshot() const; };` — `h.gen != live_gen`: `processed = false`, tracker untouched. `h.gen` new to the consumer: `discontinuity(44100 * 2, t)` (full reset), `new_session = true`, no gap applied for this hop. Else `h.lost > 0` -> `discontinuity(h.lost, previous t_end)`. Then int16 -> float, `push_hop`.
+  - `struct Consumed { bool processed; bool new_session; bool emitted; music::BeatEvent ev; Record rec; uint32_t push_us; };`
+  - `class HopConsumer { public: HopConsumer(music::BeatTracker* trk, const music::TrackerConfig& cfg, int64_t (*now_us)()); Consumed consume(const Hop& h, uint32_t live_gen); Snapshot snapshot() const; };` — `h.gen != live_gen`: `processed = false`, tracker untouched. `h.gen` new to the consumer: the tracker is rebuilt in its reserved storage (`trk->~BeatTracker(); new (trk) BeatTracker(cfg);`, no allocation) so a new phone starts with fresh level/AGC/DC state, `new_session = true`, `sessions_reset++`, no gap applied for this hop. Else `h.lost > 0` -> `discontinuity(h.lost, previous t_end)`. Then int16 -> float, `push_hop`; `Consumed::push_us` = `now_us()` after minus before `push_hop` only (production's hop-time definition). Snapshot counters `discontinuities`, `full_resets` are cumulative across sessions (the consumer adds the tracker's counts before each rebuild).
   - `struct BoardStats { float hop_mean_ms, hop_max_ms; uint32_t heap_free, heap_min, heap_largest, stack_free; float fps, draw_p99_ms, draw_max_ms, age_p95_ms; uint32_t overruns, queue_peak, stale_hops, sends_skipped, ring_overflow; int rssi; float lateness_max_ms; uint32_t uptime_s; };`
-  - `size_t stats_json(char* buf, size_t cap, const Snapshot& s, const Record* r, int n, const BoardStats& b);` — returns the length written (NUL-terminated), 0 if it does not fit (buf then holds `""`). Keys: `gen, processed, level, gain, gate, calm, stopped, ended, contrast, periodicity, strength, meter, th, acts, events, board`; `th` = `[0.30, 0.35, 8, 2]` (the literals in `beat_tracker.cpp` `BeatConfidence::update`); `acts` = `[[end_pos, act], ...]` (act 3 decimals); `events` = `[{"pos": end_pos, "down": bool, "period": s(4 dec), "s": strength(2 dec)}]`; `board` = BoardStats fields under the same names.
+  - `size_t stats_json(char* buf, size_t cap, const Snapshot& s, const Record* r, int n, const BoardStats& b);` — returns the length written (NUL-terminated), 0 if it does not fit (buf then holds `""`). Keys: `gen, processed, level, gain, gate, calm, stopped, ended, contrast, periodicity, strength, meter, discontinuities, full_resets, th, acts, events, board`; `th` = `[0.30, 0.35, 8, 2]` (the literals in `beat_tracker.cpp` `BeatConfidence::update`); `acts` = `[[end_pos, act], ...]` (act 3 decimals); `events` = `[{"pos": end_pos, "down": bool, "period": s(4 dec), "s": strength(2 dec)}]`; `board` = BoardStats fields under the same names.
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -182,7 +187,7 @@ def test_consume_new_generation_fences_old_hops(portal_host, fix):
     # script: gen 1 hops (the first 8 s of the synth clip), then live_gen -> 2 while 5 gen-1 hops are still queued,
     # then gen-2 hops from position 0. Out per hop: (processed, new_session, emitted, discontinuities, full_resets)
     # assert: the 5 stale gen-1 hops have processed == 0; the first gen-2 hop has new_session == 1 and
-    # full_resets increased by 1; gen-2 beats equal a fresh tracker's beats on the gen-2 audio (frame offset aside)
+    # gen-2 beats (frame, downbeat, period) equal a freshly constructed tracker's beats on the gen-2 audio exactly
 def test_consume_loss_gives_short_discontinuity(portal_host, fix):
     # a hop with lost = 882 inside a session: discontinuities +1, full_resets unchanged
 def test_stats_json_roundtrip(portal_host):
@@ -209,20 +214,24 @@ def test_meter_accessor(portal_host, fix):
 **Files:**
 - Create: `Arduino/music_portal/platformio.ini`, `music_portal.ino`, `net_audio.h`, `net_audio.cpp`, `portal_server.h`, `portal_server.cpp`, `gen_page.py`, `portal.html` (placeholder: one line "portal page coming", replaced in Task 4), `core.cpp` (one line: `#include "../music_3d/beat_tracker.cpp"`)
 - Modify: `.gitignore` (add `Arduino/music_portal/portal_page.h`)
+- Create: `tests/portal_smoke.py` (board protocol smoke test, stdlib only, run by hand against a flashed board; not collected by pytest)
 - Test: `tests/test_music_portal.py::test_gen_page_roundtrip`
 
 **Interfaces:**
 - Consumes: Task 1 `StreamAssembler`, `Hop`, `frame_len_ok`, `Push`; Task 2 `HopConsumer`, `Record`, `Snapshot`, `BoardStats`, `stats_json`; `music::WaveShow`, `music::ShowMix`, `music::ShowStatus`, `music::safe_status` (`wave.h`); `cartesian`, `NUM_LEDS` (`../patterns_3d/coordinates.h`).
 - Produces:
-  - `net_audio.h`: `struct PortalEvent { music::BeatEvent ev; int64_t arrival_us; };` `bool net_audio_reserve();` (tracker, hop queue 16 x `Hop`, telemetry queue 64 x `Record`, snapshot mailbox) `bool net_audio_begin(QueueHandle_t events /* PortalEvent, depth 16 */, QueueHandle_t status /* ShowStatus, 1 */);` `bool net_audio_push_hop(portal::Hop& h);` (waits up to 50 ms; false = dropped, counted) `void net_audio_set_live_gen(uint32_t gen);` `uint32_t net_audio_live_gen();` `int net_audio_drain(portal::Record* out, int max);` `portal::Snapshot net_audio_snapshot();` `void net_audio_board_stats(portal::BoardStats* b);` (fills the audio-side fields; resets per-interval ones)
+  - `net_audio.h`: `struct PortalEvent { music::BeatEvent ev; int64_t arrival_us; };` `bool net_audio_reserve();` (tracker, hop queue 16 x `Hop`, telemetry queue 64 x `Record`, snapshot mailbox) `bool net_audio_begin(QueueHandle_t events /* PortalEvent, depth 16 */, QueueHandle_t status /* ShowStatus, 1 */);` `bool net_audio_push_hop(portal::Hop& h);` (waits up to 50 ms; false = dropped, counted) `void net_audio_set_live_gen(uint32_t gen);` `uint32_t net_audio_live_gen();` `int net_audio_drain(portal::Record* out, int max);` `portal::Snapshot net_audio_snapshot();` `void net_audio_board_stats(portal::BoardStats* b);` (fills the audio-side fields; resets the per-interval ones, so it has one caller: the draw loop's once-per-second tick, which prints the serial line and stores the result with `portal_set_draw_stats`; the sender only reads that stored copy, so the page's interval stats change once per second)
   - `portal_server.h`: `bool portal_reserve();` (receive buffer 4100 B, send buffer 3072 B) `bool portal_begin();` (starts httpd; returns false on failure, caller retries every 5 s) `void portal_set_draw_stats(float fps, float p99_ms, float max_ms, float age_p95_ms);`
   - `gen_page.py`: PlatformIO pre-script (`extra_scripts = pre:gen_page.py`) and a CLI `python gen_page.py <html> <header>`; writes `static const uint8_t kPortalPageGz[] = {...}; static const size_t kPortalPageGzLen = N;` with gzip `mtime=0` (deterministic).
 
 Behaviour (the spec's sections "Tasks, cores and priorities", "Sessions", "Failure handling"):
 - `GET /` -> `kPortalPageGz` with `Content-Encoding: gzip`, `Cache-Control: no-store`; `GET /data` -> `{"bulbs": [[x,y,z],...], "xmas_hues": [0.0, 0.33, 0.12, 0.58]}` from `cartesian`.
-- `/ws` handshake (`req->method == HTTP_GET`): new generation = previous + 1, `net_audio_set_live_gen`, `StreamAssembler::start(gen)`, previous socket (if any) gets close 4001 `taken over` then `httpd_sess_trigger_close`. Data frame: read the header with `max_len = 0`, `frame_len_ok(len)` else close 4002 before reading the payload; `Push::kBackwards` -> 4002; `Push::kStale` -> 4003. The sink is `net_audio_push_hop`. Frames from a socket that is not the live one are ignored.
-- Sender: `esp_timer` 100 ms -> `httpd_queue_work`; the work item checks the live fd and generation, drains records, fills `BoardStats` (audio side + draw side + `ESP.getFreeHeap()`, `ESP.getMinFreeHeap()`, `heap_caps_get_largest_free_block(MALLOC_CAP_8BIT)`, `WiFi.RSSI()`, assembler lateness/stale), `stats_json` into the send buffer, `httpd_ws_send_frame_async`; a failed send triggers close.
-- Audio task: blocks on the hop queue (100 ms timeout); `HopConsumer::consume(h, live_gen)`; on `new_session`: `xQueueReset(events)`, clear the telemetry queue, publish safe status; on processed: publish `ShowStatus` (as `audio_task.cpp` builds it), `Record` to the telemetry queue (full: count `ring_overflow`, drop), event -> `PortalEvent` (drop-oldest as `audio_task.cpp::send_event`); hop time = wall time of `consume`. No hop for 500 ms -> safe status once.
+- `/ws` handshake (`req->method == HTTP_GET`): new generation = previous + 1, `net_audio_set_live_gen`, `StreamAssembler::start(gen)`, previous socket (if any) gets close 4001 `taken over` then `httpd_sess_trigger_close`. Data frame: read the header with `max_len = 0` (a failed read closes the session); type must be `HTTPD_WS_TYPE_BINARY` with `final == true` (text, continuation or fragmented -> 4002), PING/PONG/CLOSE left to the server's default handling (`handle_ws_control_frames` false); `frame_len_ok(len)` else close 4002, all before reading the payload; a failed payload read closes the session; `Push::kBackwards` -> 4002; `Push::kStale` -> 4003. The sink is `net_audio_push_hop`. Frames from a socket that is not the live one are ignored.
+- Sender: `esp_timer` 100 ms -> `httpd_queue_work`; the work item checks the live fd and generation, clears the pending flag on every exit path (and the timer callback clears it itself when `httpd_queue_work` fails, counting a skipped send), drains records, fills `BoardStats` (audio side + draw side + `ESP.getFreeHeap()`, `ESP.getMinFreeHeap()`, `heap_caps_get_largest_free_block(MALLOC_CAP_8BIT)`, `WiFi.RSSI()`, assembler lateness/stale), `stats_json` into the send buffer, `httpd_ws_send_frame_async`; a failed send triggers close.
+- Audio task: blocks on the hop queue (100 ms timeout); `HopConsumer::consume(h, live_gen)`; on `new_session`: `xQueueReset(events)`, clear the telemetry queue, publish safe status; on processed: publish `ShowStatus` (as `audio_task.cpp` builds it), `Record` to the telemetry queue (full: count `ring_overflow`, drop), event -> `PortalEvent` (drop-oldest as `audio_task.cpp::send_event`); hop time = `Consumed::push_us` (the `push_hop` call only, as `audio_task.cpp`). No hop for 500 ms -> safe status once.
+- Serial (spec "Failure handling"): boot report (free heap, largest block, partition label and size, each boot allocation ok/failed with its size), `music_portal: open http://<ip>/ ...` on every new IP, `session <gen> start` and `session <gen> end: <reason>` (taken over / bad frame / stale / closed by browser / send failed), the once-per-second stats line.
+- `HopConsumer` is constructed with `esp_timer_get_time` as `now_us`.
+- `tests/portal_smoke.py URL`: a minimal stdlib WebSocket client (handshake, masked frames, close parsing). Checks, each printing `ok <name>` or `FAIL <name>: <why>`, exit 1 on any FAIL: `page` (GET / is gzip html), `data` (GET /data has NUM_LEDS bulbs), `stream` (10 s of a 128 bpm click track in 20 ms binary frames: stats arrive at 8-12 Hz, `gen` constant, `processed` advances, beats appear), `text_frame` (a valid-length text frame -> close 4002), `fragment` (a non-final binary frame -> 4002), `oversize` (8196-byte frame -> 4002), `backwards` (-> 4002), `takeover` (a second client connects -> the first receives close 4001 `taken over`; the second streams), `reconnect` (close and reconnect 5 times: each new session streams; the board's `sends_skipped` does not keep rising).
 - `music_portal.ino`: header comment (purpose, Chrome flag, licence); `setup()` in the Global Constraints order, then `FastLED.addLeds<WS2811, LED_PIN, RGB>(...).setCorrection(TypicalLEDStrip)`, `FastLED.setBrightness(LED_BRIGHTNESS)`, `Serial.begin(115200)` with `setTxBufferSize(1024)` first, `WiFi.setSleep(false)`, `WiFi.setAutoReconnect(true)`, `WiFi.begin(WIFI_SSID, WIFI_PASS)` (no wait); when WiFi gets an IP, print `music_portal: open http://<ip>/ (Chrome flag: chrome://flags/#unsafely-treat-insecure-origin-as-secure)` and start the server (retry 5 s). `loop()` = `music_3d.ino`'s loop with `PortalEvent` (age measured from `arrival_us`), the once-per-second serial line always on, and `portal_set_draw_stats` each second. `LED_PIN` (13), `LED_BRIGHTNESS` (255), `SILENCE_DBFS` (-60) overridable as in `music_3d`.
 
 - [ ] **Step 1: Write the failing test**
@@ -249,7 +258,9 @@ def test_gen_page_roundtrip(tmp_path):
 Run: `pio run -d Arduino/music_portal`
 Expected: `SUCCESS`; note `RAM:` and `Flash:` lines (record them in this plan's Review record). The `.dram0.bss` must still link (the tracker is heap-allocated).
 
-- [ ] **Step 6: Commit** — `git commit -m "feat(portal): music_portal firmware: http page, WebSocket audio, sessions, stats sender"`
+- [ ] **Step 6: Write `tests/portal_smoke.py`**; Run: `.env/bin/python tests/portal_smoke.py --self-test` (encodes/decodes its own frames against RFC 6455 examples); Expected: `ok`. The board run belongs to Task 6.
+
+- [ ] **Step 7: Commit** — `git commit -m "feat(portal): music_portal firmware: http page, WebSocket audio, sessions, stats sender"`
 
 ---
 
@@ -262,13 +273,13 @@ Expected: `SUCCESS`; note `RAM:` and `Flash:` lines (record them in this plan's 
 **Interfaces:**
 - Consumes: the wire protocol (Global Constraints) and Task 2's JSON keys; `GET /data`.
 - Produces: a `<script id="stream-logic">` block with pure functions, no DOM access, also run by node in tests:
-  - `class Sender { constructor(rate = 44100, maxFrame = 2048, shedSamples = 11025); push(f32, ctxFrame, wallMs); next(bufferedBytes) -> {first: number, data: Int16Array} | null; get shed(); get position(); }` — quantises as in Global Constraints; `next` emits at most `maxFrame` samples; before emitting, if `bufferedBytes / 2 + queued > shedSamples` it drops the oldest queued samples down to `shedSamples - bufferedBytes / 2` (min 0) and advances the position; `push` compares `ctxFrame / rate` with `wallMs / 1000` since the first push and, when the context is more than 250 ms behind, advances the position by the deficit (in samples) before queuing, then re-bases its wall-clock reference so the same deficit is not applied twice.
+  - `class Sender { constructor(rate = 44100, maxFrame = 2048, shedSamples = 11025); push(f32, ctxFrame, wallMs); next(bufferedBytes) -> {first: number, data: Int16Array} | null; get shed(); get position(); }` — quantises as in Global Constraints; `next` emits at most `maxFrame` samples; before emitting, if `bufferedBytes / 2 + queued > shedSamples` it drops the oldest queued samples down to `shedSamples - bufferedBytes / 2` (min 0) and advances the position; `push` compares `ctxFrame / rate` with `wallMs / 1000` since the first push and, when the context is more than 250 ms behind, first drops every queued (unsent) sample, counting them in `shed`, then advances the position past the dropped samples plus the deficit (in samples), queues the new audio at that position, and re-bases its wall-clock reference so the same deficit is not applied twice (one frame never spans a gap: the queue always holds contiguous audio).
   - `function encodeFrame(first, int16) -> ArrayBuffer` (LE header + samples).
   - `function secureContextHelp(isSecure, hasMedia, hasWorklet, origin) -> string | null`.
   - `function rateOk(rate) -> boolean` (`rate === 44100`).
   - `function reconnectPolicy(closeCode, attempt) -> {retry: boolean, delayMs: number}` — 4001 -> no retry; 4002/4003/other -> retry after `min(1000 * 2 ** attempt, 30000)`.
 
-Page behaviour: Start opens the WebSocket (new session) and the mic; Stop closes both. Checks `secureContextHelp` and `rateOk` before opening the mic; shows the help text in the stats line and a panel. Every 20 ms (`setInterval`) sends `next(ws.bufferedAmount)`. On messages: `events` pos -> stream seconds -> `addEvent(t0 + pos / 44100, ...)`; `acts` -> trace; stats line as `live.html` plus a "board" panel: hop mean/max ms, heap free/min/largest, stack free, fps, draw p99/max, event age p95, overruns, queue peak, stale hops, sends skipped, ring overflow, RSSI, lateness max, uptime, shed (page), "board backlog seen by the browser" = `(sender.position - processed) / 44.1` ms. Connection state line: connecting / live / reconnecting in N s / "another browser took over" (press Start). The simulated tree keeps `live.html`'s drawing, captioned "simulated tree (illustrative; the real tree picks its own bursts)".
+Page behaviour: Start opens the WebSocket (new session) and the mic; Stop closes both. Checks `secureContextHelp` and `rateOk` before opening the mic; shows the help text in the stats line and a panel. Every 20 ms (`setInterval`) sends `next(ws.bufferedAmount)`. On messages: `events` pos -> stream seconds -> `addEvent(t0 + pos / 44100, ...)`; `acts` -> trace; stats line as `live.html` plus a "board" panel: hop mean/max ms, heap free/min/largest, stack free, discontinuities/full resets, fps, draw p99/max, event age p95, overruns, queue peak, stale hops, sends skipped, ring overflow, RSSI, lateness max, uptime, shed (page), "board backlog seen by the browser" = `(sender.position - processed) / 44.1` ms. Connection state line: connecting / live / reconnecting in N s / "another browser took over" (press Start). The simulated tree keeps `live.html`'s drawing, captioned "simulated tree (illustrative; the real tree picks its own bursts)".
 
 - [ ] **Step 1: Write the failing tests** (`tests/test_portal_page.py`; skip without `node`): extract the `stream-logic` script from `portal.html`, append a test script, run `node -e`; assertions in JS, one pytest per case:
 
@@ -276,7 +287,7 @@ Page behaviour: Start opens the WebSocket (new session) and the mic; Stop closes
 frames_never_exceed_2048_and_positions_are_contiguous   (push 1 s in 128-sample quanta; concatenated frames == input, quantised)
 quantisation_matches_round_half_even_and_clamps        (values 1.0, -1.0, 0.5/32768, 1.5/32768, 2.0)
 sender_sheds_oldest_above_250ms                         (bufferedBytes = 30000 -> next frame's first jumps; shed > 0)
-sender_advances_after_capture_stall                     (after 1 s of normal pushes: wall +1000 ms, ctxFrame +0 -> the next frame's first == previous end + 44100 (+-1); a further on-time push does not advance again)
+sender_advances_after_capture_stall                     (after 1 s of normal pushes with 500 samples still queued: wall +1000 ms, ctxFrame +0 -> the 500 are shed, the next frame's first == last sent end + 500 + 44100 (+-1), its samples are the new audio; a further on-time push does not advance again)
 encode_frame_layout                                      (first = 0x01020304 -> bytes 04 03 02 01, then samples LE)
 secure_context_help_names_flag_and_origin                (insecure -> string contains the flag URL and origin; secure+media+worklet -> null)
 rate_ok_only_44100
@@ -311,13 +322,15 @@ reconnect_policy_takeover_waits_for_start               (4001 -> retry false; 10
 
 Not automatable; record results in a "Board results" note at the end of this plan.
 
-1. DHCP reservation for the ESP32; `just lights-portal <port>`; `pio device monitor -d Arduino/music_portal | tee portal_log.txt`; note boot heap and largest block, and the URL line.
+1. DHCP reservation for the ESP32; `just lights-portal <port>`; `pio device monitor -d Arduino/music_portal | tee portal_log.txt`; note the boot report (heap, largest block, partition, allocations) and the URL line.
+   Protocol smoke test from the PC first: `.env/bin/python tests/portal_smoke.py http://<ip>/` (Task 3) must print `ok` for every check.
 2. On the phone: `chrome://flags/#unsafely-treat-insecure-origin-as-secure`, add `http://<ip>`, relaunch; open the URL; Start (mic and AudioWorklet open: the flag works).
-3. 10 minutes of music: min free heap >= 20 KB; hop mean/max; draw p99/max; event age p95; overruns (expect 0); shed; backlog.
-4. Talk -> calm within ~9 s; silence -> warm white after 3 s; Stop -> warm white within 0.5 s.
+3. Heap right after the phone connects; then 10 minutes of music: min free heap >= 20 KB; hop mean/max; draw p99/max; event age p95; overruns (expect 0); shed; backlog.
+4. Talk -> calm within ~9 s; silence -> warm white after 3 s; Stop -> the serial line shows the session end and the tree has faded to warm white within ~2 s (0.5 s to the safe status, ~1.5 s fade).
 5. Second phone or tab: the first shows "another browser took over" and stays stopped.
 6. Lock the phone 5 s and unlock: the board shows a gap, no stale playback, live again.
 7. Router restart: the page reconnects with backoff; stats resume.
+8. WiFi stall: walk the phone out of range for 2-3 s and back: no stale playback, `stale hops` may rise, the show is live again within ~1 s; serial shows session start/end lines with reasons.
 
 ## Review record
 

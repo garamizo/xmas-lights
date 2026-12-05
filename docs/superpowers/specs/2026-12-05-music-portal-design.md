@@ -138,7 +138,7 @@ phone mic -> AudioWorklet (44.1 kHz) -> page batches ~20 ms -> WebSocket binary 
   telemetry ring's overflow count. Positions make gaps explicit (no "first index + array"). Field names
   follow the PC portal's reply where one exists.
 - Close reasons (WebSocket close code + text): `taken over` (a newer browser connected), `bad frame`, `stale`
-  (see backlog limits), `server restart`.
+  (see backlog limits).
 - `meter` needs a read-only accessor on `DownbeatVote` (one line in the shared core).
 
 ### Stream positions, loss and the board clock (`net_audio`, host-compilable)
@@ -156,7 +156,7 @@ Three times are kept apart:
    frame (arrival time minus its position) and follows the minimum observed delay: on every frame
    `origin = min(origin, arrival - position)` (never dated in the future), plus a slow upward correction of
    at most 1 ms per second when every frame of the last 2 s arrived later than its mapping (clock drift
-   between phone and board). Hops of one batched frame are spaced 10 ms apart, as captured.
+   between phone and board; exact window rule in the plan's Global Constraints). Hops of one batched frame are spaced 10 ms apart, as captured.
 3. **Arrival time** (board clock when the frame holding the hop's last sample arrived) is for transport
    diagnostics only: lateness (arrival - show time), and event age = LEDs shown - arrival of the hop that
    carried the beat (the board-side latency `music_3d` measures from DMA completion).
@@ -183,8 +183,8 @@ Three times are kept apart:
 
 - Each WebSocket connection gets a session generation number. Hops carry it into the queue. On a new
   generation the httpd handler bumps a shared atomic generation; the audio task, before each hop, compares the
-  hop's generation with the last it served: on a change it full-resets the tracker (`discontinuity` with more
-  than 44100 lost samples), empties the events queue, clears the telemetry ring, resets the position/clock
+  hop's generation with the last it served: on a change it rebuilds the tracker in its reserved storage (a fresh
+  tracker: the previous phone's level, AGC and DC state must not carry over; no allocation), empties the events queue, clears the telemetry ring, resets the position/clock
   mapping, and publishes the safe status; hops of an older generation are discarded. Telemetry records carry
   the generation; the sender drops records that do not match the live session.
 - The previous socket is closed with `taken over`; the page then stops, shows "another browser took over" and
@@ -197,7 +197,7 @@ Three times are kept apart:
 
 ### Failure handling
 
-- No hop for 500 ms: safe status -> warm white (as `audio_task.cpp`).
+- No hop for 500 ms: safe status (as `audio_task.cpp`); the show then fades to warm white over ~1.5 s.
 - WiFi down: warm white; the page reconnects with backoff.
 - Page checks before Start: `window.isSecureContext`, `navigator.mediaDevices` and `audioWorklet`. If missing
   it shows the exact fix: open `chrome://flags/#unsafely-treat-insecure-origin-as-secure`, add
