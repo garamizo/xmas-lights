@@ -182,12 +182,16 @@ def test_origin_never_dates_after_arrival_and_drift_is_bounded(portal_host):
     assert (rows.arrival - rows.t_end)[-1] < 100_000
 
 
-def _stale_script(late_frames, on_time_frame=None, n_frames=200):
-    """20 ms frames: the first 10 on time (they anchor the origin), then every frame arrives 1.2 s late
-    (FIFO), except `on_time_frame` (arrives on time, i.e. out of FIFO order: the board only sees its lateness)."""
+def _stale_script(catch_up=None, n_frames=300):
+    """20 ms frames, arrivals non-decreasing (one TCP stream): the first 10 on time (they anchor the origin),
+    then every frame arrives 1.2 s late. With `catch_up` = (k0, k1): frames k0..k1-1 arrive together at the
+    instant of frame k0-1's arrival (the backlog flushes; frame k1-1 is then on time, so hops late by
+    <= 1 s end the stale run), and later frames arrive 1.2 s late again."""
     def arrival(k):
         on_time = T0 + (k + 1) * 20_000
-        return on_time if k < 10 or k == on_time_frame else on_time + 1_200_000
+        if catch_up and catch_up[0] <= k < catch_up[1]:
+            return T0 + catch_up[0] * 20_000 + 1_200_000
+        return on_time if k < 10 else on_time + 1_200_000
     return twenty_ms(0, n_frames, arrival), arrival
 
 
@@ -220,11 +224,15 @@ def test_stall_burst_drops_stale_and_closes(portal_host):
     want = _first_close(arrival, 10, 200)
     rows = _frames(portal_host, script)
     assert rows.codes[0] == 2 and rows.code_frames[0] == want and want == 110
-    # (c) as (b) but one on-time frame 1.5 s into the run: the run restarts
-    script, arrival = _stale_script(None, on_time_frame=85)
+    # (c) as (b) but the backlog flushes 1.5 s into the run: frames 85..144 arrive together (monotone arrivals),
+    # the later ones of them are within 1 s of their mapping, so the run ends; then 1.2 s late again
+    script, arrival = _stale_script(catch_up=(85, 145))
+    assert all(arrival(k) <= arrival(k + 1) for k in range(299))
     rows = _frames(portal_host, script)
-    want = _first_close(arrival, 86, 200)
-    assert rows.codes[0] == 2 and rows.code_frames[0] == want and want == 186
+    assert arrival(85) - arrival(10) < 2_000_000  # the first run does not reach 2 s by itself
+    want = _first_close(arrival, 145, 300)  # the second run starts at frame 145
+    assert rows.codes[0] == 2 and rows.code_frames[0] == want and want == 245
+    assert ((rows.arrival - rows.t_end) <= 1_000_000).all()
 
 
 @needs_cxx
