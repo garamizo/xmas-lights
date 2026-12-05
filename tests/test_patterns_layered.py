@@ -19,7 +19,8 @@ def test_show_selftest(exe):
     assert run(exe, "selftest").strip().endswith("selftest ok")
 
 
-PATTERN_NAMES = ["stripes", "windmill", "fireworks", "spiral", "rings", "splash", "rays"]
+PATTERN_NAMES = ["stripes", "windmill", "fireworks", "spiral", "rings", "splash", "rays",
+                 "candycane", "fire", "clouds", "snow", "fill"]
 
 
 def test_listed_patterns_match(exe):
@@ -46,14 +47,22 @@ def test_flat_patterns_follow_front(exe, name):   # rotating FRONT by 90 degrees
     assert (a != b).any()
 
 
+@pytest.mark.parametrize("name", ["fireworks", "snow"])
 @pytest.mark.parametrize("fps", [10, 0.25])   # 0.25 fps: one 4 s step crosses several scheduled spawns
-def test_particles_speed_independent_of_frame_rate(exe, fps, name="fireworks"):
+def test_particles_speed_independent_of_frame_rate(exe, fps, name):
     k = int(40 / fps)
     coarse = render(exe, "overlay", pattern=name, seconds=20, fps=fps)[0].astype(int)
     fine = render(exe, "overlay", pattern=name, seconds=20, fps=40)[0][::k].astype(int)
     n = min(len(coarse), len(fine))
     assert coarse[:n].max() >= 64 and fine[:n].max() >= 64   # compared frames really are lit
     assert np.abs(coarse[:n] - fine[:n]).max() <= 2   # same seed, same timestamps -> same picture
+
+
+def test_snow_falls(exe):   # lit centroid height decreases over the first second
+    f, _ = render(exe, "overlay", pattern="snow", seconds=1, fps=20)
+    h = bulb_fields()["h"]; w = f.sum(axis=2).astype(float)
+    c = (w * h).sum(1) / np.maximum(w.sum(1), 1)
+    assert c[-1] < c[0]
 
 
 def test_blank_stdout_line_ignored(exe, monkeypatch):

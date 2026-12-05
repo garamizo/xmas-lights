@@ -71,7 +71,7 @@ struct Windmill : Pattern {
 // Expanding spherical shells. Randomness only at spawn; spawns sit at their scheduled time and a shell's
 // look depends only on its age, so any frame rate gives the same picture at the same timestamp.
 struct Fireworks : Pattern {
-  static constexpr uint8_t MAX_ALIVE = 6, VAL = 255;
+  static constexpr uint8_t MAX_ALIVE = 6, VAL = 150;
   static constexpr uint32_t LIFE_MS = 3000;
   struct Burst { bool alive; uint32_t spawn_ms; uint16_t bulb; uint8_t hue; };
   Burst b[MAX_ALIVE];
@@ -126,7 +126,7 @@ struct Spiral : Pattern {
   void draw(uint32_t ms, CRGB *out) override {
     const uint8_t drift = (uint8_t)(ms / 40);
     for (int i = 0; i < NUM_LEDS; i++) {
-      const uint8_t hue = (uint8_t)(geo.angle[i] * (128.0f / (float)M_PI)) + drift;
+      const uint8_t hue = (uint8_t)(int)(geo.angle[i] * (128.0f / (float)M_PI)) + drift;
       out[i] = CHSV(hue, 255, pos_val(wave(ms, 3.0f * geo.angle[i]), VAL));
     }
   }
@@ -167,7 +167,119 @@ struct Rays : Pattern {
   }
   void draw(uint32_t ms, CRGB *out) override {
     for (int i = 0; i < NUM_LEDS; i++)
-      out[i] = CHSV((uint8_t)(ang[i] * (128.0f / (float)M_PI)), 255, pos_val(wave(ms, 4.0f * ang[i]), VAL));
+      out[i] = CHSV((uint8_t)(int)(ang[i] * (128.0f / (float)M_PI)), 255, pos_val(wave(ms, 4.0f * ang[i]), VAL));
+  }
+};
+
+// Red and white candy-cane stripes winding up the tree (angle + k * h), turning slowly. White is dimmed for the budget.
+struct CandyCane : Pattern {
+  static constexpr float PAIRS = 4.0f, TWIST = 2.0f, SPEED = 0.3f;   // stripe pairs around, pair shifts over the height, pairs per second
+  static constexpr uint8_t RED = 200, WHITE = 55;
+  CandyCane() { name = "candycane"; }
+  void start() override {}
+  void draw(uint32_t ms, CRGB *out) override {
+    const float shift = (float)ms * 0.001f * SPEED;   // ms <= ~31.5 s
+    for (int i = 0; i < NUM_LEDS; i++) {
+      float p = geo.angle[i] * (PAIRS * 0.5f / (float)M_PI) + TWIST * geo.h[i] - shift;
+      p -= floorf(p);
+      if (p < 0.4f) out[i] = CRGB(RED, 0, 0);
+      else if (p >= 0.5f && p < 0.9f) out[i] = CRGB(WHITE, WHITE, WHITE);   // dark 10 % gaps between stripes
+    }
+  }
+};
+
+// Flames: noise rising through HeatColors_p, strongest at the bottom (scaled by 1 - h).
+struct Fire : Pattern {
+  static constexpr uint8_t VAL = 150;
+  Fire() { name = "fire"; }
+  void start() override {}
+  void draw(uint32_t ms, CRGB *out) override {
+    const int32_t rise = (int32_t)(ms * 3u / 2u);   // noise units per ms * 1.5; the 16-bit noise coordinate wraps seamlessly
+    for (int i = 0; i < NUM_LEDS; i++) {
+      const uint16_t nx = (uint16_t)(int)((geo.x[i] + 64.0f) * 40.0f), ny = (uint16_t)(int)((geo.y[i] + 64.0f) * 40.0f);
+      const uint16_t nz = (uint16_t)(int32_t)((int32_t)(geo.z[i] * 40.0f) - rise);
+      const uint8_t n = inoise8(nx, ny, nz);
+      const uint8_t heat = (uint8_t)(int)(fminf(255.0f, (float)qsub8(n, 60) * 4.0f) * (1.0f - geo.h[i]));   // noise sits near 128: stretch it
+      out[i] = ColorFromPalette(HeatColors_p, heat, scale8(heat, VAL));
+    }
+  }
+};
+
+// Slow coloured clouds drifting through the tree; one palette per run.
+struct Clouds : Pattern {
+  static constexpr uint8_t VAL = 150;
+  CRGBPalette16 pal;
+  Clouds() { name = "clouds"; }
+  void start() override {
+    switch (random8(3)) {
+      case 0: pal = OceanColors_p; break;
+      case 1: pal = ForestColors_p; break;
+      default: pal = PartyColors_p; break;
+    }
+  }
+  void draw(uint32_t ms, CRGB *out) override {
+    const uint16_t drift = (uint16_t)(ms / 8u);
+    for (int i = 0; i < NUM_LEDS; i++) {
+      const uint16_t nx = (uint16_t)(int)((geo.x[i] + 64.0f) * 12.0f), ny = (uint16_t)(int)((geo.y[i] + 64.0f) * 12.0f);
+      const uint8_t n = inoise8(nx + drift, ny, (uint16_t)(int)(geo.z[i] * 12.0f));
+      out[i] = ColorFromPalette(pal, n, scale8(n, VAL));
+    }
+  }
+};
+
+// Falling white flakes (30 at a time, one new flake every FALL_MS / 30) over random bulb columns. Randomness
+// only at spawn, in schedule order: draws and look do not depend on the frame rate.
+struct Snowfall : Pattern {
+  static constexpr uint8_t N = 30, VAL = 150;
+  static constexpr uint32_t FALL_MS = 6000, GAP_MS = FALL_MS / N;
+  static constexpr float RADIUS = 7.0f;
+  struct Flake { uint32_t spawn_ms; uint16_t bulb; };
+  Flake f[N];
+  uint32_t next_ms;
+  uint8_t slot;
+  Snowfall() { name = "snow"; }
+  void start() override {
+    for (uint8_t k = 0; k < N; k++) f[k] = Flake{(uint32_t)(0u - (uint32_t)(N - 1 - k) * GAP_MS), (uint16_t)random16(NUM_LEDS)};
+    next_ms = GAP_MS; slot = 0;
+  }
+  void draw(uint32_t ms, CRGB *out) override {
+    while ((uint32_t)(ms - next_ms) < 0x80000000u) {   // next_ms <= ms
+      f[slot] = Flake{next_ms, (uint16_t)random16(NUM_LEDS)};
+      slot = (slot + 1) % N;
+      next_ms += GAP_MS;
+    }
+    const float span = geo.zmax - geo.zmin;
+    for (const Flake &fl : f) {
+      const uint32_t age = ms - fl.spawn_ms;
+      if (age >= FALL_MS) continue;
+      const float fz = geo.zmax + 4.0f - (span + 8.0f) * (float)age / (float)FALL_MS;
+      const float fx = geo.x[fl.bulb], fy = geo.y[fl.bulb];
+      for (int i = 0; i < NUM_LEDS; i++) {
+        const float dx = geo.x[i] - fx, dy = geo.y[i] - fy, dz = geo.z[i] - fz;
+        const float v = tri(sqrtf(dx * dx + dy * dy + dz * dz), RADIUS);
+        if (v > 0) { const uint8_t b = (uint8_t)(v * VAL); out[i] += CRGB(b, b, b); }
+      }
+    }
+  }
+};
+
+// The tree fills with one colour from the bottom, then drains; a new random hue each cycle.
+struct FillDrain : Pattern {
+  static constexpr uint32_t HALF_MS = 5000;   // one rise or one drain
+  static constexpr uint8_t CYCLES = 4, VAL = 85;
+  uint8_t hue[CYCLES];
+  FillDrain() { name = "fill"; }
+  void start() override { for (auto &h : hue) h = random8(); }
+  void draw(uint32_t ms, CRGB *out) override {
+    const uint32_t cyc = ms / (2 * HALF_MS), t = ms % (2 * HALF_MS);
+    const float up = t < HALF_MS ? (float)t / HALF_MS : (float)(2 * HALF_MS - t) / HALF_MS;
+    const float level = up * 1.1f;   // overshoot so the top bulbs fully light
+    const uint8_t hu = hue[cyc < CYCLES ? cyc : CYCLES - 1];
+    for (int i = 0; i < NUM_LEDS; i++) {
+      float v = (level - geo.h[i]) * 8.0f;   // soft edge
+      v = v < 0 ? 0 : (v > 1 ? 1 : v);
+      out[i] = CHSV(hu, 255, (uint8_t)(v * VAL));
+    }
   }
 };
 
@@ -178,6 +290,12 @@ static Spiral spiral_pattern;
 static FallingRings rings_pattern;
 static Splash splash_pattern;
 static Rays rays_pattern;
+static CandyCane candycane_pattern;
+static Fire fire_pattern;
+static Clouds clouds_pattern;
+static Snowfall snow_pattern;
+static FillDrain fill_pattern;
 static Pattern *const PATTERNS[] = {&stripes_pattern, &windmill_pattern, &fireworks_pattern, &spiral_pattern,
-                                    &rings_pattern, &splash_pattern, &rays_pattern};
+                                    &rings_pattern, &splash_pattern, &rays_pattern, &candycane_pattern, &fire_pattern,
+                                    &clouds_pattern, &snow_pattern, &fill_pattern};
 constexpr uint8_t NUM_PATTERNS = sizeof(PATTERNS) / sizeof(PATTERNS[0]);
