@@ -119,9 +119,10 @@ class Session:
         self.act = 0.0
         self.acts = []              # activations of the current chunk, for the page's trace
         self.chunks = self.samples = self.nbeats = 0
-        self.hist = deque(maxlen=400)  # (frame, activation): 4 s for the beat confidence
+        self.hist = deque(maxlen=600)  # (frame, activation): 6 s for the beat confidence
         self.contrast = self.periodicity = 0.0  # EMAs over beats (alpha 0.25)
         self.conf_beats = 0         # consecutive confident beats (leaving calm needs 2)
+        self.low_beats = 0          # consecutive unsure beats (going calm needs CALM_AFTER)
         self.calm = True            # low beat confidence: the page shows the calm pattern
         self.down = Downbeat()
         self.lock = threading.Lock()
@@ -176,7 +177,7 @@ class Session:
             if self.gate:  # silence gate: only suppresses emitting the event
                 out = dict(t=(f + 1) * HOP / SR, down=bool(down), period=round(period, 4))
         self.down.add_chroma(ch)
-        if self.prev_beat_s is not None and f / 100 - self.prev_beat_s > 2.5:  # beats stopped
+        if self.prev_beat_s is not None and f / 100 - self.prev_beat_s > BEATS_STOP_S:  # beats stopped
             self.calm, self.conf_beats = True, 0
         return out
 
@@ -194,20 +195,27 @@ class Session:
         mid_m = (fr > f0 + 3) & (fr < f - 3)
         mid = float(np.median(a[mid_m])) if mid_m.any() else pk
         lag = f - f0
-        w = a[fr > f - 300]
+        w = a[fr > f - PERIODICITY_FRAMES]
         r = 0.0
         if 10 < lag and len(w) > lag + 50:
             w = w - w.mean()
             r = float(w[lag:] @ w[:-lag] / (np.sqrt((w[lag:] ** 2).sum() * (w[:-lag] ** 2).sum()) + 1e-9))
         self.contrast = 0.75 * self.contrast + 0.25 * (pk - mid)
         self.periodicity = 0.75 * self.periodicity + 0.25 * r
-        low = self.contrast < 0.3 and self.periodicity < 0.35
+        low = self.contrast < CONTRAST_MIN and self.periodicity < PERIODICITY_MIN
         self.conf_beats = 0 if low else self.conf_beats + 1
-        if low:
+        self.low_beats = self.low_beats + 1 if low else 0
+        if self.low_beats >= CALM_AFTER:       # slow to lose confidence: ~4 s of unsure beats
             self.calm = True
-        elif self.conf_beats >= 2:
+        elif self.conf_beats >= CALM_LEAVE:    # quick to regain it
             self.calm = False
 
+
+# beat confidence -> calm pattern (tuned on the spike's clips; see _confidence)
+CONTRAST_MIN, PERIODICITY_MIN = 0.30, 0.35
+CALM_AFTER, CALM_LEAVE = 8, 2      # unsure beats in a row to go calm; sure beats in a row to leave it
+BEATS_STOP_S = 4.0                 # no beat for this long: calm
+PERIODICITY_FRAMES = 500           # autocorrelation window (5 s)
 
 SESSIONS = {}
 SLOCK = threading.Lock()
@@ -280,7 +288,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200, dict(events=ev, level=round(s.level, 1), gain=round(s.gain_db, 1),
                                             gate=s.gate, acts=s.acts, proc_ms=round(ms, 1), meter=s.down.meter,
                                             peak=round(20 * math.log10(max(peak, 1e-9)), 1), calm=s.calm,
-                                            contrast=round(s.contrast, 2), periodicity=round(s.periodicity, 2)))
+                                            contrast=round(s.contrast, 2), periodicity=round(s.periodicity, 2),
+                                            low_beats=s.low_beats, conf_beats=s.conf_beats,
+                                            th=[CONTRAST_MIN, PERIODICITY_MIN, CALM_AFTER, CALM_LEAVE]))
         self._send(404, {"error": "not found"})
 
 
