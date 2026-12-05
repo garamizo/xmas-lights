@@ -80,8 +80,9 @@ function idleStep(now, dt) {
 // brightness breathing gently with the loudness; no flashes
 function calmColor(i, t, col) {
   const band = Math.max(0, Math.sin(2 * Math.PI * (0.8 * zn[i] - t / 8))) ** 3
-  const k = 0.75 + 0.2 * idle.breath
-  return [0, 1, 2].map(c => Math.min(1, k * WARM[c] + 0.35 * band * col[c] * (0.6 + 0.4 * idle.breath)))
+  // silence (breath 0) gives exactly WARM, the owner's steady warm white; sound adds brightness and the band
+  const k = 1 + 0.25 * idle.breath
+  return [0, 1, 2].map(c => Math.min(1, k * WARM[c] + 0.35 * band * col[c] * idle.breath))
 }
 function setGate(g, now) {
   if (g !== idle.gate) { if (g) idle.openedAt = now; else idle.closedAt = now }
