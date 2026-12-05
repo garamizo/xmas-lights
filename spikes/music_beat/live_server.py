@@ -13,7 +13,7 @@ Browsers only open the mic on https (or localhost), so it serves TLS with a tail
 Needs madmom and soxr (the project's .env). `just live-portal up|down` does all of the above. Not the firmware; the
 firmware's C++ is tested against this `Session` (spec test 11, `music.portal_traces`).
 """
-import argparse, json, math, os, ssl, threading, time, uuid
+import argparse, json, math, os, ssl, sys, threading, time, traceback, uuid
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -279,7 +279,27 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _guard(self, fn):
+        """Run a handler; on an exception log the traceback and answer 500 with the reason (the page shows it),
+        instead of dropping the connection (which the browser only reports as "Failed to fetch")."""
+        try:
+            fn()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        except Exception as e:
+            traceback.print_exc()
+            try:
+                self._send(500, {"error": f"{type(e).__name__}: {e}"})
+            except OSError:
+                pass
+
     def do_GET(self):
+        self._guard(self._get)
+
+    def do_POST(self):
+        self._guard(self._post)
+
+    def _get(self):
         path = self.path.split("?")[0]
         if path in ("/", "/live.html"):
             self._send(200, open(os.path.join(HERE, "live.html"), "rb").read(), "text/html; charset=utf-8")
@@ -289,7 +309,7 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self._send(404, {"error": "not found"})
 
-    def do_POST(self):
+    def _post(self):
         from urllib.parse import parse_qs, urlparse
         q = {k: v[0] for k, v in parse_qs(urlparse(self.path).query).items()}
         body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
@@ -335,6 +355,15 @@ def main():
     ap.add_argument("--cert")
     ap.add_argument("--key")
     a = ap.parse_args()
+    try:  # fail at startup with the reason, not on the first browser request
+        import madmom, soxr  # noqa: F401
+    except ImportError as e:
+        sys.exit(f"live portal: missing Python package '{e.name}': run `just setup` (it installs madmom and soxr).")
+    try:
+        Session(48000.0)
+    except Exception as e:
+        traceback.print_exc()
+        sys.exit(f"live portal: building a tracker session failed: {type(e).__name__}: {e}")
     srv = ThreadingHTTPServer((a.host, a.port), Handler)
     if a.cert:
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)

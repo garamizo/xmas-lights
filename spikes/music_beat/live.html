@@ -225,6 +225,21 @@ const WORKLET = `class Tap extends AudioWorkletProcessor {
 }
 registerProcessor('tap', Tap)`
 let analyser, specBuf, hops = 0
+// fetch to the portal server; failures say which request, and the server's own message when it sent one
+async function api(path, opts = {}) {
+  let r
+  try { r = await fetch(path, opts) } catch (e) {
+    throw new Error(`no answer from the portal server (${path.split('?')[0]}): it is down or dropped the ` +
+      `connection. Check \`just live-portal up\` and spikes/music_beat/.portal/log (${e.message})`)
+  }
+  if (r.status === 410) return r
+  if (!r.ok) {
+    let msg = r.statusText
+    try { msg = (await r.json()).error || msg } catch {}
+    throw new Error(`portal server error on ${path.split('?')[0]} (HTTP ${r.status}): ${msg}`)
+  }
+  return r
+}
 const acts = []  // [context time, beat probability] of the last frames
 let ac, stream, node, sid, t0 = null, queue = [], queued = 0, busy = false, rtt = 0, info = { calm: true }
 async function start() {
@@ -232,7 +247,9 @@ async function start() {
   const dev = $('dev').value
   const audio = { echoCancellation: false, noiseSuppression: false, autoGainControl: false, channelCount: 1 }
   if (dev) audio.deviceId = { exact: dev }
-  stream = await navigator.mediaDevices.getUserMedia({ audio })
+  try { stream = await navigator.mediaDevices.getUserMedia({ audio }) } catch (e) {
+    throw new Error(`microphone: ${e.name}: ${e.message}`)
+  }
   await listDevices()
   await ac.audioWorklet.addModule(URL.createObjectURL(new Blob([WORKLET], { type: 'text/javascript' })))
   const src = ac.createMediaStreamSource(stream)
@@ -243,7 +260,7 @@ async function start() {
   analyser = ac.createAnalyser(); analyser.fftSize = 4096; analyser.smoothingTimeConstant = 0.5
   src.connect(analyser); specBuf = new Float32Array(analyser.frequencyBinCount)
   hops = 0; acts.length = 0
-  sid = (await (await fetch(`start?rate=${ac.sampleRate}`, { method: 'POST' })).json()).sid
+  sid = (await (await api(`start?rate=${ac.sampleRate}`, { method: 'POST' })).json()).sid
   t0 = null; queue = []; queued = 0
   node.port.onmessage = e => {
     if (t0 === null) t0 = e.data.f / ac.sampleRate  // context time of the session's first sample
@@ -259,7 +276,7 @@ async function send() {
   queue = []; queued = 0
   const ts = performance.now()
   try {
-    const r = await fetch(`audio?sid=${sid}`, { method: 'POST', body: buf.buffer })
+    const r = await api(`audio?sid=${sid}`, { method: 'POST', body: buf.buffer })
     if (r.status === 410) { stop(); $('stats').textContent = 'session expired: press Start again'; return }
     info = await r.json(); rtt = performance.now() - ts
     const now = ac.currentTime
@@ -267,7 +284,7 @@ async function send() {
     for (const e of info.events) addEvent(t0 + e.t, e.down, e.period, e.s)
     for (const a of info.acts) { hops++; acts.push([t0 + hops * 441 / 44100, a]) }
     while (acts.length > 700) acts.shift()
-  } catch (err) { $('stats').textContent = 'server error: ' + err }
+  } catch (err) { $('stats').textContent = err.message }
   busy = false
   if (ac && queued >= ac.sampleRate * 0.05) send()
 }
@@ -305,11 +322,13 @@ function loop() {
 }
 
 (async () => {
-  const D = await (await fetch('data', { cache: 'no-store' })).json()
+  let D
+  try { D = await (await api('data', { cache: 'no-store' })).json() }
+  catch (e) { $('stats').textContent = e.message; throw e }
   P = D.bulbs; N = P.length
   const zmax = Math.max(...P.map(p => p[2])); zn = P.map(p => p[2] / zmax)
   layout()
-  $('go').onclick = () => (ac ? stop() : start().catch(e => { $('stats').textContent = 'microphone: ' + e.message; stop() }))
+  $('go').onclick = () => (ac ? stop() : start().catch(e => { stop(); $('stats').textContent = 'could not start: ' + e.message }))
   $('dev').onchange = () => { if (ac) { stop(); start() } }
   requestAnimationFrame(loop)
 })()

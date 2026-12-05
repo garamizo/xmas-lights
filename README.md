@@ -13,7 +13,7 @@ kind (PlatformIO ones via `just pio`); `just flash` alone lists the serial ports
 ```
 git clone https://github.com/garamizo/xmas-lights.git
 cd xmas-lights
-just setup              # .env venv with the calibration library (editable) and dev/notebook extras
+just setup              # .env venv: calibration library (editable), dev/notebook/music extras, madmom
 just setup-arduino      # optional: ESP32 core and FastLED for the legacy `just flash` sketches
 uv tool install platformio  # `pio` for `just pio` (or put the VS Code extension's ~/.platformio/penv/bin/pio on PATH)
 just test -m "not slow" # quick check; plain `just test` adds the real-SfM test (~6 min in all)
@@ -150,7 +150,7 @@ flash again (the serial bootloader is in ROM, so a wrong flash mode never bricks
 laptop's microphone drives a simulated tree in the browser. It runs the same pipeline and show in Python
 (`spikes/music_beat/live_server.py` and `live.html`; the C++ is tested against it) and shows the beat
 confidence (contrast, regularity, strength) and the mode (beats, calm, quiet, stopped), so you can try
-music, speech and silence before flashing. It needs madmom (install below) and a `tailscale cert` for
+music, speech and silence before flashing. It needs madmom and soxr (`just setup` installs both) and a `tailscale cert` for
 https, which the recipe fetches into the gitignored `spikes/music_beat/certs/` (on some machines
 `tailscale cert` needs `sudo` or `sudo tailscale set --operator=$USER` once). Open the printed
 `https://<machine>.ts.net:8767/` URL and allow the microphone.
@@ -163,8 +163,8 @@ Beat tracking is "madmom lite": one of [madmom](https://github.com/CPJKU/madmom)
 `Arduino/music_3d/model_data.h` derive from them, so this firmware may be used, shared and adapted for
 non-commercial purposes only, with attribution (madmom, CPJKU) and under the same licence.
 
-**Regenerating the tables** (only after changing the exporter; tests do not need madmom). madmom
-installs from git only, pinned to the commit recorded in `model_data.h`:
+**Regenerating the tables** (only after changing the exporter). madmom installs from git only, pinned to
+the commit recorded in `model_data.h` (`music.MADMOM_COMMIT`); `just setup` installs it. By hand:
 
 ```
 .env/bin/pip install cython setuptools numpy

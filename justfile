@@ -9,11 +9,28 @@ header := "Arduino/patterns_3d/coordinates.h"
 default:
     @{{just_executable()}} --list
 
-# Python venv with the calibration library (editable) and dev/notebook extras
+# Python venv with the calibration library (editable), dev/notebook/music extras and madmom (music tests, live portal, table export)
 setup:
     python3 -m venv .env
     .env/bin/pip install --upgrade pip setuptools wheel
-    .env/bin/pip install -e '.[notebook,dev]'
+    .env/bin/pip install -e '.[notebook,dev,music]'
+    # madmom installs from git only, without build isolation, at the commit model_data.h was exported with (music.MADMOM_COMMIT)
+    .env/bin/pip install cython numpy
+    .env/bin/pip install --no-build-isolation "madmom @ git+https://github.com/CPJKU/madmom@$(sed -n 's/^MADMOM_COMMIT = "\([0-9a-f]*\)"/\1/p' src/xmas_lights/music.py)"
+    {{just_executable()}} _env-hash > .env/.setup-stamp
+
+# What `just setup` installs from (pyproject.toml, the setup recipe, the madmom pin); setup stamps .env with it
+_env-hash:
+    @{ cat pyproject.toml; {{just_executable()}} --show setup; grep '^MADMOM_COMMIT' src/xmas_lights/music.py; } | sha256sum | cut -d' ' -f1
+
+# Recipes that use .env depend on this: it runs `just setup` when .env is missing or its stamp is stale
+_env:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    want=$({{just_executable()}} _env-hash)
+    if [[ -x .env/bin/python && -f .env/.setup-stamp && "$(cat .env/.setup-stamp)" == "$want" ]]; then exit 0; fi
+    echo "python env missing or stale (pyproject.toml, the setup recipe or the madmom pin changed): running just setup" >&2
+    {{just_executable()}} setup
 
 # ESP32 core and libraries for `just flash` (needs arduino-cli on PATH)
 setup-arduino:
@@ -22,11 +39,11 @@ setup-arduino:
     arduino-cli lib install FastLED
 
 # Synthetic walk-around video of a blinking tree; optional key=value args out, bulbs, seconds, orbit (defaults in tests/synth.py)
-synth *args:
+synth *args: _env
     .env/bin/python tests/synth.py "$@"
 
 # Calibrate a video into <video-stem>_calib/; if the gates pass (or --force) it OVERWRITES the tracked header, synthetic videos too
-calibrate video *flags:
+calibrate video *flags: _env
     .env/bin/xmas-calibrate --header {{header}} "$@"
 
 # Upload any firmware in Arduino/: `just flash <port> <sketch> [-D flags]`; alone it lists ports and firmwares. PlatformIO sketches go through `just pio`, legacy ones through arduino-cli
@@ -114,13 +131,14 @@ lights-music *args:
     exec {{just_executable()}} pio "$port" music_3d "$@"
 
 # Live portal: a phone or laptop mic drives the simulated tree in the browser (the music_3d show, run in Python).
-# `just live-portal up [port]` starts it in the background (https on the tailnet, browsers open the mic only on https), `down` stops it. Needs madmom (README).
+# `just live-portal up [port]` starts it in the background (https on the tailnet, browsers open the mic only on https), `down` stops it. `up` runs `just setup` first if .env is missing or stale.
 live-portal action="up" port="8767":
     #!/usr/bin/env bash
     set -euo pipefail
     d=spikes/music_beat; run=$d/.portal; mkdir -p "$run"
     alive() { [[ -s $run/pid ]] && kill -0 "$(cat $run/pid)" 2>/dev/null; }
-    host=$(tailscale status --json | .env/bin/python -c 'import json,sys; print(json.load(sys.stdin)["Self"]["DNSName"].rstrip("."))')
+    [[ "{{action}}" == up ]] && {{just_executable()}} _env
+    host=$(tailscale status --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["Self"]["DNSName"].rstrip("."))')
     case "{{action}}" in
       up)
         if alive; then echo "already up (pid $(cat $run/pid)): https://$host:$(cat $run/port)/"; exit 0; fi
@@ -145,7 +163,7 @@ live-portal action="up" port="8767":
     esac
 
 # Render a pattern or the whole playlist (default, 40 s) on the PC into build/preview_<name>.mp4: `just preview [pattern|playlist] [seconds] [--out P] [--fps N] [--front-deg D] [--orbit]`
-preview *args:
+preview *args: _env
     .env/bin/python -m xmas_lights.firmware_preview "$@"
 
 # Flash the calibration-free patterns (twinkle, rainbow, red/green, candy cane), with Alexa: `just lights-1d <port> [-D flags]`
@@ -156,5 +174,5 @@ lights-1d *args:
     exec {{just_executable()}} pio "$port" patterns_1d "$@"
 
 # All tests (the real-SfM one is slow, ~13 min); pass pytest args, e.g. `just test -m "not slow"`
-test *args:
+test *args: _env
     .env/bin/pytest -q "$@"

@@ -15,7 +15,7 @@ dependencies = [
 [project.optional-dependencies]
 notebook = ["ipykernel"]
 dev = ["pytest"]
-music = ["librosa"]
+music = ["librosa", "soxr"]
 
 [project.scripts]
 xmas-calibrate = "xmas_lights.cli:main"

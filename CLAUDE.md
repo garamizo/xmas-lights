@@ -92,18 +92,15 @@ Legacy: static videos + `notebooks/bundle_adjust_tree.ipynb` (`core.py`, `ba.py`
   and only `f` is refined in BA.
 - Tests: `.env/bin/pytest -q` (full suite ~6 min; the real-SfM test is `slow`, `-m "not slow"` to skip).
 - Never subclass cv2 native types (heap corruption).
-- madmom (only for regenerating `model_data.h` and the music fixture) installs from git only, pinned to
-  `music.MADMOM_COMMIT` (also in `model_data.h`): `pip install cython setuptools numpy`, then
-  `pip install --no-build-isolation "madmom @ git+https://github.com/CPJKU/madmom@<commit>"`. Tests and normal
-  installs never import it (lazy imports in `music.py`).
+- madmom (regenerating `model_data.h` and the music fixture, the live portal, one spike-comparison test) installs
+  from git only, pinned to `music.MADMOM_COMMIT` (also in `model_data.h`); `just setup` installs it (`pip install
+  cython numpy`, then `pip install --no-build-isolation "madmom @ git+https://github.com/CPJKU/madmom@<commit>"`).
+  The library imports it lazily (`music.py`), and the tests that need it skip without it.
 - madmom framing: the tracker uses `origin='online'` (frame i ends at sample i*441; madmom's default centres
   frames and reads 23 ms of future audio). The C++ frame ends at the newest sample of each pushed hop, so
   conformance drivers feed `zeros(440) ++ x` (whole hops only) to get madmom's frames of `x` frame for frame.
 
 ## Setup
 
-```
-python3 -m venv .env && . .env/bin/activate
-pip install --upgrade pip setuptools wheel
-pip install -e '.[notebook,dev]'
-```
+`just setup` (venv `.env`, the library editable with the notebook/dev/music extras, and madmom at the pinned
+commit; see the justfile).
