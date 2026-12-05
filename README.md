@@ -144,7 +144,7 @@ counting up), try QIO, which only some modules support: change `board_build.flas
 `Arduino/music_3d/platformio.ini` and flash again. If the board then does not boot, put `dio` back and
 flash again (the serial bootloader is in ROM, so a wrong flash mode never bricks the board).
 
-**Live portal** (no board needed): `just live-portal` serves a page on the tailnet where a phone's or
+**Live portal** (no board needed): `just live-portal up` (and `just live-portal down` to stop it; an optional port follows, default 8767) serves a page on the tailnet where a phone's or
 laptop's microphone drives a simulated tree in the browser. It runs the same pipeline and show in Python
 (`spikes/music_beat/live_server.py` and `live.html`; the C++ is tested against it) and shows the beat
 confidence (contrast, regularity, strength) and the mode (beats, calm, quiet, stopped), so you can try

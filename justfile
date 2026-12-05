@@ -115,15 +115,35 @@ lights-music *args:
     exec {{just_executable()}} pio "$port" music_3d "$@"
 
 # Live portal: a phone or laptop mic drives the simulated tree in the browser (the music_3d show, run in Python).
-# Serves https on the tailnet with a `tailscale cert` (browsers open the mic only on https); needs madmom (README).
-live-portal port="8767":
+# `just live-portal up [port]` starts it in the background (https on the tailnet, browsers open the mic only on https), `down` stops it. Needs madmom (README).
+live-portal action="up" port="8767":
     #!/usr/bin/env bash
     set -euo pipefail
-    d=spikes/music_beat/certs; host=$(tailscale status --json | .env/bin/python -c 'import json,sys; print(json.load(sys.stdin)["Self"]["DNSName"].rstrip("."))')
-    mkdir -p "$d"
-    [[ -s "$d/cert.pem" ]] && openssl x509 -checkend 86400 -noout -in "$d/cert.pem" >/dev/null || tailscale cert --cert-file "$d/cert.pem" --key-file "$d/key.pem" "$host"
-    echo "open https://$host:{{port}}/"
-    cd spikes/music_beat && exec ../../.env/bin/python -u live_server.py --cert certs/cert.pem --key certs/key.pem --host "$(tailscale ip -4)" --port {{port}}
+    d=spikes/music_beat; run=$d/.portal; mkdir -p "$run"
+    alive() { [[ -s $run/pid ]] && kill -0 "$(cat $run/pid)" 2>/dev/null; }
+    host=$(tailscale status --json | .env/bin/python -c 'import json,sys; print(json.load(sys.stdin)["Self"]["DNSName"].rstrip("."))')
+    case "{{action}}" in
+      up)
+        if alive; then echo "already up (pid $(cat $run/pid)): https://$host:$(cat $run/port)/"; exit 0; fi
+        mkdir -p "$d/certs"
+        [[ -s "$d/certs/cert.pem" ]] && openssl x509 -checkend 86400 -noout -in "$d/certs/cert.pem" >/dev/null \
+          || tailscale cert --cert-file "$d/certs/cert.pem" --key-file "$d/certs/key.pem" "$host"
+        (cd "$d"; setsid nohup ../../.env/bin/python -u live_server.py --cert certs/cert.pem --key certs/key.pem \
+          --host "$(tailscale ip -4)" --port {{port}} > .portal/log 2>&1 < /dev/null & echo $! > .portal/pid)
+        echo {{port}} > "$run/port"
+        for _ in $(seq 60); do
+          grep -q "serving on" "$run/log" && { echo "up (pid $(cat $run/pid)): https://$host:{{port}}/"; exit 0; }
+          alive || { echo "failed to start:" >&2; cat "$run/log" >&2; exit 1; }
+          sleep 0.5
+        done
+        echo "not answering after 30 s; log: $run/log" >&2; exit 1 ;;
+      down)
+        if ! alive; then echo "not running"; rm -f "$run/pid"; exit 0; fi
+        pid=$(cat "$run/pid"); kill "$pid"
+        for _ in $(seq 20); do kill -0 "$pid" 2>/dev/null || { rm -f "$run/pid"; echo "down"; exit 0; }; sleep 0.25; done
+        kill -9 "$pid"; rm -f "$run/pid"; echo "down (killed)" ;;
+      *) echo "usage: just live-portal [up|down] [port]" >&2; exit 2 ;;
+    esac
 
 # Render a pattern or the whole playlist (default, 40 s) on the PC into build/preview_<name>.mp4: `just preview [pattern|playlist] [seconds] [--out P] [--fps N] [--front-deg D] [--orbit]`
 preview *args:
