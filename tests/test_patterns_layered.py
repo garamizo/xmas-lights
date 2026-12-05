@@ -32,9 +32,10 @@ def test_pattern_overlay_lights_and_moves(exe, name):
     assert f.max() > 0 and (np.diff(f.astype(int), axis=0) != 0).any()
 
 
+@pytest.mark.parametrize("seed", [1, 2, 3])
 @pytest.mark.parametrize("name", PATTERN_NAMES)
-def test_pattern_power(exe, name):   # 31.5 s: the outgoing pattern keeps drawing through the fade
-    o = output(render(exe, "composite", pattern=name, seconds=31.5)[0])
+def test_pattern_power(exe, name, seed):   # 31.5 s: the outgoing pattern keeps drawing through the fade
+    o = output(render(exe, "composite", pattern=name, seconds=31.5, seed=seed)[0])
     assert o.mean() <= 0.30 and o.max() <= 0.40
 
 
@@ -50,7 +51,8 @@ def test_particles_speed_independent_of_frame_rate(exe, fps, name="fireworks"):
     coarse = render(exe, "overlay", pattern=name, seconds=20, fps=fps)[0].astype(int)
     fine = render(exe, "overlay", pattern=name, seconds=20, fps=40)[0][::k].astype(int)
     n = min(len(coarse), len(fine))
-    assert np.abs(coarse[:n] - fine[:n]).mean() <= 2   # same seed, same timestamps -> same picture
+    assert coarse[:n].max() >= 64 and fine[:n].max() >= 64   # compared frames really are lit
+    assert np.abs(coarse[:n] - fine[:n]).max() <= 2   # same seed, same timestamps -> same picture
 
 
 def test_blank_stdout_line_ignored(exe, monkeypatch):

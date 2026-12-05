@@ -39,7 +39,7 @@ struct Stripes : Pattern {
     for (int i = 0; i < NUM_LEDS; i++) {
       float a = fmodf(dist[i] + phase, stripe_len);
       if (a < 0) a += stripe_len;
-      const float v = tri(a - stripe_len * 0.5f, stripe_len * 0.5f);
+      const float v = tri(a - stripe_len * 0.25f, stripe_len * 0.25f);  // lit half period, dark half (as LinearPattern)
       const uint8_t hue = (uint8_t)(hue0 + (uint8_t)((dist[i] - dmin) / span * 200.0f));
       out[i] = CHSV(hue, 200, (uint8_t)(v * VAL));
     }
@@ -49,7 +49,7 @@ struct Stripes : Pattern {
 // Two 120-degree beams sweeping around a point on the vertical plane facing FRONT (port of AngularPattern).
 struct Windmill : Pattern {
   static constexpr float PERIOD_MS = 10000, BEAM_DEG = 120;
-  static constexpr uint8_t VAL = 255;
+  static constexpr uint8_t VAL = 225;
   float ang[NUM_LEDS];  // deg
   uint8_t hue;
   Windmill() { name = "windmill"; }
@@ -72,7 +72,7 @@ struct Windmill : Pattern {
 // look depends only on its age, so any frame rate gives the same picture at the same timestamp.
 struct Fireworks : Pattern {
   static constexpr uint8_t MAX_ALIVE = 6, VAL = 255;
-  static constexpr uint32_t LIFE_MS = 1500;
+  static constexpr uint32_t LIFE_MS = 3000;
   struct Burst { bool alive; uint32_t spawn_ms; uint16_t bulb; uint8_t hue; };
   Burst b[MAX_ALIVE];
   uint32_t next_ms;
@@ -84,7 +84,7 @@ struct Fireworks : Pattern {
   void spawn_due_(uint32_t ms) {
     while ((uint32_t)(ms - next_ms) < 0x80000000u) {   // next_ms <= ms
       Burst nb{true, next_ms, (uint16_t)random16(NUM_LEDS), random8()};
-      next_ms += rand_range(1000, 2000);
+      next_ms += rand_range(800, 1600);
       if (ms - nb.spawn_ms >= LIFE_MS) continue;       // already over by this frame: never visible
       uint8_t slot = 0;
       for (uint8_t k = 0; k < MAX_ALIVE; k++) {
@@ -96,12 +96,12 @@ struct Fireworks : Pattern {
   }
   void draw(uint32_t ms, CRGB *out) override {
     spawn_due_(ms);
-    const float rmax = 0.5f * (geo.zmax - geo.zmin), width = 12.0f;
+    const float rmax = 0.5f * (geo.zmax - geo.zmin), width = 14.0f;
     for (auto &p : b) {
       if (!p.alive) continue;
       const uint32_t age = ms - p.spawn_ms;
       if (age >= LIFE_MS) { p.alive = false; continue; }
-      const float t = (float)age / (float)LIFE_MS, r = t * rmax, fade = (1.0f - t) * (1.0f - t);
+      const float t = (float)age / (float)LIFE_MS, r = t * rmax, fade = 1.0f - t * t;
       const int c = p.bulb;
       for (int i = 0; i < NUM_LEDS; i++) {
         const float dx = geo.x[i] - geo.x[c], dy = geo.y[i] - geo.y[c], dz = geo.z[i] - geo.z[c];
