@@ -2,22 +2,23 @@
 <html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Tree, live from your microphone</title>
 <style>
+:root{--w:min(96vw,calc(44vh*0.75))}
 body{background:#0b0d14;color:#ddd;font:14px system-ui;margin:0;display:flex;flex-direction:column;align-items:center}
-.bar{display:flex;gap:12px;flex-wrap:wrap;align-items:center;justify-content:center;padding:10px 8px 4px}
-button,select{background:#1c2030;color:#eee;border:1px solid #444;border-radius:6px;padding:6px 12px;font:inherit;cursor:pointer}
+.bar{display:flex;gap:10px;flex-wrap:wrap;align-items:center;justify-content:center;padding:6px 8px 2px}
+button,select{background:#1c2030;color:#eee;border:1px solid #444;border-radius:6px;padding:4px 10px;font:inherit;cursor:pointer}
 button.on{background:#5a1d1d;border-color:#a33}
-#stats{color:#9c9;font:13px ui-monospace,monospace;min-height:18px;text-align:center;padding:2px 8px}
-#meter{width:min(96vw,calc(62vh*0.75));height:8px;background:#1a1a22;border-radius:4px;overflow:hidden;margin:4px 0}
+#stats{color:#9c9;font:11px ui-monospace,monospace;min-height:14px;text-align:center;padding:1px 8px}
+#meter{width:var(--w);height:6px;background:#1a1a22;border-radius:3px;overflow:hidden;margin:3px 0}
 #lvl{height:100%;width:0;background:#3c9;transition:width .05s}
-#c{width:min(96vw,calc(62vh*0.75));height:auto}
-#strip,#spec,#trace{width:min(96vw,calc(62vh*0.75));height:auto}
-#conf{width:min(96vw,calc(62vh*0.75));display:grid;grid-template-columns:auto 1fr auto;gap:3px 8px;align-items:center;font-size:12px;color:#aaa;margin:2px 0 6px}
-#conf .b{height:10px;background:#1a1a22;border-radius:5px;position:relative;overflow:hidden}
+#c{width:min(67vw,calc(44vh*0.75));height:auto}
+#strip,#spec,#trace{width:var(--w);height:auto}
+#conf{width:var(--w);display:grid;grid-template-columns:auto 1fr auto;gap:1px 8px;align-items:center;font-size:11px;color:#aaa;margin:1px 0 3px}
+#conf .b{height:7px;background:#1a1a22;border-radius:5px;position:relative;overflow:hidden}
 #conf .f{height:100%;width:0;border-radius:5px;transition:width .15s}
 #conf .th{position:absolute;top:0;bottom:0;width:2px;background:#fff8}
 #mode{font-weight:600;padding:1px 8px;border-radius:9px}
-.lab{color:#888;font-size:12px;width:min(96vw,calc(62vh*0.75));margin-top:6px}
-small{color:#888;max-width:720px;text-align:center;padding:4px 10px 14px}
+.lab{color:#888;font-size:10px;width:var(--w);margin-top:2px}
+details{color:#888;max-width:720px;font-size:12px;padding:4px 10px 10px}summary{cursor:pointer;text-align:center}
 </style></head><body>
 <div class="bar">
   <button id="go">Start microphone</button>
@@ -32,19 +33,19 @@ small{color:#888;max-width:720px;text-align:center;padding:4px 10px 14px}
   <span>mode</span><span id="hold" style="color:#888"></span><span id="mode">-</span>
 </div>
 <canvas id="c" width="600" height="800"></canvas>
-<canvas id="strip" width="600" height="44"></canvas>
+<canvas id="strip" width="600" height="30"></canvas>
 <div class="lab">Microphone spectrum (in the browser, before the server): 30 Hz - 16 kHz, log scale</div>
-<canvas id="spec" width="600" height="120"></canvas>
+<canvas id="spec" width="600" height="80"></canvas>
 <div class="lab">Server: beat probability of each 10 ms frame (cyan), fired beats (white; red = downbeat), last 5 s</div>
-<canvas id="trace" width="600" height="90"></canvas>
-<small>The audio goes to the server, which runs the firmware's beat tracker (madmom lite: one int8 network +
+<canvas id="trace" width="600" height="62"></canvas>
+<details><summary>how it works</summary>The audio goes to the server, which runs the firmware's beat tracker (madmom lite: one int8 network +
 madmom's online beat tracker + the causal downbeat vote); the tree draws the firmware's wave show: a band in
 the bar's colour rises on each downbeat, a burst at a random bulb on every beat. Calm pattern (warm white, a slow
 colour band drifting up, breathing with the loudness) after 3 s of quiet or while the beats are unsure: conf =
 beat contrast / regularity (meter under the level bar; white tick = threshold): calm after 8 beats in a row with
 both below their ticks, or 4 s without a beat; back to the show after 2 sure beats. Beat strength (from the two)
 scales each burst and band, so unsure beats are drawn faint before the tree goes calm.
-Strip: fired beats (white; red = downbeat), yellow line = now. Meter: input level (green = above the -60 dBFS gate).</small>
+Strip: fired beats (white; red = downbeat), yellow line = now. Meter: input level (green = above the -60 dBFS gate).</details>
 <script>
 const $ = id => document.getElementById(id)
 const W = 600, H = 800, XMAS = [0.0, 0.33, 0.12, 0.58], WARM = [0.6, 0.372, 0.15]
@@ -147,19 +148,19 @@ function draw(rgb) {
 }
 const sctx = $('strip').getContext('2d')
 function strip(t) {
-  const w = 600, h = 44, past = 3, x = tt => (tt - t + past) / (past + 0.3) * w
+  const w = 600, h = 30, past = 3, x = tt => (tt - t + past) / (past + 0.3) * w
   sctx.fillStyle = '#121212'; sctx.fillRect(0, 0, w, h)
   sctx.lineWidth = 2
   for (let k = ev.t.length - 1; k >= 0 && ev.t[k] > t - past; k--) {
     sctx.strokeStyle = ev.down[k] ? '#ff3c3c' : '#f0f0f0'
-    sctx.beginPath(); sctx.moveTo(x(ev.t[k]), 6); sctx.lineTo(x(ev.t[k]), h - 6); sctx.stroke()
+    sctx.beginPath(); sctx.moveTo(x(ev.t[k]), 4); sctx.lineTo(x(ev.t[k]), h - 4); sctx.stroke()
   }
   sctx.strokeStyle = '#ffc800'; sctx.lineWidth = 1; sctx.beginPath(); sctx.moveTo(x(t), 0); sctx.lineTo(x(t), h); sctx.stroke()
 }
 
 const spctx = $('spec').getContext('2d'), NB = 64, F0 = 30, F1 = 16000
 function spectrum() {
-  const w = 600, h = 120
+  const w = 600, h = 80
   spctx.fillStyle = '#101018'; spctx.fillRect(0, 0, w, h)
   if (!analyser) return
   analyser.getFloatFrequencyData(specBuf)
@@ -200,7 +201,7 @@ function confMeter() {
 }
 const tctx = $('trace').getContext('2d')
 function trace(t) {
-  const w = 600, h = 90, past = 5, x = tt => (tt - t + past) / past * w, y = a => h - 6 - a * (h - 12)
+  const w = 600, h = 62, past = 5, x = tt => (tt - t + past) / past * w, y = a => h - 6 - a * (h - 12)
   tctx.fillStyle = '#101018'; tctx.fillRect(0, 0, w, h)
   tctx.strokeStyle = '#333'; tctx.beginPath(); tctx.moveTo(0, y(0.5)); tctx.lineTo(w, y(0.5)); tctx.stroke()
   for (let k = ev.t.length - 1; k >= 0 && ev.t[k] > t - past; k--) {
