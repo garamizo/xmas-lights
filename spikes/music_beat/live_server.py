@@ -114,6 +114,10 @@ class Session:
         self.ms = deque(maxlen=25)  # hop mean squares, 250 ms
         self.gain_db = 0.0
         self.level = -120.0
+        self.ref = -120.0           # peak hold of the 100 ms level (dB), for the sudden-stop gate
+        self.stopped = False        # music suddenly stopped: no bursts, the page fades to calm fast
+        self.nstops = self.below = self.stop_frame = 0
+        self.ended = False
         self.gate = False
         self.prev_beat_s = None
         self.to_score = None        # (beat frame, previous beat frame): scored LOOK_AHEAD frames after the beat
@@ -148,6 +152,20 @@ class Session:
         rms = math.sqrt(sum(self.ms) / len(self.ms))
         self.level = 20 * math.log10(max(rms, 1e-6))
         self.gate = self.level >= -60.0
+        # sudden stop: the 100 ms level falls STOP_DROP_DB below a peak hold of the level that decays
+        # STOP_DECAY_DB per second (slow fades and the gaps between notes never get that far below it)
+        fast = 10 * math.log10(max(sum(list(self.ms)[-10:]) / min(10, len(self.ms)), 1e-12))
+        ended = self.stopped and self.frame - self.stop_frame > STOP_END_S * 100
+        if not self.stopped or ended:  # held during a break, so steady room noise cannot release it
+            self.ref = max(fast, self.ref - STOP_DECAY_DB * HOP / SR)
+        self.below = self.below + 1 if fast < self.ref - STOP_DROP_DB else 0
+        if not self.stopped and self.below > STOP_HOLD and self.ref > -60:
+            self.stopped, self.stop_frame, self.nstops = True, self.frame, self.nstops + 1
+        elif self.stopped and fast > self.ref - STOP_RELEASE_DB:
+            self.stopped = False  # a break in the music: the show comes straight back, confidence untouched
+        self.ended = self.stopped and self.frame - self.stop_frame > STOP_END_S * 100
+        if self.ended:
+            self.calm, self.conf_beats = True, 0  # stopped for good: back to the beats only after sure beats
         if self.gate:  # AGC (plan-level decisions)
             want = min(40.0, max(-20.0, -20.0 - self.level))
             tau = 0.3 if self.level + self.gain_db > -14 else 3.0
@@ -177,11 +195,12 @@ class Session:
             period = t_beat - self.prev_beat_s if self.prev_beat_s is not None else 0.5
             self.prev_beat_s = t_beat
             self.nbeats += 1
-            if self.gate:  # silence gate: only suppresses emitting the event
+            if self.gate and not self.stopped:  # silence gate and stop gate: only suppress emitting
                 out = dict(t=(f + 1) * HOP / SR, down=bool(down), period=round(period, 4), s=round(self.strength, 2))
         self.down.add_chroma(ch)
         if self.to_score and f >= self.to_score[0] + LOOK_AHEAD:
-            self._confidence(*self.to_score)
+            if not self.stopped or self.ended:  # beats in a break are not scored: it must not lower the confidence
+                self._confidence(*self.to_score)
             self.to_score = None
         if self.prev_beat_s is not None and f / 100 - self.prev_beat_s > BEATS_STOP_S:  # beats stopped
             self.calm, self.conf_beats = True, 0
@@ -224,6 +243,10 @@ class Session:
 CONTRAST_MIN, PERIODICITY_MIN = 0.30, 0.35
 CALM_AFTER, CALM_LEAVE = 8, 2      # unsure beats in a row to go calm; sure beats in a row to leave it
 BEATS_STOP_S = 4.0                 # no beat for this long: calm
+# sudden-stop gate (see _hop): 100 ms level STOP_DROP_DB below its peak hold (decaying STOP_DECAY_DB/s) for more
+# than STOP_HOLD hops; released when within STOP_RELEASE_DB of it (the hold is frozen during the stop); longer
+# than STOP_END_S = the music ended: calm, and the hold decays again
+STOP_DROP_DB, STOP_RELEASE_DB, STOP_DECAY_DB, STOP_HOLD, STOP_END_S = 18.0, 6.0, 3.0, 10, 2.0
 PERIODICITY_FRAMES = 500           # autocorrelation window (5 s)
 LOOK_AHEAD = 3                     # contrast window +-30 ms around the fired beat; scored 30 ms after it
 
@@ -299,7 +322,7 @@ class Handler(BaseHTTPRequestHandler):
                                             gate=s.gate, acts=s.acts, proc_ms=round(ms, 1), meter=s.down.meter,
                                             peak=round(20 * math.log10(max(peak, 1e-9)), 1), calm=s.calm,
                                             contrast=round(s.contrast, 2), periodicity=round(s.periodicity, 2),
-                                            low_beats=s.low_beats, strength=round(s.strength, 2), conf_beats=s.conf_beats,
+                                            stopped=s.stopped, ended=s.ended, low_beats=s.low_beats, strength=round(s.strength, 2), conf_beats=s.conf_beats,
                                             th=[CONTRAST_MIN, PERIODICITY_MIN, CALM_AFTER, CALM_LEAVE]))
         self._send(404, {"error": "not found"})
 
