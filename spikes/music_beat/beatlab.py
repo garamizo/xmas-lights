@@ -33,6 +33,8 @@ class Events:
     strength: np.ndarray          # 0..1 per event
     bpm_t: np.ndarray = field(default_factory=lambda: np.zeros(0))
     bpm: np.ndarray = field(default_factory=lambda: np.zeros(0))
+    off_t: np.ndarray = field(default_factory=lambda: np.zeros(0))   # off-beat firing times (s), see offbeats()
+    off_s: np.ndarray = field(default_factory=lambda: np.zeros(0))   # off-beat strength 0..1
 
 
 def _ev(t, down=None, strength=None, bpm_t=(), bpm=()):
@@ -59,6 +61,7 @@ class Front:
         self.flux = d.sum(1)
         self.bass_flux = d[:, (f >= 30) & (f <= 200)].sum(1)
         self.bass_energy = (X[:, (f >= 40) & (f <= 200)] ** 2).sum(1)
+        self.high_flux = d[:, f >= 2000].sum(1)                                # hi-hats, snare, claps
         C = librosa.filters.chroma(sr=SR, n_fft=NFFT) @ (X.T ** 2)
         self.chroma = (C / (C.sum(0, keepdims=True) + 1e-9)).T                 # (frames, 12)
         self.rms_db = 10 * np.log10(np.convolve((y[idx] ** 2).mean(1), np.ones(16) / 16, "full")[:n] + 1e-10)
@@ -283,17 +286,45 @@ TRACKERS = {  # id: (label, fn, runs on the ESP32?)
 
 
 def run(tracker, name, **kw):
-    """Tracker result; default parameters are cached on disk. The reference of a speech clip comes from REF_OF."""
+    """Tracker result with its off-beats; default parameters are cached on disk. The reference of a speech clip
+    comes from REF_OF."""
     if tracker == "reference" and name in REF_OF:
         return run("reference", REF_OF[name]) if REF_OF[name] else _ev([])
     path = os.path.join(CACHE, f"{name}__{tracker}.pkl")
     if not kw and os.path.exists(path):
-        return pickle.load(open(path, "rb"))
-    ev = TRACKERS[tracker][1](name, **kw)
-    if not kw:
-        os.makedirs(CACHE, exist_ok=True)
-        pickle.dump(ev, open(path, "wb"))
+        ev = pickle.load(open(path, "rb"))
+    else:
+        ev = TRACKERS[tracker][1](name, **kw)
+        if not kw:
+            os.makedirs(CACHE, exist_ok=True)
+            pickle.dump(ev, open(path, "wb"))
+    ev.off_t, ev.off_s = offbeats(name, ev, tracker)
     return ev
+
+
+NO_TEMPO = {"energy_avg", "flux_peaks"}  # onset detectors: no beat period, so no off-beats
+
+
+def offbeats(name, ev, tracker, memory=0.7):
+    """Off-beats (the "and" between beats). Causal trackers: fired at beat + half the beat period known at that
+    beat (dropped if the next beat comes first). The reference: true midpoints. Strength: the song's off-beat groove
+    so far, an exponential average (memory) of hi-hat/snare-band flux at past off-beats over that at their on-beats;
+    measured after each off-beat, so the strength itself is causal too."""
+    if tracker in NO_TEMPO or len(ev.t) < 2:
+        return np.zeros(0), np.zeros(0)
+    fr = front(name)
+    hf = lambda t: fr.high_flux[np.searchsorted(fr.t, t - 0.03):np.searchsorted(fr.t, t + 0.06) + 1].max(initial=0)
+    out, ss, groove = [], [], 0.5
+    for j in range(len(ev.t) - (tracker == "reference")):
+        if tracker == "reference":
+            o = 0.5 * (ev.t[j] + ev.t[j + 1])
+        else:
+            o = ev.t[j] + 0.5 * period_at(ev, ev.t[j])
+            if j + 1 < len(ev.t) and o >= ev.t[j + 1] - 0.03:
+                continue
+        out.append(o); ss.append(float(np.clip(groove, 0.1, 1)))
+        groove = memory * groove + (1 - memory) * min(2.0, hf(o) / (hf(ev.t[j]) + 1e-6))
+    return np.array(out), np.array(ss)
 
 
 # ----------------------------------------------------------------------------------------------------- scoring
@@ -327,6 +358,7 @@ def score(ref: Events, ev: Events, skip=5.0, dur=None):
     nan = float("nan")
     return dict(beat_f=fscore(rb, eb) if len(rb) else nan, down_f=fscore(rd, ed) if ev.down.any() and len(rd) else nan,
                 per_min=len(eb) / (dur - skip) * 60 if dur else nan,
+                off_f=fscore(ref.off_t[ref.off_t > skip], ev.off_t[ev.off_t > skip]) if len(ev.off_t) and len(ref.off_t) else nan,
                 offset_ms=float(np.median(offs) * 1000) if len(offs) else float("nan"))
 
 
@@ -391,7 +423,61 @@ def colors(P, ev: Events, t, style="fireworks"):
             out += 0.1 * _hsv(np.full(N, bar_hue))
             if ev.down[k]:
                 out += 0.35 * np.exp(-(t - ev.t[k]) / 0.12)
+    elif style == "ticktock":
+        # downbeat: whole tree + white flash, new bar colour; on-beat: half the tree (by angle), alternating
+        # sides and rotating a quarter turn per bar; off-beat: a sparkle on the top two thirds in the opposite
+        # colour, as bright as the song's off-beat groove
+        phi = np.arctan2(P[:, 1], P[:, 0])
+        nbar = np.count_nonzero(ev.down[past]) if len(past) else 0
+        out += 0.04 * _hsv(np.full(N, bar_hue))
+        if len(past):
+            k = past[-1]
+            a, Pd = t - ev.t[k], period_at(ev, t)
+            if ev.down[k]:
+                out += np.exp(-a / (0.4 * Pd)) * _hsv(np.full(N, bar_hue)) + 0.5 * np.exp(-a / 0.1)
+            else:
+                half = (np.cos(phi - nbar * np.pi / 2) * (1 if k % 2 else -1)) > 0
+                out += (half * np.exp(-a / (0.3 * Pd)) * (0.5 + 0.5 * ev.strength[k]))[:, None] * _hsv(np.full(N, bar_hue))
+        po = np.nonzero(ev.off_t <= t)[0]
+        if len(po):
+            k = po[-1]
+            a = t - ev.off_t[k]
+            rng = np.random.default_rng(int(ev.off_t[k] * 1000))
+            mask = (rng.random(N) < 0.35) & (z > 0.33)
+            out += (mask * ev.off_s[k] * np.exp(-a / 0.09))[:, None] * _hsv(np.full(N, (bar_hue + 0.5) % 1), 0.5)
+    elif style == "wave":
+        # calm: downbeat = a band in the bar's colour rising from the base through the lower two thirds;
+        # on-beat = soft flash on the left half, off-beat = softer warm-white flash on the right half (groove-scaled).
+        # Left/right are in the viewer's frame: x < 0 is left from the front (render with view_angle(style) = 0).
+        nbar = np.count_nonzero(ev.down[past]) if len(past) else 0
+        col = _hsv(XMAS_HUES[nbar % len(XMAS_HUES)], 0.9)
+        Pd = period_at(ev, t)
+        out += 0.05 * col
+        dn = past[ev.down[past]] if len(past) else past
+        if len(dn):
+            a = t - ev.t[dn[-1]]
+            if a < 1.6 * Pd:
+                h = 0.7 * min(1.0, a / (1.1 * Pd))                    # wave front height (fraction of the tree)
+                fade = (1 - a / (1.6 * Pd)) ** 1.5
+                band = np.exp(-((z - h) / 0.09) ** 2) + 0.35 * (z < h)  # bright front + a glow left behind it
+                out += (fade * band)[:, None] * col
+        left = 1 / (1 + np.exp(P[:, 0] / 4.0))                        # soft edge across the middle
+        if len(past):
+            a = t - ev.t[past[-1]]
+            out += (0.55 * np.exp(-a / (0.22 * Pd)) * left)[:, None] * (0.6 * col + 0.4)
+        po = np.nonzero(ev.off_t <= t)[0]
+        if len(po):
+            a = t - ev.off_t[po[-1]]
+            out += (0.45 * ev.off_s[po[-1]] * np.exp(-a / (0.18 * Pd)) * (1 - left))[:, None] * np.array([1.0, 0.8, 0.55])
     return np.clip(out, 0, 1)
+
+
+XMAS_HUES = [0.0, 0.33, 0.12, 0.58]  # red, green, gold, ice blue: one per bar
+
+
+def view_angle(style, t):
+    """Render view angle (rad) at time t: fixed for styles with a left/right, else a slow turn."""
+    return 0.0 if style == "wave" else 0.25 * t
 
 
 def draw_tree(P, rgb, W=360, H=480, angle=0.0, glow=True):

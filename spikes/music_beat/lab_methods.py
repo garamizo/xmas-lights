@@ -29,9 +29,9 @@ def where(i):
     return B.SONGS[k], (i - START[k]) / VFPS
 
 
-def frame(rgb, t):
+def frame(rgb, t, style=""):
     img = np.zeros((H, W, 3), np.uint8)
-    img[:TREE_H] = B.draw_tree(P, rgb, W, TREE_H, angle=0.25 * t)
+    img[:TREE_H] = B.draw_tree(P, rgb, W, TREE_H, angle=B.view_angle(style, t))
     return img
 
 
@@ -63,7 +63,8 @@ SOURCE = TimelineSource()
 
 # ----------------------------------------------------------------------------------------------------- timeline
 TOP = TREE_H + 4
-ROWS = ["reference beats", "reference downbeats", "method beats", "method downbeats"]
+ROWS = ["reference beats", "reference downbeats", "method beats", "method downbeats", "reference off-beats",
+        "method off-beats (size = groove)"]
 PLOT0, PLOT1 = TOP + 12 * len(ROWS) + 6, H - 6
 
 
@@ -91,10 +92,14 @@ def timeline(song, now, ev, ref, color):
                                  dashed=dashed, parent=TL, info=[[f"t {a:.2f} s, {b:.0f} bpm" for a, b in zip(e.bpm_t[k], e.bpm[k])]]))
     for r, (lab, tt, mark, col) in enumerate((
             (ROWS[0], ref.t[~ref.down], boxes, "#9e9e9e"), (ROWS[1], ref.t[ref.down], boxes, "#ff6b6b"),
-            (ROWS[2], ev.t[~ev.down & (ev.t <= now)], crosses, color), (ROWS[3], ev.t[ev.down & (ev.t <= now)], points, "#ff6b6b"))):
+            (ROWS[2], ev.t[~ev.down & (ev.t <= now)], crosses, color), (ROWS[3], ev.t[ev.down & (ev.t <= now)], points, "#ff6b6b"),
+            (ROWS[4], ref.off_t, boxes, "#9e9e9e"))):
         tt = tt[(tt > now - TW) & (tt < now + TW)]
-        lay.append(mark(lab, np.c_[_x(tt, now), np.full(len(tt), TOP + 6 + 12 * r)], col, size=4, parent=TL,
+        lay.append(mark(lab, np.c_[_x(tt, now), np.full(len(tt), TOP + 6 + 12 * r)], col, size=4 if r < 4 else 3, parent=TL,
                         info=[f"t {a:.2f} s" for a in tt]))
+    k = (ev.off_t > now - TW) & (ev.off_t <= now)
+    lay.append(points(ROWS[5], np.c_[_x(ev.off_t[k], now), np.full(k.sum(), TOP + 6 + 12 * 5)], "#ff9ff3", size=2, parent=TL,
+                      info=[f"t {a:.2f} s, groove {g:.2f}" for a, g in zip(ev.off_t[k], ev.off_s[k])]))
     lay.append(lines("now", [np.full(2, W / 2)], [np.r_[TOP - 4, H]], "#9e9e9e", parent=TL, info=[f"t {now:.2f} s"]))
     return lay
 
@@ -109,13 +114,15 @@ def result(it, tracker, kw, style, color="#ffffff"):
     stats = {"song / time": f"{it.song}  {it.t:.2f} s",
              "this song": f"beat F {_f(sc['beat_f'])}  downbeat F {_f(sc['down_f'])}  offset {_f(sc['offset_ms'], '{:+.0f}')} ms  "
                           f"fires {_f(sc['per_min'], '{:.0f}')}/min" + ("  (speech only: should be ~0)" if it.song == "talk" else ""),
+             "off-beats": f"F {_f(sc['off_f'])}  groove now {_f(ev.off_s[ev.off_t <= it.t][-1] if (ev.off_t <= it.t).any() else np.nan)}"
+                          + ("  (no tempo: no off-beats)" if tracker in B.NO_TEMPO else ""),
              "tempo now": f"{60 / B.period_at(ev, it.t):.0f} bpm (reference {60 / B.period_at(ref, it.t):.0f})",
              "beats / downbeats": f"{len(ev.t)} / {int(ev.down.sum())} (reference {len(ref.t)} / {int(ref.down.sum())})"}
     if not kw:  # all songs, default parameters (cached)
         s = [B.score(B.run("reference", x), B.run(tracker, x)) for x in B.SONGS]
         stats["all songs (defaults)"] = (f"beat F {_f(np.nanmean([q['beat_f'] for q in s]))}  downbeat F "
                                          f"{_f(np.nanmean([q['down_f'] for q in s]) if any(np.isfinite(q['down_f']) for q in s) else np.nan)}")
-    img = frame(B.colors(P, ev, it.t, style), it.t)
+    img = frame(B.colors(P, ev, it.t, style), it.t, style)
     return dict(image=img, layers=timeline(it.song, it.t, ev, ref, color), stats=stats)
 
 
@@ -126,8 +133,8 @@ def changed(fn, p, keys):
             (str(p[k]) != str(d[k]) if isinstance(d[k], str) else abs(float(p[k]) - float(d[k])) > 1e-9)}
 
 
-STYLE = Choice("style", "Light show", ["fireworks", "pulse", "sweep"], "fireworks",
-               "fireworks: a burst per beat, a big one + flash per downbeat; pulse: whole tree flashes, colour per bar; "
+STYLE = Choice("style", "Light show", ["wave", "ticktock", "fireworks", "pulse", "sweep"], "wave",
+               "wave: downbeat = colour band rising from the base, on-beat = left flash, off-beat = right flash; ticktock: downbeat = whole tree + flash, on-beat = alternating halves, off-beat = sparkle up top; fireworks: a burst per beat, a big one + flash per downbeat; pulse: whole tree flashes, colour per bar; "
                "sweep: a band rises once per beat (shows tempo lock)")
 METER = Choice("meter", "Meter (downbeat vote)", ["auto", "4", "3"], "auto", "beats per bar the downbeat vote assumes")
 GATE = Range("floor_db", "Silence gate (dBFS)", -80, -20, 1, -50, "no beats while the last 0.25 s is quieter")
@@ -179,6 +186,16 @@ def reference(it, p, ctx):
 
 stage("show", "2 Light show", "Same beats, different looks. Pick the tracker in each panel.")
 TRACK = Choice("tracker", "Beats from", list(B.TRACKERS), "madmom_online")
+
+
+@method("show", "Wave + left/right (down / on / off)", params=[TRACK])
+def wave(it, p, ctx):
+    return result(it, p["tracker"], {}, "wave")
+
+
+@method("show", "Tick-tock (down / on / off)", params=[TRACK])
+def ticktock(it, p, ctx):
+    return result(it, p["tracker"], {}, "ticktock")
 
 
 @method("show", "Fireworks", params=[TRACK])

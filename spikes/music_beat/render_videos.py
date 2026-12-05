@@ -1,5 +1,6 @@
-"""Render mp4s with the music: out/<song>_grid.mp4 (all trackers side by side, fireworks) and
-out/<song>_show.mp4 (one big tree, one tracker and style). Usage: python render_videos.py [song ...]"""
+"""Render mp4s with the music: out/<song>_grid[_<style>].mp4 (all trackers side by side) and
+out/<song>_show[_<style>].mp4 (one big tree, madmom online). Fireworks files have no suffix.
+Usage: python render_videos.py [--style ticktock|fireworks|pulse|sweep] [song ...]"""
 import os, subprocess, sys
 from multiprocessing import Pool
 import cv2
@@ -8,7 +9,9 @@ import beatlab as B
 
 FPS = 30
 OUT = os.path.join(B.HERE, "out")
-SHOW_TRACKER, SHOW_STYLE = "madmom_online", "fireworks"
+SHOW_TRACKER = "madmom_online"
+STYLE = sys.argv[sys.argv.index("--style") + 1] if "--style" in sys.argv else "fireworks"
+SUFFIX = "" if STYLE == "fireworks" else "_" + STYLE
 
 
 def strip(ev, ref, t, W, h=28, past=2.0, ahead=1.0):
@@ -22,6 +25,12 @@ def strip(ev, ref, t, W, h=28, past=2.0, ahead=1.0):
     for tt, dn in zip(ev.t, ev.down):
         if t - past < tt <= t:
             cv2.line(img, (x(tt), h // 2 + 2), (x(tt), h - 2), (60, 60, 255) if dn else (240, 240, 240), 2)
+    for tt in ref.off_t:  # off-beats: short ticks
+        if t - past < tt < t + ahead:
+            cv2.line(img, (x(tt), h // 4), (x(tt), h // 2 - 2), (110, 110, 110), 1)
+    for tt, g in zip(ev.off_t, ev.off_s):
+        if t - past < tt <= t:
+            cv2.line(img, (x(tt), h // 2 + 2), (x(tt), h // 2 + 2 + int(3 + 6 * g)), (243, 159, 255), 2)
     cv2.line(img, (x(t), 0), (x(t), h), (0, 200, 255), 1)
     return img
 
@@ -60,14 +69,15 @@ def grid(song):
                 lab, _, esp = B.TRACKERS[k]
                 s = sc[k]
                 sub = (f"speech only: fires {s['per_min']:.0f}/min (should be 0)" if song == "talk" else
-                       f"beat F {s['beat_f']:.2f}" + (f"  downbeat F {s['down_f']:.2f}" if np.isfinite(s['down_f']) else "  (no downbeats)"))
+                       f"beat F {s['beat_f']:.2f}" + (f"  down {s['down_f']:.2f}" if np.isfinite(s['down_f']) else "  (no downbeats)")
+                       + (f"  off {s['off_f']:.2f}" if np.isfinite(s['off_f']) else ""))
                 tiles.append(np.vstack([label(("[ESP32] " if esp else "[PC] ") + lab, pw, sub=sub),
-                                        B.draw_tree(P, B.colors(P, evs[k], t, "fireworks"), pw, ph, angle=0.25 * t),
+                                        B.draw_tree(P, B.colors(P, evs[k], t, STYLE), pw, ph, angle=B.view_angle(STYLE, t)),
                                         strip(evs[k], ref, t, pw)]))
             yield np.vstack([np.hstack(tiles[:3]), np.hstack(tiles[3:])])
 
     h = 2 * (34 + ph + 28)
-    encode(song, os.path.join(OUT, f"{song}_grid.mp4"), 3 * pw, h, frames())
+    encode(song, os.path.join(OUT, f"{song}_grid{SUFFIX}.mp4"), 3 * pw, h, frames())
     return song + "_grid"
 
 
@@ -75,8 +85,8 @@ def show(song):
     P, ev = B.bulbs(), B.run(SHOW_TRACKER, song)
     W, H = 720, 960
     n = int(len(B.load(song)) / B.SR * FPS)
-    frames = (B.draw_tree(P, B.colors(P, ev, i / FPS, SHOW_STYLE), W, H, angle=0.25 * i / FPS) for i in range(n))
-    encode(song, os.path.join(OUT, f"{song}_show.mp4"), W, H, frames)
+    frames = (B.draw_tree(P, B.colors(P, ev, i / FPS, STYLE), W, H, angle=B.view_angle(STYLE, i / FPS)) for i in range(n))
+    encode(song, os.path.join(OUT, f"{song}_show{SUFFIX}.mp4"), W, H, frames)
     return song + "_show"
 
 
@@ -87,7 +97,7 @@ def job(a):
 
 if __name__ == "__main__":
     os.makedirs(OUT, exist_ok=True)
-    songs = sys.argv[1:] or B.SONGS
+    songs = [a for a in sys.argv[1:] if a not in ("--style", STYLE)] or B.SONGS
     with Pool(min(10, os.cpu_count())) as pool:
         for r in pool.imap_unordered(job, [(k, s) for s in songs for k in ("grid", "show")]):
             print("done", r, flush=True)
