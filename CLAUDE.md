@@ -42,8 +42,8 @@ of every bulb, so the firmware can draw space-dependent patterns.
     `wave.h`, `sample_clock.h`; `model_data.h` is generated (`xmas-music-export`, never hand-edit). Python twin
     and exporter `src/xmas_lights/music.py`; tests `tests/test_music_3d.py` compile `tests/music_host.cpp` with
     the core and compare with the golden fixture `tests/data/music_golden.npz`. `min_spiffs.csv` partitions
-    (app ~72 % of 1.875 MB); the ~80 kB `BeatTracker` is heap-allocated at boot (`audio_reserve()`, before WiFi):
-    as a static it overflows the ESP32's .bss segment. Flags `-DMIC_SCK/WS/SD`, `-DMIC_GAIN_DB` (unset = AGC),
+    (app ~70 % of 1.875 MB; flash 80 MHz DIO; the DBN is stored as compact tempo blocks); the ~80 kB `BeatTracker` is heap-allocated at boot (`audio_reserve()`, before WiFi):
+    as a static it overflows the ESP32's .bss segment. Flags `-DMIC_SCK/WS/SD`, `-DMIC_SLOT_RIGHT`, `-DMIC_GAIN_DB` (unset = AGC),
     `-DSILENCE_DBFS` (-60), `-DMUSIC_DEBUG=1`, `-DMUSIC_FAKE_I2S_FAIL=N`. `just lights-music <port>`.
     Model CC BY-NC-SA 4.0 (non-commercial).
   - `common/` — shared by `patterns_3d`, `patterns_layered`, `patterns_1d` and `music_3d`: `alexa.h` (Alexa on/off + brightness,

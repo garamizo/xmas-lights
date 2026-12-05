@@ -98,8 +98,9 @@ the room and the tree follows the music, with no PC or phone in the loop. On eve
 lights around a random bulb; on every downbeat a colour band rises from the base (one Christmas colour
 per bar: red, green, gold, ice blue). Unsure beats burst more faintly. When the beats are unsure (speech,
 noise) or the room is quiet, the tree turns to a calm show: steady warm white that breathes a slow
-colour band with the loudness. When the music stops suddenly (1 s of quiet), the show fades out, about
-1.5 s after the stop, and returns as soon as the music does. It needs the calibrated `coordinates.h`, and answers Alexa
+colour band with the loudness. When the music stops suddenly, the stop gate holds for 1 s of quiet (so a
+short break in the song does not trigger it), then the show fades to warm white within a quarter second
+(about 1.2 s after the stop) and returns as soon as the music does. It needs the calibrated `coordinates.h`, and answers Alexa
 (on/off, brightness) with the same Sinric Pro device and `Arduino/common/credentials.h` as the other
 firmwares. It uses the `min_spiffs` partition table (1.875 MB app slots), so flashing it repartitions the
 board; flashing another firmware afterwards puts its own table back.
@@ -115,19 +116,33 @@ Microphone: an INMP441 I2S MEMS breakout. Mount it facing the room, away from th
 | WS | GPIO 25 |
 | SD | GPIO 33 |
 
+The firmware enables the ESP32's pull-down on SD, so a loose data wire reads silence (warm white).
+
 Flags (after the port, as for `just pio`):
 
 - `-DMIC_SCK=N`, `-DMIC_WS=N`, `-DMIC_SD=N`: other microphone pins (default 26, 25, 33);
   `-DLED_PIN=N` (default 13), `-DLED_BRIGHTNESS=N` (Alexa's 100 %, default 255).
+- `-DMIC_SLOT_RIGHT`: capture the right I2S slot instead of the left. Use it if, with the microphone
+  wired, the `-DMUSIC_DEBUG=1` level stays near -120 dBFS (the board's left-slot mapping is off), or if
+  the INMP441's L/R pin is tied to 3.3 V.
 - `-DMIC_GAIN_DB=N`: a fixed microphone gain in dB instead of the automatic gain (which aims at
   -20 dBFS within -20..+40 dB).
 - `-DSILENCE_DBFS=N`: below this input level (default -60) there are no beats.
 - `-DMUSIC_DEBUG=1`: once per second on serial (`pio device monitor -d Arduino/music_3d`): hop time
-  (mean/max), I2S overruns, discontinuities, level, gain, tempo, beats and downbeats, the draw loop's
-  frame rate, p99 and max frame interval, the p95 age of a beat when first shown, and free heap. The boot
-  lines (always printed) give the pins, the gain mode, the app partition and the free heap.
+  (mean/max), I2S overruns, DMA buffers missed to a late interrupt, overload sleeps (`yields`: the audio
+  task sleeps a tick when it falls behind, so core 0's watchdog is fed), discontinuities, level, gain,
+  tempo, beats and downbeats, the audio task's unused stack, the draw loop's frame rate, p99 and max frame
+  interval, the p95 age of a beat when first shown, and the free heap now and its minimum since boot
+  (read it after "Connected to SinricPro"). The boot lines (always printed) give the pins, the gain
+  mode, the largest free heap block and the beat tracker's size, the app partition and the free heap.
 - `-DMUSIC_FAKE_I2S_FAIL=N`: the first N microphone inits fail (bring-up: the tree stays warm white
   and retries every 5 s).
+
+Flash runs at 80 MHz in DIO mode (`platformio.ini`), since the tracker reads its tables from flash every
+hop. If the hop time is too high on the board (`-DMUSIC_DEBUG=1`: mean hop near 10 ms, overload sleeps
+counting up), try QIO, which only some modules support: change `board_build.flash_mode = dio` to `qio` in
+`Arduino/music_3d/platformio.ini` and flash again. If the board then does not boot, put `dio` back and
+flash again (the serial bootloader is in ROM, so a wrong flash mode never bricks the board).
 
 Beat tracking is "madmom lite": one of [madmom](https://github.com/CPJKU/madmom)'s online beat networks
 (`beats_lstm_1`, weights rounded to 8 bits) and its online DBN beat tracker, ported to C++

@@ -76,6 +76,7 @@ pio *args:
       echo "  -DCOMPASS           patterns_layered: show the eight azimuth sectors to measure FRONT_DEG"
       echo "  -DLED_GREEN=N, -DLED_RED=N  1-255, calibrate_blinker code colours (default 255)"
       echo "  -DMIC_SCK=N, -DMIC_WS=N, -DMIC_SD=N  music_3d: INMP441 microphone GPIOs (default 26, 25, 33)"
+      echo "  -DMIC_SLOT_RIGHT    music_3d: capture the right I2S slot (level stuck near -120 dBFS with the mic wired)"
       echo "  -DMIC_GAIN_DB=N     music_3d: fixed microphone gain in dB (default: automatic gain)"
       echo "  -DSILENCE_DBFS=N    music_3d: no beats below this input level (default -60)"
       echo "  -DMUSIC_DEBUG=1     music_3d: audio and draw stats on serial once per second"
