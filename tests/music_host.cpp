@@ -10,7 +10,14 @@
 //   track     in: audio, whole hops only  out: one row (frame, downbeat, period_s) per emitted beat event
 //             options: agc=0|1 gain=<dB> dc=0|1 silence=<dBFS> (TrackerConfig; conformance: agc=0 gain=0
 //             dc=0 silence=-999). Unknown keys exit with code 2 in every mode.
-//   level     in: audio, whole hops only  out: one row (level_dbfs, gain_db, gate_open, emitted) per hop
+//   level     in: audio, whole hops only  out: one row (level_dbfs, gain_db, gate_open, emitted, downbeat,
+//             period_s) per hop (downbeat and period_s are 0 unless emitted; event time = (hop + 1) * 10 ms)
+//   wave      in: n, n x (x, y, z) int8 positions, then records of 6 floats (kind, t_hi, t_lo, a, b, 0):
+//             kind 1 = beat (a = downbeat, b = period_s) -> WaveShow::on_beat; kind 2 = render (a = idle).
+//             Times are int64 microseconds split as t = t_hi * 2^24 + t_lo (both exact in float32).
+//             out: n x 3 RGB floats per render record.
+//   idle      in: rows of 5 floats (t_hi, t_lo, gate_open, beat_hi, beat_lo; beat_hi < 0 = no beat yet)
+//             -> IdleRamp::update; out: the idle value after each row.
 //   gap       in: audio, whole hops only  out: rows (frame, dbn_uniform, net_initial, vote_beats, diff_sum,
 //             discontinuities, full_resets). Options gap_at=<hop> lost=<samples> [gap_every=<hops>
 //             gap_count=<n>]: before pushing hop gap_at (and every gap_every hops, gap_count times in all)
@@ -23,6 +30,7 @@
 #include <vector>
 
 #include "beat_tracker.h"
+#include "wave.h"
 
 static std::vector<float> read_f32(const char* path) {
   FILE* f = fopen(path, "rb");
@@ -35,6 +43,8 @@ static std::vector<float> read_f32(const char* path) {
   fclose(f);
   return v;
 }
+
+static int64_t t64(float hi, float lo) { return (int64_t)hi * 16777216 + (int64_t)lo; }
 
 static void write_f32(const char* path, const std::vector<float>& v) {
   FILE* f = fopen(path, "wb");
@@ -114,6 +124,30 @@ int main(int argc, char** argv) {
       out.push_back(trk.gain_db());
       out.push_back(trk.gate_open() ? 1.f : 0.f);
       out.push_back(e ? 1.f : 0.f);
+      out.push_back(e && ev.downbeat ? 1.f : 0.f);
+      out.push_back(e ? ev.period_s : 0.f);
+    }
+  } else if (!strcmp(mode, "wave")) {
+    static music::WaveShow show;
+    const int n = (int)in[0];
+    std::vector<int8_t> pos(3 * (size_t)n);
+    for (size_t i = 0; i < pos.size(); i++) pos[i] = (int8_t)in[1 + i];
+    std::vector<float> rgb(3 * (size_t)n);
+    for (size_t i = 1 + pos.size(); i + 6 <= in.size(); i += 6) {
+      const int64_t t = t64(in[i + 1], in[i + 2]);
+      if (in[i] == 1) {
+        show.on_beat(t, in[i + 3] != 0, in[i + 4]);
+      } else {
+        show.render(t, (const int8_t(*)[3])pos.data(), n, in[i + 3], (float(*)[3])rgb.data());
+        out.insert(out.end(), rgb.begin(), rgb.end());
+      }
+    }
+  } else if (!strcmp(mode, "idle")) {
+    static music::IdleRamp ramp;
+    for (size_t i = 0; i + 5 <= in.size(); i += 5) {
+      const int64_t last = in[i + 3] < 0 ? music::IdleRamp::kNever : t64(in[i + 3], in[i + 4]);
+      ramp.update(t64(in[i], in[i + 1]), in[i + 2] != 0, last);
+      out.push_back(ramp.idle);
     }
   } else if (!strcmp(mode, "gap")) {
     static music::BeatTracker trk(cfg);

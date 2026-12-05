@@ -179,6 +179,90 @@ def downbeat_vote(feats, mag, beat_frames, tables, meter="auto") -> np.ndarray:
     return out
 
 
+# --- wave show twin (C++ `WaveShow` / `IdleRamp` in wave.h) -----------------------------------------------------
+
+XMAS_HUES = (0.0, 0.33, 0.12, 0.58)  # red, green, gold, ice blue: one per bar
+BURST_S = 0.9  # a beat burst's life [s]
+WARM = np.array([1.0, 0.62, 0.25]) * 0.6  # idle show: steady warm white
+
+
+def _hsv(h, s=0.9):
+    k = (np.array([5.0, 3.0, 1.0]) + h * 6) % 6
+    return 1 - s * np.clip(np.minimum(k, 4 - k), 0, 1)
+
+
+def burst_centre(t_ms, n):
+    """Bulb index of a beat's burst: hash of the beat's capture time in whole ms (Python ints: exact)."""
+    return ((int(t_ms) * 2654435761 & 0xFFFFFFFF) * n) >> 32
+
+
+def wave_colors(P, beat_t, beat_down, beat_period, t, idle=0.0) -> np.ndarray:
+    """numpy twin of `WaveShow::render` and the spike's `beatlab.colors(..., "wave")` (strength 1, no
+    off-beats) at time `t` [s]. `P` (n, 3) bulb positions (z up); `beat_t` [s], `beat_down` (bool) and
+    `beat_period` [s] one entry per event in time order; only events at or before `t` count. P for the
+    band is the latest event's `period_s`. Returns (n, 3) in 0..1 blended with WARM by `idle`."""
+    P = np.asarray(P, float)
+    n = len(P)
+    bt, bd, bp = (np.asarray(a) for a in (beat_t, beat_down, beat_period))
+    z = P[:, 2] / max(P[:, 2].max(), 1)
+    past = np.flatnonzero(bt <= t)
+    out = np.zeros((n, 3)) + 0.02
+    nbar = int(np.count_nonzero(bd[past]))
+    col = _hsv(XMAS_HUES[nbar % 4])
+    out += 0.05 * col
+    if len(past):
+        Pd = float(bp[past[-1]])
+        dn = past[bd[past]]
+        if len(dn):
+            a = t - bt[dn[-1]]
+            if a < 1.6 * Pd:
+                h = 0.7 * min(1.0, a / (1.1 * Pd))
+                fade = (1 - a / (1.6 * Pd)) ** 1.5
+                band = np.exp(-((z - h) / 0.09) ** 2) + 0.35 * (z < h)
+                out += (fade * band)[:, None] * col
+        for k in past[-3:]:
+            a = t - bt[k]
+            if a < BURST_S:
+                c = burst_centre(np.floor(bt[k] * 1000 + 0.5), n)
+                d = np.linalg.norm(P - P[c], axis=1)
+                r = 32 * (1 - np.exp(-a / 0.18))
+                g = np.exp(-((d - r) / 6) ** 2) * (1 - a / BURST_S) ** 2 + np.exp(-(d / 8) ** 2) * np.exp(-a / 0.08)
+                out += (1.5 * g)[:, None] * (0.6 * col + 0.4)
+    return (1 - idle) * np.clip(out, 0, 1) + idle * WARM
+
+
+class IdleRamp:
+    """Twin of C++ `IdleRamp`: `update(now_us, gate_open, last_beat_us)` once per draw frame (times in
+    integer microseconds; `last_beat_us` None before the first beat); returns `idle`."""
+
+    def __init__(self):
+        self.idle = 1.0
+        self._started = False
+
+    def update(self, now_us, gate_open, last_beat_us=None):
+        now_us = int(now_us)
+        last = None if last_beat_us is None else int(last_beat_us)
+        dt = 0.0
+        if not self._started:
+            self._started = True
+            self._closed = now_us
+            self._opened = now_us if gate_open else float("inf")
+        else:
+            dt = (now_us - self._prev) * 1e-6
+            if gate_open and not self._gate:
+                self._opened = now_us
+            if not gate_open and self._gate:
+                self._closed = now_us
+        self._gate, self._prev = bool(gate_open), now_us
+        ref = self._closed if last is None else max(self._closed, last)
+        if not gate_open and now_us - ref >= 3_000_000:
+            self.idle += dt / 1.5
+        elif last is not None and last >= self._opened:
+            self.idle -= dt / 0.3
+        self.idle = min(1.0, max(0.0, self.idle))
+        return self.idle
+
+
 # --- host build of the C++ core --------------------------------------------------------------------
 
 def build_host(out_dir) -> Path:
@@ -202,6 +286,36 @@ def run_host(exe, mode, data, cols=None, **kw) -> np.ndarray:
                        check=True)
         out = np.frombuffer(fo.read_bytes(), "<f4").copy()
     return out.reshape(-1, cols) if cols else out
+
+
+def _split_us(t_us):
+    """int64 microseconds -> (hi, lo) float32-exact pair, t = hi * 2^24 + lo (the driver's time encoding)."""
+    t_us = int(t_us)
+    return t_us >> 24, t_us & 0xFFFFFF
+
+
+def run_wave(exe, bulbs, beats, instants, idle):
+    """C++ `WaveShow` through the driver. `beats`: (t_us, downbeat, period_s) in time order; `instants`:
+    render times in microseconds; `idle`: one blend value per instant. Beats at or before an instant are
+    delivered first. Returns (len(instants), n, 3) float32."""
+    bulbs = np.asarray(bulbs)
+    recs = []
+    order = sorted([(int(t), 0, (1, t, d, p)) for t, d, p in beats] +
+                   [(int(t), 1, (2, t, i, 0.0)) for t, i in zip(instants, idle)], key=lambda r: r[:2])
+    for _, _, (kind, t, a, b) in order:
+        hi, lo = _split_us(t)
+        recs.append([kind, hi, lo, float(a), float(b), 0.0])
+    data = np.concatenate([[len(bulbs)], bulbs.astype(np.float32).ravel(), np.ravel(recs)])
+    return run_host(exe, "wave", data).reshape(len(instants), len(bulbs), 3)
+
+
+def run_idle(exe, rows):
+    """C++ `IdleRamp` through the driver. `rows`: (t_us, gate_open, last_beat_us or -1 for none) per
+    draw frame. Returns the idle value after each update."""
+    data = []
+    for t, g, b in rows:
+        data.append([*_split_us(t), float(bool(g)), *(_split_us(b) if b >= 0 else (-1, 0))])
+    return run_host(exe, "idle", np.array(data, np.float32))
 
 
 # --- madmom ---------------------------------------------------------------------------------------
@@ -457,6 +571,28 @@ def coordinates(path=COORDINATES_H) -> np.ndarray:
     return np.array(rows, int).astype(np.int8)
 
 
+def spike_wave(fx):
+    """The spike's own wave colours (`beatlab.colors(..., "wave")`, imported lazily from `spikes/music_beat`)
+    at 40 instants over the fixture's beats: downbeat flags from `downbeat_vote`, strength 1, period = the
+    tracker's last reported interval (as `bpm`), the fixture's frozen bulbs. Returns `(spike_t, spike_rgb)`."""
+    import sys
+    sys.path.insert(0, str(ROOT / "spikes" / "music_beat"))
+    try:
+        import beatlab
+    finally:
+        sys.path.pop(0)
+    tables = {k[4:]: v for k, v in fx.items() if k.startswith("tab_")}
+    fr = np.asarray(fx["beat_frames"]).astype(int)
+    feats, mag = frontend(synth_clip(int(fx["seed"])), tables)
+    down = downbeat_vote(feats, mag, fr, tables)
+    bt = fr / FPS
+    per = np.r_[0.5, np.diff(fr) / FPS]
+    ev = beatlab.Events(bt, down, np.ones(len(bt)), bt, 60.0 / per)
+    t = np.linspace(0.6, 10.8, 40)
+    P = np.asarray(fx["bulbs"], float)
+    return t, np.stack([beatlab.colors(P, ev, float(x), "wave") for x in t])
+
+
 def golden(path, spike=None, bulbs=None):
     """Write the test fixture (npz) for `synth_clip(SEED)`: madmom's 162 features per frame, the int8
     network's activations, the online DBN's reported beats as frame indices, a frozen copy of the bulb
@@ -466,7 +602,7 @@ def golden(path, spike=None, bulbs=None):
     regenerating, so a recalibrated `coordinates.h` does not re-base the fixture; None reads
     `coordinates.h` (first generation, or a deliberate re-base).
 
-    `spike`, if given, is called with the fixture dict and returns `(spike_t (40,), spike_rgb (40, 450, 3))`,
+    `spike`, if given, is called with the fixture dict (tables included, as `tab_<key>`) and returns `(spike_t (40,), spike_rgb (40, 450, 3))`,
     the spike's own wave colours at 40 instants; stored as `spike_t`/`spike_rgb`."""
     from madmom.audio.signal import Signal
     from madmom.features.beats import DBNBeatTrackingProcessor
@@ -489,7 +625,7 @@ def golden(path, spike=None, bulbs=None):
         "madmom_commit": tables["madmom_commit"],
     }
     if spike is not None:
-        st, srgb = spike(dict(fx))
+        st, srgb = spike({**fx, **{f"tab_{k}": v for k, v in tables.items()}})
         st, srgb = np.asarray(st, np.float64), np.asarray(srgb, np.float32)
         assert st.shape == (40,) and srgb.shape == (40, len(fx["bulbs"]), 3)
         fx["spike_t"], fx["spike_rgb"] = st, srgb
@@ -522,7 +658,7 @@ def main(argv=None):
         if a.golden.exists() and not a.fresh_bulbs:
             with np.load(a.golden, allow_pickle=False) as z:
                 bulbs = z["bulbs"]
-        golden(a.golden, bulbs=bulbs)
+        golden(a.golden, spike=spike_wave, bulbs=bulbs)
         src = "coordinates.h" if bulbs is None else "the existing fixture"
         print(f"wrote {a.golden} (bulbs from {src})")
     return 0

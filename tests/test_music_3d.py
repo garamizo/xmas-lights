@@ -114,9 +114,9 @@ def test_fixture_contents(fix):
 
 
 def _spike_hook():
-    """The callable `music.golden(spike=...)` needs to recompute `spike_t`/`spike_rgb`; Task 7 wires it.
-    None until then: the regenerated fixture is compared without the `spike_*` keys."""
-    return None
+    """The callable `music.golden(spike=...)` needs to recompute `spike_t`/`spike_rgb` (the spike's own
+    wave colours, imported lazily from `spikes/music_beat`)."""
+    return music.spike_wave
 
 
 def _installed_commit():
@@ -322,8 +322,8 @@ def _whole_hops(x):
 
 
 def _level(host, x, **kw):
-    """Rows (level_dbfs, gain_db, gate_open, emitted) per hop, TrackerConfig defaults unless overridden."""
-    return music.run_host(host, "level", _whole_hops(x), cols=4, **kw)
+    """Rows (level_dbfs, gain_db, gate_open, emitted) per hop (the driver adds downbeat, period_s), TrackerConfig defaults unless overridden."""
+    return music.run_host(host, "level", _whole_hops(x), cols=6, **kw)[:, :4]
 
 
 def _step_rows(host, db_step):
@@ -432,3 +432,136 @@ def test_discontinuity_storm(host):
 def test_slow_gaps_are_not_a_storm(host):
     r = _gap(host, _kick_tone(12, -20), gap_at=100, gap_every=120, gap_count=9, lost=441)
     assert r[-1, 6] == 0 and r[-1, 5] == 9  # 9 gaps, then none: never 10
+
+
+# --- Task 7: wave show, idle ramp and their twins ---------------------------------------------------------
+
+def _golden_events(fix, parsed):
+    """The fixture's beats as (t_s, downbeat, period_s) arrays, flags from the twin vote, period = the
+    last reported interval (0.5 before the second beat)."""
+    fr = np.asarray(fix["beat_frames"]).astype(int)
+    feats, mag = music.frontend(music.synth_clip(int(fix["seed"])), parsed)
+    down = music.downbeat_vote(feats, mag, fr, parsed)
+    per = np.r_[0.5, np.diff(fr) / 100.0]
+    return fr / 100.0, down, per
+
+
+def test_twin_matches_spike_wave(fix, parsed):
+    assert fix["spike_t"].shape == (40,) and fix["spike_rgb"].shape == (40, 450, 3)
+    bt, bd, bp = _golden_events(fix, parsed)
+    assert bd.any() and (~bd).any()
+    worst = 0.0
+    for t, ref in zip(fix["spike_t"], fix["spike_rgb"]):
+        got = music.wave_colors(fix["bulbs"], bt, bd, bp, t)
+        worst = max(worst, np.abs(got - ref).max())
+    assert worst < 1e-6, worst
+    assert fix["spike_rgb"].max() > 0.5  # bursts and bands are really in the reference
+
+
+def _us(t_s, off_us=0):
+    return int(round(t_s * 1e6)) + off_us
+
+
+@needs_cxx
+def test_wave_matches_twin(host, fix, parsed):
+    # Tracker events and gate from the C++ `level` output on clip ++ 4 s of zeros ++ clip[:3 s]
+    clip = music.synth_clip(int(fix["seed"]))
+    x = np.concatenate([clip, np.zeros(4 * SR, np.float32), clip[: 3 * SR]])
+    r = music.run_host(host, "level", _whole_hops(x), cols=6)
+    gate, emitted, down, period = r[:, 2] > 0, r[:, 3] > 0, r[:, 4] > 0, r[:, 5]
+    hop_us = (np.arange(len(r)) + 1) * 10000
+    ev = np.flatnonzero(emitted)
+    assert len(ev) > 20 and ev.max() * 0.01 > 16, "no events after the music returns"
+    beats = [(int(hop_us[i]), bool(down[i]), float(period[i])) for i in ev]
+    # idle ramp, stepped every hop (the draw rate), in C++ and twin
+    last = np.full(len(r), -1, np.int64)
+    k = -1
+    for i in range(len(r)):
+        if emitted[i]:
+            k = int(hop_us[i])
+        last[i] = k
+    rows = np.column_stack([hop_us, gate, last])
+    cpp_idle = music.run_idle(host, rows)
+    tw = music.IdleRamp()
+    twin_idle = np.array([tw.update(int(a), bool(g), None if b < 0 else int(b)) for a, g, b in rows])
+    assert np.abs(cpp_idle - twin_idle).max() < 1e-5
+    sel = np.linspace(0, len(r) - 1, 300).astype(int)
+    inst = hop_us[sel]
+    idle = cpp_idle[sel]
+    assert (idle > 0.99).any() and (idle < 0.01).any() and ((idle > 0.05) & (idle < 0.95)).any()
+    # fade-in 13-14.5 s and fade-out right after the music returns (16 s)
+    t_in = hop_us[sel] / 1e6
+    assert ((idle > 0.05) & (idle < 0.95) & (t_in > 13) & (t_in < 15)).any()
+    assert ((idle > 0.05) & (idle < 0.95) & (t_in > 16)).any()
+    got = music.run_wave(host, fix["bulbs"], beats, inst, idle)
+    bt = np.array([b[0] for b in beats]) / 1e6
+    ref = np.stack([music.wave_colors(fix["bulbs"], bt, np.array([b[1] for b in beats]),
+                                      np.array([b[2] for b in beats]), t / 1e6, idle=i)
+                    for t, i in zip(inst, idle)])
+    err = np.abs(got - ref).max()
+    assert got.shape == ref.shape == (300, 450, 3)
+    assert err < 1e-3, err
+    assert ref.max() > 0.5 and got.min() >= 0 and got.max() <= 1
+
+
+def _ramp_rows(off_us):
+    """Draw-rate (10 ms) updates from t = -2 s to 5.2 s: beats at -1.9, -1, -0.2 with the gate open, gate
+    closed from 0 to 4.6 s, then open again with a first beat at 4.6 s."""
+    off_us += 10_000_000  # keep every time positive (-1 means "no beat" in the driver rows)
+    beats = [-1.9, -1.0, -0.2, 4.6]
+    ts = np.arange(-200, 521) * 0.01
+    rows = []
+    for t in ts:
+        gate = t < 0 or t >= 4.6 - 1e-9
+        last = max([b for b in beats if b <= t + 1e-9], default=None)
+        rows.append((_us(t, off_us), gate, -1 if last is None else _us(last, off_us)))
+    return ts, np.array(rows, np.int64)
+
+
+@needs_cxx
+@pytest.mark.parametrize("off_us", [0, (2 ** 33) * 1000])
+def test_idle_ramp_timing(host, off_us):
+    ts, rows = _ramp_rows(off_us)
+    idle = music.run_idle(host, rows)
+    at = lambda t: idle[np.argmin(np.abs(ts - t))]  # noqa: E731
+    assert at(-1.0) < 1e-4  # a beat while the gate is open lights it within 0.3 s (from the initial 1)
+    assert at(0.0) < 1e-4 and at(2.9) < 1e-4
+    assert at(3.1) > 0.05
+    assert at(4.5) > 1 - 1e-4
+    assert at(4.6) > 0.9 and at(4.61) < 1  # the beat is at 4.6: still idle on that frame
+    assert at(4.91) < 1e-4  # first beat after reopening: dark within 0.3 s
+    tw = music.IdleRamp()
+    twin = [tw.update(int(a), bool(g), None if b < 0 else int(b)) for a, g, b in rows]
+    assert np.abs(idle - np.array(twin)).max() < 1e-5
+
+
+@needs_cxx
+def test_burst_centre_long_uptime(host, fix):
+    t_ms = 2 ** 33
+    n = 450
+    expect = music.burst_centre(t_ms, n)
+    assert 0 <= expect < n
+    assert expect == (((t_ms * 2654435761) & 0xFFFFFFFF) * n) >> 32
+    got = music.run_wave(host, fix["bulbs"], [(t_ms * 1000, False, 0.5)], [t_ms * 1000], [0.0])[0]
+    assert int(np.argmax(got.sum(axis=1))) == expect
+    twin = music.wave_colors(fix["bulbs"], np.array([t_ms / 1000.0]), np.array([False]), np.array([0.5]),
+                             t_ms / 1000.0)
+    assert int(np.argmax(twin.sum(axis=1))) == expect
+    assert np.abs(got - twin).max() < 1e-3
+
+
+@needs_cxx
+def test_band_uses_event_period(host, fix):
+    bulbs = fix["bulbs"]
+    t0 = 8_000_000
+    now = t0 + 550_000  # 1.1 x 0.5 s: the front has reached its top (0.7); with P = 8 s it would be at 0.04
+    got = music.run_wave(host, bulbs, [(t0, True, 0.5)], [now], [0.0])[0]
+    twin = music.wave_colors(bulbs, np.array([8.0]), np.array([True]), np.array([0.5]), now / 1e6)
+    assert np.abs(got - twin).max() < 1e-3
+    z = bulbs[:, 2] / bulbs[:, 2].max()
+    centre = bulbs[music.burst_centre(round(t0 / 1000), len(bulbs))].astype(float)
+    far = np.linalg.norm(bulbs - centre, axis=1) > 45  # off the burst's shell
+    s = got.sum(axis=1)
+    top = s[far & (z > 0.67) & (z < 0.73)].mean()
+    mid = s[far & (z > 0.45) & (z < 0.6)].mean()
+    assert top - mid > 0.05, (top, mid)
