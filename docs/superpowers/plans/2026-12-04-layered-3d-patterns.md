@@ -151,7 +151,6 @@ def test_playlist_across_wrap_with_jitter(exe):
     t = np.array([ms for _, ms in ev], dtype=np.uint64)
     gaps = np.diff(t.astype(np.int64)) % 2**32
     assert len(ev) >= 4 and ((gaps >= 30_000) & (gaps <= 30_000 + 80)).all()
-```
 
 def test_star_continuous_across_wrap(exe):
     f, _ = render(exe, "star", seconds=4, fps=50, start_ms=2**32 - 2000)
