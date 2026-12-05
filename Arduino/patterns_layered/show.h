@@ -1,0 +1,84 @@
+// Playlist engine: shuffled rounds, 30 s runs, 1.5 s crossfades. No Arduino/ESP32 API: compiles on the host too.
+// All elapsed times use unsigned 32-bit subtraction (now - t0), so millis() wrap is harmless.
+#pragma once
+#include <stdint.h>
+#include <FastLED.h>
+#include "geometry.h"
+
+struct Pattern {
+  const char *name;
+  virtual void start() = 0;                         // called once per run
+  virtual void draw(uint32_t ms, CRGB *out) = 0;    // ms since this run's start; out cleared to black by the caller
+};
+
+constexpr uint32_t RUN_MS = 30000, FADE_MS = 1500;
+
+class Show {
+ public:
+  Show(Pattern *const *patterns, uint8_t n) : pats_(patterns), n_(n > 16 ? 16 : n) {}
+
+  // Overlay only: out is cleared inside.
+  void frame(uint32_t now, CRGB *out) {
+    if (!begun_) {
+      begun_ = true;
+      shuffle_();
+      cur_ = order_[0];
+      pos_ = 0;
+      pats_[cur_]->start();
+      t_cur_ = now;
+    }
+    if (inc_ < 0 && now - t_cur_ >= RUN_MS) {
+      if (n_ == 1) {
+        pats_[cur_]->start();
+        t_cur_ = now;
+      } else {
+        if (++pos_ >= n_) {
+          shuffle_();
+          pos_ = 0;
+          if (order_[0] == cur_) { uint8_t t = order_[0]; order_[0] = order_[1]; order_[1] = t; }
+        }
+        inc_ = order_[pos_];
+        pats_[inc_]->start();
+        t_in_ = now;
+      }
+    }
+    static CRGB a[NUM_LEDS], b[NUM_LEDS];
+    fill_solid(a, NUM_LEDS, CRGB::Black);
+    if (inc_ < 0) {
+      pats_[cur_]->draw(now - t_cur_, a);
+      for (int i = 0; i < NUM_LEDS; i++) out[i] = a[i];
+      return;
+    }
+    if (now - t_in_ >= FADE_MS) {  // promote: state survives, no restart
+      cur_ = inc_; inc_ = -1; t_cur_ = t_in_;
+      pats_[cur_]->draw(now - t_cur_, a);
+      for (int i = 0; i < NUM_LEDS; i++) out[i] = a[i];
+      return;
+    }
+    fill_solid(b, NUM_LEDS, CRGB::Black);
+    const uint32_t w32 = (now - t_in_) * 255u / FADE_MS;
+    const fract8 w = w32 > 255 ? 255 : (fract8)w32;
+    pats_[cur_]->draw(now - t_cur_, a);
+    pats_[inc_]->draw(now - t_in_, b);
+    for (int i = 0; i < NUM_LEDS; i++) out[i] = blend(a[i], b[i], w);
+  }
+
+  const Pattern *current() const { return begun_ ? pats_[cur_] : nullptr; }
+  const Pattern *incoming() const { return inc_ >= 0 ? pats_[inc_] : nullptr; }
+
+ private:
+  void shuffle_() {
+    for (uint8_t i = 0; i < n_; i++) order_[i] = i;
+    for (uint8_t k = n_; k > 1; k--) {  // Fisher-Yates
+      uint8_t j = random8(k);
+      uint8_t t = order_[k - 1]; order_[k - 1] = order_[j]; order_[j] = t;
+    }
+  }
+  Pattern *const *pats_;
+  uint8_t n_;
+  uint8_t order_[16];
+  uint8_t pos_ = 0;
+  int8_t cur_ = 0, inc_ = -1;
+  bool begun_ = false;
+  uint32_t t_cur_ = 0, t_in_ = 0;
+};
