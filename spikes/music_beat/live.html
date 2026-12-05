@@ -28,6 +28,7 @@ small{color:#888;max-width:720px;text-align:center;padding:4px 10px 14px}
 <div id="conf">
   <span>beat contrast</span><div class="b"><div class="f" id="cf"></div><div class="th" id="ct"></div></div><span id="cv">-</span>
   <span>beat regularity</span><div class="b"><div class="f" id="pf"></div><div class="th" id="pt"></div></div><span id="pv">-</span>
+  <span>beat strength</span><div class="b"><div class="f" id="sf"></div></div><span id="sv">-</span>
   <span>mode</span><span id="hold" style="color:#888"></span><span id="mode">-</span>
 </div>
 <canvas id="c" width="600" height="800"></canvas>
@@ -41,7 +42,8 @@ madmom's online beat tracker + the causal downbeat vote); the tree draws the fir
 the bar's colour rises on each downbeat, a burst at a random bulb on every beat. Calm pattern (warm white, a slow
 colour band drifting up, breathing with the loudness) after 3 s of quiet or while the beats are unsure: conf =
 beat contrast / regularity (meter under the level bar; white tick = threshold): calm after 8 beats in a row with
-both below their ticks, or 4 s without a beat; back to the show after 2 sure beats.
+both below their ticks, or 4 s without a beat; back to the show after 2 sure beats. Beat strength (from the two)
+scales each burst and band, so unsure beats are drawn faint before the tree goes calm.
 Strip: fired beats (white; red = downbeat), yellow line = now. Meter: input level (green = above the -60 dBFS gate).</small>
 <script>
 const $ = id => document.getElementById(id)
@@ -50,9 +52,9 @@ let P, N, zn
 const hsv = (h, s = 1, v = 1) => [5, 3, 1].map(n => { const k = ((n + h * 6) % 6 + 6) % 6; return v * (1 - s * Math.max(0, Math.min(1, Math.min(k, 4 - k)))) })
 
 // beat events in AudioContext seconds: t, down, period; bars = downbeats so far
-const ev = { t: [], down: [], period: [], bars: [], lastDown: -1 }
-function addEvent(t, down, period) {
-  ev.t.push(t); ev.down.push(down); ev.period.push(period)
+const ev = { t: [], down: [], period: [], s: [], bars: [], lastDown: -1 }
+function addEvent(t, down, period, s) {
+  ev.t.push(t); ev.down.push(down); ev.period.push(period); ev.s.push(s)
   ev.bars.push((ev.bars.length ? ev.bars[ev.bars.length - 1] : 0) + (down ? 1 : 0))
   if (down) ev.lastDown = ev.t.length - 1
 }
@@ -88,7 +90,8 @@ function colors(t) {  // the wave show (beatlab.colors "wave", spec "Light show:
   const Pd = np ? ev.period[np - 1] : 0.5
   let ld = -1; for (let k = np - 1; k >= 0; k--) if (ev.down[k]) { ld = k; break }
   const aw = ld >= 0 ? t - ev.t[ld] : 1e9
-  const h = 0.7 * Math.min(1, aw / (1.1 * Pd)), fade = aw < 1.6 * Pd ? Math.pow(1 - aw / (1.6 * Pd), 1.5) : 0
+  // unsure beats are drawn fainter: the band and the bursts scale with the beat's strength (0..1)
+  const h = 0.7 * Math.min(1, aw / (1.1 * Pd)), fade = aw < 1.6 * Pd ? (0.15 + 0.85 * ev.s[ld]) * Math.pow(1 - aw / (1.6 * Pd), 1.5) : 0
   for (let i = 0; i < N; i++) {
     add(i, 0.05, col)
     if (fade > 0) add(i, fade * (Math.exp(-(((zn[i] - h) / 0.09) ** 2)) + (zn[i] < h ? 0.35 : 0)), col)
@@ -97,7 +100,8 @@ function colors(t) {  // the wave show (beatlab.colors "wave", spec "Light show:
     const a = t - ev.t[k]
     if (a >= 0.9) continue
     const c = P[Math.floor((Math.round(ev.t[k] * 1000) * 2654435761) % 4294967296 / 4294967296 * N)]
-    const r = 32 * (1 - Math.exp(-a / 0.18)), fade2 = (1 - a / 0.9) ** 2, core = Math.exp(-a / 0.08)
+    const sk = ev.s[k], r = 32 * (1 - Math.exp(-a / 0.18)) * (0.6 + 0.4 * sk), fade2 = (0.12 + 0.88 * sk) * (1 - a / 0.9) ** 2,
+      core = (0.12 + 0.88 * sk) * Math.exp(-a / 0.08)
     for (let i = 0; i < N; i++) {
       const d = Math.hypot(P[i][0] - c[0], P[i][1] - c[1], P[i][2] - c[2])
       add(i, 1.5 * (Math.exp(-(((d - r) / 6) ** 2)) * fade2 + Math.exp(-((d / 8) ** 2)) * core), tint)
@@ -185,6 +189,8 @@ function confMeter() {
   }
   bar('cf', 'ct', info.contrast, cmin); bar('pf', 'pt', info.periodicity, pmin)
   $('cv').textContent = info.contrast.toFixed(2); $('pv').textContent = info.periodicity.toFixed(2)
+  $('sf').style.width = info.strength * 100 + '%'; $('sf').style.background = `hsl(${40 + 100 * info.strength},60%,45%)`
+  $('sv').textContent = info.strength.toFixed(2)
   const m = $('mode'), quiet = !info.gate
   m.textContent = quiet ? 'QUIET' : info.calm ? 'CALM' : 'BEATS'
   m.style.background = quiet ? '#333' : info.calm ? '#6a5320' : '#1f6a3a'
@@ -251,7 +257,7 @@ async function send() {
     info = await r.json(); rtt = performance.now() - ts
     const now = ac.currentTime
     setGate(info.gate, now)
-    for (const e of info.events) addEvent(t0 + e.t, e.down, e.period)
+    for (const e of info.events) addEvent(t0 + e.t, e.down, e.period, e.s)
     for (const a of info.acts) { hops++; acts.push([t0 + hops * 441 / 44100, a]) }
     while (acts.length > 700) acts.shift()
   } catch (err) { $('stats').textContent = 'server error: ' + err }

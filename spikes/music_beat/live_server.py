@@ -123,6 +123,7 @@ class Session:
         self.contrast = self.periodicity = 0.0  # EMAs over beats (alpha 0.25)
         self.conf_beats = 0         # consecutive confident beats (leaving calm needs 2)
         self.low_beats = 0          # consecutive unsure beats (going calm needs CALM_AFTER)
+        self.strength = 0.0         # beat strength 0..1 from the confidence: scales the bursts and the band
         self.calm = True            # low beat confidence: the page shows the calm pattern
         self.down = Downbeat()
         self.lock = threading.Lock()
@@ -175,7 +176,7 @@ class Session:
             self.prev_beat_s = t_beat
             self.nbeats += 1
             if self.gate:  # silence gate: only suppresses emitting the event
-                out = dict(t=(f + 1) * HOP / SR, down=bool(down), period=round(period, 4))
+                out = dict(t=(f + 1) * HOP / SR, down=bool(down), period=round(period, 4), s=round(self.strength, 2))
         self.down.add_chroma(ch)
         if self.prev_beat_s is not None and f / 100 - self.prev_beat_s > BEATS_STOP_S:  # beats stopped
             self.calm, self.conf_beats = True, 0
@@ -202,6 +203,8 @@ class Session:
             r = float(w[lag:] @ w[:-lag] / (np.sqrt((w[lag:] ** 2).sum() * (w[:-lag] ** 2).sum()) + 1e-9))
         self.contrast = 0.75 * self.contrast + 0.25 * (pk - mid)
         self.periodicity = 0.75 * self.periodicity + 0.25 * r
+        # strength: 0 well below the thresholds, ~0.6 at them, 1 for clear beats (contrast 0.45 or regularity 0.6)
+        self.strength = float(np.clip(max((self.contrast - 0.10) / 0.35, (self.periodicity - 0.10) / 0.50), 0, 1))
         low = self.contrast < CONTRAST_MIN and self.periodicity < PERIODICITY_MIN
         self.conf_beats = 0 if low else self.conf_beats + 1
         self.low_beats = self.low_beats + 1 if low else 0
@@ -289,7 +292,7 @@ class Handler(BaseHTTPRequestHandler):
                                             gate=s.gate, acts=s.acts, proc_ms=round(ms, 1), meter=s.down.meter,
                                             peak=round(20 * math.log10(max(peak, 1e-9)), 1), calm=s.calm,
                                             contrast=round(s.contrast, 2), periodicity=round(s.periodicity, 2),
-                                            low_beats=s.low_beats, conf_beats=s.conf_beats,
+                                            low_beats=s.low_beats, strength=round(s.strength, 2), conf_beats=s.conf_beats,
                                             th=[CONTRAST_MIN, PERIODICITY_MIN, CALM_AFTER, CALM_LEAVE]))
         self._send(404, {"error": "not found"})
 
