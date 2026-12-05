@@ -45,8 +45,8 @@ madmom's online beat tracker + the causal downbeat vote); the tree draws the fir
 the bar's colour rises on each downbeat, a burst at a random bulb on every beat. Calm pattern (warm white, a slow
 colour band drifting up, breathing with the loudness) after 3 s of quiet or while the beats are unsure: conf =
 beat contrast / regularity (meter under the level bar; white tick = threshold): calm after 8 beats in a row with
-both below their ticks, or 4 s without a beat; back to the show after 2 sure beats. Stop gate: when the sound suddenly drops 18 dB below its recent peak (a break, or the song ends) the show fades
-out in 0.25 s and comes straight back with the sound; stopped for over 2 s counts as the end (calm). Contrast is
+both below their ticks, or 4 s without a beat; back to the show after 2 sure beats. Stop gate: when the sound stays 18 dB below its recent peak for 1 s (the song stopped; shorter breaks do not count)
+the show fades out in 0.25 s and comes straight back with the sound; stopped for over 2 s counts as the end (calm). Contrast is
 scored 30 ms after each beat (the beat probability often peaks just after the fired beat). Beat strength (from the two)
 scales each burst and band, so unsure beats are drawn faint before the tree goes calm.
 Strip: fired beats (white; red = downbeat), yellow line = now. Meter: input level (green = above the -60 dBFS gate).</details>
@@ -201,7 +201,7 @@ function confMeter() {
   const m = $('mode'), quiet = !info.gate
   m.textContent = quiet ? 'QUIET' : info.stopped ? 'STOPPED' : info.calm ? 'CALM' : 'BEATS'
   m.style.background = quiet ? '#333' : info.stopped ? '#5a2a4a' : info.calm ? '#6a5320' : '#1f6a3a'
-  $('hold').textContent = quiet ? 'below -60 dBFS' : info.stopped ? (info.ended ? 'music ended: calm until sure beats' : 'sound dropped 18 dB: show paused') :
+  $('hold').textContent = quiet ? 'below -60 dBFS' : info.stopped ? (info.ended ? 'music ended: calm until sure beats' : 'sound down 18 dB for 1 s: show paused') :
     info.calm ? (sure ? `sure beats ${info.conf_beats}/${leave} to show beats` : 'unsure beats') :
       (sure ? 'sure beats' : `unsure beats ${info.low_beats}/${after} before calm`)
 }

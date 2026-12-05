@@ -244,9 +244,9 @@ CONTRAST_MIN, PERIODICITY_MIN = 0.30, 0.35
 CALM_AFTER, CALM_LEAVE = 8, 2      # unsure beats in a row to go calm; sure beats in a row to leave it
 BEATS_STOP_S = 4.0                 # no beat for this long: calm
 # sudden-stop gate (see _hop): 100 ms level STOP_DROP_DB below its peak hold (decaying STOP_DECAY_DB/s) for more
-# than STOP_HOLD hops; released when within STOP_RELEASE_DB of it (the hold is frozen during the stop); longer
+# than STOP_HOLD hops (1 s: breaks in a song do not count); released when within STOP_RELEASE_DB of it (the hold is frozen during the stop); longer
 # than STOP_END_S = the music ended: calm, and the hold decays again
-STOP_DROP_DB, STOP_RELEASE_DB, STOP_DECAY_DB, STOP_HOLD, STOP_END_S = 18.0, 6.0, 3.0, 10, 2.0
+STOP_DROP_DB, STOP_RELEASE_DB, STOP_DECAY_DB, STOP_HOLD, STOP_END_S = 18.0, 6.0, 3.0, 100, 2.0
 PERIODICITY_FRAMES = 500           # autocorrelation window (5 s)
 LOOK_AHEAD = 3                     # contrast window +-30 ms around the fired beat; scored 30 ms after it
 
