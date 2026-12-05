@@ -63,7 +63,7 @@ def render(exe: Path, layer: str, *, pattern: str | None = None, seconds: float,
             args.append("--jitter")
         stdout = run(exe, *args)
         raw = np.fromfile(out, dtype=np.uint8)
-    events = [(p[1], int(p[2])) for p in (ln.split() for ln in stdout.splitlines()) if p[0] == "start"]
+    events = [(p[1], int(p[2])) for p in (ln.split() for ln in stdout.splitlines()) if p and p[0] == "start"]
     return raw.reshape(-1, _coordinates().shape[0], 3), events
 
 

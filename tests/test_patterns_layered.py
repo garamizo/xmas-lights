@@ -19,8 +19,53 @@ def test_show_selftest(exe):
     assert run(exe, "selftest").strip().endswith("selftest ok")
 
 
-def test_list(exe):
-    assert list_patterns(exe) == ["solid"]
+PATTERN_NAMES = ["stripes", "windmill", "fireworks"]
+
+
+def test_listed_patterns_match(exe):
+    assert list_patterns(exe) == PATTERN_NAMES
+
+
+@pytest.mark.parametrize("name", PATTERN_NAMES)
+def test_pattern_overlay_lights_and_moves(exe, name):
+    f, _ = render(exe, "overlay", pattern=name, seconds=30)
+    assert f.max() > 0 and (np.diff(f.astype(int), axis=0) != 0).any()
+
+
+@pytest.mark.parametrize("name", PATTERN_NAMES)
+def test_pattern_power(exe, name):   # 31.5 s: the outgoing pattern keeps drawing through the fade
+    o = output(render(exe, "composite", pattern=name, seconds=31.5)[0])
+    assert o.mean() <= 0.30 and o.max() <= 0.40
+
+
+def test_flat_patterns_follow_front(exe):   # windmill: rotating FRONT by 90 degrees changes the picture
+    a = render(exe, "overlay", pattern="windmill", seconds=1, front_deg=0)[0]
+    b = render(exe, "overlay", pattern="windmill", seconds=1, front_deg=90)[0]
+    assert (a != b).any()
+
+
+@pytest.mark.parametrize("fps", [10, 0.25])   # 0.25 fps: one 4 s step crosses several scheduled spawns
+def test_particles_speed_independent_of_frame_rate(exe, fps, name="fireworks"):
+    k = int(40 / fps)
+    coarse = render(exe, "overlay", pattern=name, seconds=20, fps=fps)[0].astype(int)
+    fine = render(exe, "overlay", pattern=name, seconds=20, fps=40)[0][::k].astype(int)
+    n = min(len(coarse), len(fine))
+    assert np.abs(coarse[:n] - fine[:n]).mean() <= 2   # same seed, same timestamps -> same picture
+
+
+def test_blank_stdout_line_ignored(exe, monkeypatch):
+    import xmas_lights.firmware_host as fh
+    real = fh.run
+    monkeypatch.setattr(fh, "run", lambda *a: "\n" + real(*a))
+    assert len(fh.render(exe, "overlay", seconds=0.1)[1]) == 1  # the one start event, despite the blank line
+
+
+@pytest.mark.parametrize("bad", ["nan", "inf"])
+def test_render_rejects_non_finite(exe, bad, tmp_path):
+    with pytest.raises(RuntimeError):
+        run(exe, "render", "--layer", "overlay", "--seconds", bad, "--out", str(tmp_path / "x"))
+    with pytest.raises(RuntimeError):
+        run(exe, "render", "--layer", "overlay", "--seconds", "1", "--fps", bad, "--out", str(tmp_path / "x"))
 
 
 def test_star_alone(exe):

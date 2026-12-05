@@ -2,6 +2,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
+#include <cmath>
 #include <random>
 #include <string>
 #include <vector>
@@ -149,7 +150,7 @@ static int render(int argc, char **argv) {
   if (strcmp(layer, "composite") && strcmp(layer, "overlay") && strcmp(layer, "star") && strcmp(layer, "compass")) {
     fprintf(stderr, "render: unknown layer %s\n", layer); return 2;
   }
-  if (!(fps > 0) || !(seconds >= 0)) { fprintf(stderr, "render: bad --seconds/--fps\n"); return 2; }
+  if (!std::isfinite(fps) || !std::isfinite(seconds) || !(fps > 0) || !(seconds >= 0)) { fprintf(stderr, "render: bad --seconds/--fps\n"); return 2; }
 
   random16_set_seed((uint16_t)seed);
   geometry_init(front);
@@ -193,14 +194,7 @@ static int render(int argc, char **argv) {
       compose(show, now, a);
     } else {
       if (alone) alone->draw(now - alone_t0, a); else show.frame(now, a);
-      if (!strcmp(layer, "composite")) {  // glow + the single pattern + star
-        fill_solid(b, NUM_LEDS, GLOW);
-        for (int i = 0; i < NUM_LEDS; i++) b[i] += a[i];
-        fill_solid(a, NUM_LEDS, CRGB::Black);
-        draw_star(now, a);
-        for (int i = 0; i < NUM_LEDS; i++) b[i] += a[i];
-        res = b;
-      }
+      if (!strcmp(layer, "composite")) { compose_over(now, a, b); res = b; }
     }
     for (int i = 0; i < NUM_LEDS; i++) { row[3 * i] = res[i].r; row[3 * i + 1] = res[i].g; row[3 * i + 2] = res[i].b; }
     fwrite(row, 1, sizeof row, fo);

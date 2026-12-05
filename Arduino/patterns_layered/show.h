@@ -108,13 +108,18 @@ static void draw_compass(CRGB *out) {
   }
 }
 
-// glow, then the playlist overlay, then the star, with saturating adds.
-static void compose(Show &show, uint32_t now, CRGB *leds) {
-  static CRGB overlay[NUM_LEDS], star[NUM_LEDS];
+// glow, then an overlay, then the star, with saturating adds. The one compositing path (firmware and host tests).
+static void compose_over(uint32_t now, const CRGB *overlay, CRGB *leds) {
+  static CRGB star[NUM_LEDS];
   fill_solid(leds, NUM_LEDS, GLOW);
-  show.frame(now, overlay);
   for (int i = 0; i < NUM_LEDS; i++) leds[i] += overlay[i];
   fill_solid(star, NUM_LEDS, CRGB::Black);
   draw_star(now, star);
   for (int i = 0; i < NUM_LEDS; i++) leds[i] += star[i];
+}
+
+static void compose(Show &show, uint32_t now, CRGB *leds) {
+  static CRGB overlay[NUM_LEDS];
+  show.frame(now, overlay);
+  compose_over(now, overlay, leds);
 }
