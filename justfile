@@ -67,13 +67,19 @@ pio *args:
       if (( ${#ports[@]} )); then printf '  %s\n' "${ports[@]}"; else echo "  none found (board plugged in?)"; fi
       echo "sketches:"
       for f in Arduino/*/platformio.ini; do f=${f%/platformio.ini}; echo "  ${f#Arduino/}"; done
-      echo "  (patterns_3d, patterns_layered and patterns_1d need Arduino/common/credentials.h)"
+      echo "  (patterns_3d, patterns_layered, patterns_1d and music_3d need Arduino/common/credentials.h)"
       echo "flags:"
       echo "  -DLED_PIN=N         data GPIO (default 13)"
       echo "  -DLED_COUNT=N       bulb count (default 450); calibrate_blinker: 1-512, must match coordinates.h"
-      echo "  -DLED_BRIGHTNESS=N  1-255, calibrate_blinker and strip_test (default 255), patterns_1d (default 128)"
+      echo "  -DLED_BRIGHTNESS=N  1-255, calibrate_blinker, strip_test and music_3d (default 255), patterns_1d (default 128)"
       echo "  -DFRONT_DEG=N       patterns_layered: front, degrees CCW seen from above from bulb 0's side (default 0)"
       echo "  -DLED_GREEN=N, -DLED_RED=N  1-255, calibrate_blinker code colours (default 255)"
+      echo "  -DMIC_SCK=N, -DMIC_WS=N, -DMIC_SD=N  music_3d: INMP441 microphone GPIOs (default 26, 25, 33)"
+      echo "  -DMIC_SLOT_RIGHT    music_3d: capture the right I2S slot (level stuck near -120 dBFS with the mic wired)"
+      echo "  -DMIC_GAIN_DB=N     music_3d: fixed microphone gain in dB (default: automatic gain)"
+      echo "  -DSILENCE_DBFS=N    music_3d: no beats below this input level (default -60)"
+      echo "  -DMUSIC_DEBUG=1     music_3d: audio and draw stats on serial once per second"
+      echo "  -DMUSIC_FAKE_I2S_FAIL=N  music_3d: the first N microphone inits fail (bring-up test)"
     }
     if [[ $# -eq 0 ]]; then usage; exit 0; fi
     port="$1"; sketch="${2-}"; shift; shift || true
@@ -99,6 +105,44 @@ lights-layered *args:
     if [[ $# -eq 0 ]]; then exec {{just_executable()}} pio; fi
     port="$1"; shift
     exec {{just_executable()}} pio "$port" patterns_layered "$@"
+
+# Flash the music-reactive show (INMP441 microphone, beat tracker, wave show), with Alexa: `just lights-music <port> [-D flags]`
+lights-music *args:
+    #!/usr/bin/env bash
+    if [[ $# -eq 0 ]]; then exec {{just_executable()}} pio; fi
+    port="$1"; shift
+    exec {{just_executable()}} pio "$port" music_3d "$@"
+
+# Live portal: a phone or laptop mic drives the simulated tree in the browser (the music_3d show, run in Python).
+# `just live-portal up [port]` starts it in the background (https on the tailnet, browsers open the mic only on https), `down` stops it. Needs madmom (README).
+live-portal action="up" port="8767":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    d=spikes/music_beat; run=$d/.portal; mkdir -p "$run"
+    alive() { [[ -s $run/pid ]] && kill -0 "$(cat $run/pid)" 2>/dev/null; }
+    host=$(tailscale status --json | .env/bin/python -c 'import json,sys; print(json.load(sys.stdin)["Self"]["DNSName"].rstrip("."))')
+    case "{{action}}" in
+      up)
+        if alive; then echo "already up (pid $(cat $run/pid)): https://$host:$(cat $run/port)/"; exit 0; fi
+        mkdir -p "$d/certs"
+        [[ -s "$d/certs/cert.pem" ]] && openssl x509 -checkend 86400 -noout -in "$d/certs/cert.pem" >/dev/null \
+          || tailscale cert --cert-file "$d/certs/cert.pem" --key-file "$d/certs/key.pem" "$host"
+        (cd "$d"; setsid nohup ../../.env/bin/python -u live_server.py --cert certs/cert.pem --key certs/key.pem \
+          --host "$(tailscale ip -4)" --port {{port}} > .portal/log 2>&1 < /dev/null & echo $! > .portal/pid)
+        echo {{port}} > "$run/port"
+        for _ in $(seq 60); do
+          grep -q "serving on" "$run/log" && { echo "up (pid $(cat $run/pid)): https://$host:{{port}}/"; exit 0; }
+          alive || { echo "failed to start:" >&2; cat "$run/log" >&2; exit 1; }
+          sleep 0.5
+        done
+        echo "not answering after 30 s; log: $run/log" >&2; exit 1 ;;
+      down)
+        if ! alive; then echo "not running"; rm -f "$run/pid"; exit 0; fi
+        pid=$(cat "$run/pid"); kill "$pid"
+        for _ in $(seq 20); do kill -0 "$pid" 2>/dev/null || { rm -f "$run/pid"; echo "down"; exit 0; }; sleep 0.25; done
+        kill -9 "$pid"; rm -f "$run/pid"; echo "down (killed)" ;;
+      *) echo "usage: just live-portal [up|down] [port]" >&2; exit 2 ;;
+    esac
 
 # Render a pattern or the whole playlist (default, 40 s) on the PC into build/preview_<name>.mp4: `just preview [pattern|playlist] [seconds] [--out P] [--fps N] [--front-deg D] [--orbit]`
 preview *args:

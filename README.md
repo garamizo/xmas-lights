@@ -42,6 +42,8 @@ it (or absolute).
    one pattern for 10 s; `just preview playlist 400`: the whole show). The front of the tree (where the
    flat patterns face) is the side where bulb 0 is (the calibration puts it on +x), turned by
    `FRONT_DEG` degrees (a constant in `patterns_layered.ino`, default 0, or `-DFRONT_DEG=N`).
+   `just lights-music /dev/ttyUSB0` flashes the music show instead (needs a microphone; see "Music show"
+   below).
 
 The board's serial port is always the first argument of `just pio` and `just flash`; there is no
 default. Find it with `ls /dev/ttyUSB* /dev/ttyACM*` or `pio device list` (often `/dev/ttyUSB0`).
@@ -90,6 +92,90 @@ brightness defaults to 128 because candy cane lights half the bulbs full white. 
 Alexa (on/off, brightness; Alexa's 100 % is `LED_BRIGHTNESS`) with the same Sinric Pro device and
 `Arduino/common/credentials.h` as the production firmware (steps 4–5 above), so that file
 must exist to build it. Without WiFi or internet the patterns still run.
+
+### Music show
+
+`just lights-music /dev/ttyUSB0` flashes `Arduino/music_3d`: an I2S microphone on the ESP32 listens to
+the room and the tree follows the music, with no PC or phone in the loop. On every beat a small burst
+lights around a random bulb; on every downbeat a colour band rises from the base (one Christmas colour
+per bar: red, green, gold, ice blue). Unsure beats burst more faintly. When the beats are unsure (speech,
+noise) or the room is quiet, the tree turns to a calm show: steady warm white that breathes a slow
+colour band with the loudness. When the music stops suddenly, the stop gate holds for 1 s of quiet (so a
+short break in the song does not trigger it), then the show fades to warm white within a quarter second
+(about 1.2 s after the stop) and returns as soon as the music does. It needs the calibrated `coordinates.h`, and answers Alexa
+(on/off, brightness) with the same Sinric Pro device and `Arduino/common/credentials.h` as the other
+firmwares. It uses the `min_spiffs` partition table (1.875 MB app slots), so flashing it repartitions the
+board; flashing another firmware afterwards puts its own table back.
+
+Microphone: an INMP441 I2S MEMS breakout. Mount it facing the room, away from the LED power supply.
+
+| INMP441 | ESP32 |
+| ------- | ----- |
+| VDD | 3.3 V |
+| GND | GND |
+| L/R | GND (left channel) |
+| SCK | GPIO 26 |
+| WS | GPIO 25 |
+| SD | GPIO 33 |
+
+The firmware enables the ESP32's pull-down on SD, so a loose data wire reads silence (warm white).
+
+Flags (after the port, as for `just pio`):
+
+- `-DMIC_SCK=N`, `-DMIC_WS=N`, `-DMIC_SD=N`: other microphone pins (default 26, 25, 33);
+  `-DLED_PIN=N` (default 13), `-DLED_BRIGHTNESS=N` (Alexa's 100 %, default 255).
+- `-DMIC_SLOT_RIGHT`: capture the right I2S slot instead of the left. Use it if, with the microphone
+  wired, the `-DMUSIC_DEBUG=1` level stays near -120 dBFS (the board's left-slot mapping is off), or if
+  the INMP441's L/R pin is tied to 3.3 V.
+- `-DMIC_GAIN_DB=N`: a fixed microphone gain in dB instead of the automatic gain (which aims at
+  -20 dBFS within -20..+40 dB).
+- `-DSILENCE_DBFS=N`: below this input level (default -60) there are no beats.
+- `-DMUSIC_DEBUG=1`: once per second on serial (`pio device monitor -d Arduino/music_3d`): hop time
+  (mean/max), I2S overruns, DMA buffers missed to a late interrupt, overload sleeps (`yields`: the audio
+  task sleeps a tick when it falls behind, so core 0's watchdog is fed), discontinuities, level, gain,
+  tempo, beats and downbeats, the audio task's unused stack, the draw loop's frame rate, p99 and max frame
+  interval, the p95 age of a beat when first shown, and the free heap now and its minimum since boot
+  (read it after "Connected to SinricPro"). The boot lines (always printed) give the pins, the gain
+  mode, the largest free heap block and the beat tracker's size, the app partition and the free heap.
+- `-DMUSIC_FAKE_I2S_FAIL=N`: the first N microphone inits fail (bring-up: the tree stays warm white
+  and retries every 5 s).
+
+Flash runs at 80 MHz in DIO mode (`platformio.ini`), since the tracker reads its tables from flash every
+hop. If the hop time is too high on the board (`-DMUSIC_DEBUG=1`: mean hop near 10 ms, overload sleeps
+counting up), try QIO, which only some modules support: change `board_build.flash_mode = dio` to `qio` in
+`Arduino/music_3d/platformio.ini` and flash again. If the board then does not boot, put `dio` back and
+flash again (the serial bootloader is in ROM, so a wrong flash mode never bricks the board).
+
+**Live portal** (no board needed): `just live-portal up` (and `just live-portal down` to stop it; an optional port follows, default 8767) serves a page on the tailnet where a phone's or
+laptop's microphone drives a simulated tree in the browser. It runs the same pipeline and show in Python
+(`spikes/music_beat/live_server.py` and `live.html`; the C++ is tested against it) and shows the beat
+confidence (contrast, regularity, strength) and the mode (beats, calm, quiet, stopped), so you can try
+music, speech and silence before flashing. It needs madmom (install below) and a `tailscale cert` for
+https, which the recipe fetches into the gitignored `spikes/music_beat/certs/` (on some machines
+`tailscale cert` needs `sudo` or `sudo tailscale set --operator=$USER` once). Open the printed
+`https://<machine>.ts.net:8767/` URL and allow the microphone.
+
+Beat tracking is "madmom lite": one of [madmom](https://github.com/CPJKU/madmom)'s online beat networks
+(`beats_lstm_1`, weights rounded to 8 bits) and its online DBN beat tracker, ported to C++
+(`Arduino/music_3d/beat_tracker.cpp`); host tests compare every stage with madmom.
+
+**Licence:** madmom's models are CC BY-NC-SA 4.0. The weights and tables in
+`Arduino/music_3d/model_data.h` derive from them, so this firmware may be used, shared and adapted for
+non-commercial purposes only, with attribution (madmom, CPJKU) and under the same licence.
+
+**Regenerating the tables** (only after changing the exporter; tests do not need madmom). madmom
+installs from git only, pinned to the commit recorded in `model_data.h`:
+
+```
+.env/bin/pip install cython setuptools numpy
+.env/bin/pip install --no-build-isolation \
+  "madmom @ git+https://github.com/CPJKU/madmom@27f032e8947204902c675e5e341a3faf5dc86dae"
+.env/bin/xmas-music-export --header Arduino/music_3d/model_data.h --golden tests/data/music_golden.npz
+```
+
+`--golden` also runs the spike's reference code in `spikes/music_beat/` (the live portal and `beatlab.py`).
+The output is deterministic: `test_regenerates_byte_for_byte` (skipped without madmom
+at the pinned commit) checks it.
 
 ### Synthetic video
 

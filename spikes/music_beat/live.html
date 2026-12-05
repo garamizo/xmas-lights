@@ -1,0 +1,317 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Tree, live from your microphone</title>
+<style>
+:root{--w:min(96vw,520px)}
+body{background:#0b0d14;color:#ddd;font:14px system-ui;margin:0;display:flex;flex-direction:column;align-items:center;height:100vh;height:100dvh}
+body>*{flex:none}
+#treebox{flex:1 1 0;min-height:120px;width:100%;display:flex;justify-content:center;align-items:center;overflow:hidden}
+.bar{display:flex;gap:10px;flex-wrap:wrap;align-items:center;justify-content:center;padding:6px 8px 2px}
+button,select{background:#1c2030;color:#eee;border:1px solid #444;border-radius:6px;padding:4px 10px;font:inherit;cursor:pointer}
+button.on{background:#5a1d1d;border-color:#a33}
+#stats{color:#9c9;font:11px ui-monospace,monospace;min-height:14px;text-align:center;padding:1px 8px}
+#meter{width:var(--w);height:6px;background:#1a1a22;border-radius:3px;overflow:hidden;margin:3px 0}
+#lvl{height:100%;width:0;background:#3c9;transition:width .05s}
+#c{height:100%;width:auto;max-width:96vw;object-fit:contain}
+#strip,#spec,#trace{width:var(--w);height:auto}
+#conf{width:var(--w);display:grid;grid-template-columns:auto 1fr auto;gap:1px 8px;align-items:center;font-size:11px;color:#aaa;margin:1px 0 3px}
+#conf .b{height:7px;background:#1a1a22;border-radius:5px;position:relative;overflow:hidden}
+#conf .f{height:100%;width:0;border-radius:5px;transition:width .15s}
+#conf .th{position:absolute;top:0;bottom:0;width:2px;background:#fff8}
+#mode{font-weight:600;padding:1px 8px;border-radius:9px}
+.lab{color:#888;font-size:10px;width:var(--w);margin-top:2px}
+details{color:#888;max-width:720px;font-size:12px;padding:4px 10px 10px}summary{cursor:pointer;text-align:center}
+</style></head><body>
+<div class="bar">
+  <button id="go">Start microphone</button>
+  <label>Mic <select id="dev"><option value="">default</option></select></label>
+</div>
+<div id="stats">press Start and play music near the microphone</div>
+<div id="meter"><div id="lvl"></div></div>
+<div id="conf">
+  <span>beat contrast</span><div class="b"><div class="f" id="cf"></div><div class="th" id="ct"></div></div><span id="cv">-</span>
+  <span>beat regularity</span><div class="b"><div class="f" id="pf"></div><div class="th" id="pt"></div></div><span id="pv">-</span>
+  <span>beat strength</span><div class="b"><div class="f" id="sf"></div></div><span id="sv">-</span>
+  <span>mode</span><span id="hold" style="color:#888"></span><span id="mode">-</span>
+</div>
+<div id="treebox"><canvas id="c" width="600" height="800"></canvas></div>
+<canvas id="strip" width="600" height="30"></canvas>
+<div class="lab">Microphone spectrum (in the browser, before the server): 30 Hz - 16 kHz, log scale</div>
+<canvas id="spec" width="600" height="80"></canvas>
+<div class="lab">Server: beat probability of each 10 ms frame (cyan), fired beats (white; red = downbeat), last 5 s</div>
+<canvas id="trace" width="600" height="62"></canvas>
+<details><summary>how it works</summary>The audio goes to the server, which runs the firmware's beat tracker (madmom lite: one int8 network +
+madmom's online beat tracker + the causal downbeat vote); the tree draws the firmware's wave show: a band in
+the bar's colour rises on each downbeat, a burst at a random bulb on every beat. Calm pattern (warm white, a slow
+colour band drifting up, breathing with the loudness) after 3 s of quiet or while the beats are unsure: conf =
+beat contrast / regularity (meter under the level bar; white tick = threshold): calm after 8 beats in a row with
+both below their ticks, or 4 s without a beat; back to the show after 2 sure beats. Stop gate: when the sound stays 18 dB below its recent peak for 1 s (the song stopped; shorter breaks do not count)
+the show fades out in 0.25 s and comes straight back with the sound; stopped for over 2 s counts as the end (calm). Contrast is
+scored 30 ms after each beat (the beat probability often peaks just after the fired beat). Beat strength (from the two)
+scales each burst and band, so unsure beats are drawn faint before the tree goes calm.
+Strip: fired beats (white; red = downbeat), yellow line = now. Meter: input level (green = above the -60 dBFS gate).</details>
+<script>
+const $ = id => document.getElementById(id)
+const W = 600, H = 800, XMAS = [0.0, 0.33, 0.12, 0.58], WARM = [0.6, 0.372, 0.15]
+let P, N, zn
+const hsv = (h, s = 1, v = 1) => [5, 3, 1].map(n => { const k = ((n + h * 6) % 6 + 6) % 6; return v * (1 - s * Math.max(0, Math.min(1, Math.min(k, 4 - k)))) })
+
+// beat events in AudioContext seconds: t, down, period; bars = downbeats so far
+const ev = { t: [], down: [], period: [], s: [], bars: [], lastDown: -1 }
+function addEvent(t, down, period, s) {
+  ev.t.push(t); ev.down.push(down); ev.period.push(period); ev.s.push(s)
+  ev.bars.push((ev.bars.length ? ev.bars[ev.bars.length - 1] : 0) + (down ? 1 : 0))
+  if (down) ev.lastDown = ev.t.length - 1
+}
+
+// idle ramp (plan-level decisions): fade to warm white after 3 s of quiet, back on the first beat after the gate reopens
+const idle = { v: 1, gate: false, closedAt: 0, openedAt: 0, breath: 0 }
+// calm: fade to the calm pattern after 3 s of quiet, or while the beat confidence is low (server's `calm`)
+function idleStep(now, dt) {
+  const lastBeat = ev.t.length ? ev.t[ev.t.length - 1] : -1e9
+  const quiet = !idle.gate && now - Math.max(idle.closedAt, lastBeat) >= 3
+  if (info.stopped) idle.v = Math.min(1, idle.v + dt / 0.25)  // music suddenly stopped: fade out fast
+  else if (quiet || info.calm) idle.v = Math.min(1, idle.v + dt / 1.5)
+  else if (lastBeat >= idle.openedAt) idle.v = Math.max(0, idle.v - dt / 0.3)
+  const loud = info.gate ? Math.max(0, Math.min(1, (info.level + 50) / 30)) : 0
+  idle.breath += (loud - idle.breath) * Math.min(1, dt / 1.0)  // loudness, smoothed over ~1 s
+}
+// the calm pattern: warm white glow, a broad band of the bar's colour drifting slowly up the tree (8 s),
+// brightness breathing gently with the loudness; no flashes
+function calmColor(i, t, col) {
+  const band = Math.max(0, Math.sin(2 * Math.PI * (0.8 * zn[i] - t / 8))) ** 3
+  // silence (breath 0) gives exactly WARM, the owner's steady warm white; sound adds brightness and the band
+  const k = 1 + 0.25 * idle.breath
+  return [0, 1, 2].map(c => Math.min(1, k * WARM[c] + 0.35 * band * col[c] * idle.breath))
+}
+function setGate(g, now) {
+  if (g !== idle.gate) { if (g) idle.openedAt = now; else idle.closedAt = now }
+  idle.gate = g
+}
+
+function colors(t) {  // the wave show (beatlab.colors "wave", spec "Light show: wave"), then the idle blend
+  const out = new Float32Array(N * 3).fill(0.02)
+  const add = (i, k, c) => { out[3 * i] += k * c[0]; out[3 * i + 1] += k * c[1]; out[3 * i + 2] += k * c[2] }
+  let np = ev.t.length; while (np && ev.t[np - 1] > t) np--
+  const nbar = np ? ev.bars[np - 1] : 0, col = hsv(XMAS[nbar % 4], 0.9), tint = col.map(c => 0.6 * c + 0.4)
+  const Pd = np ? ev.period[np - 1] : 0.5
+  let ld = -1; for (let k = np - 1; k >= 0; k--) if (ev.down[k]) { ld = k; break }
+  const aw = ld >= 0 ? t - ev.t[ld] : 1e9
+  // unsure beats are drawn fainter: the band and the bursts scale with the beat's strength (0..1)
+  const h = 0.7 * Math.min(1, aw / (1.1 * Pd)), fade = aw < 1.6 * Pd ? (0.15 + 0.85 * ev.s[ld]) * Math.pow(1 - aw / (1.6 * Pd), 1.5) : 0
+  for (let i = 0; i < N; i++) {
+    add(i, 0.05, col)
+    if (fade > 0) add(i, fade * (Math.exp(-(((zn[i] - h) / 0.09) ** 2)) + (zn[i] < h ? 0.35 : 0)), col)
+  }
+  for (let k = Math.max(0, np - 3); k < np; k++) {
+    const a = t - ev.t[k]
+    if (a >= 0.9) continue
+    const c = P[Math.floor((Math.round(ev.t[k] * 1000) * 2654435761) % 4294967296 / 4294967296 * N)]
+    const sk = ev.s[k], r = 32 * (1 - Math.exp(-a / 0.18)) * (0.6 + 0.4 * sk), fade2 = (0.12 + 0.88 * sk) * (1 - a / 0.9) ** 2,
+      core = (0.12 + 0.88 * sk) * Math.exp(-a / 0.08)
+    for (let i = 0; i < N; i++) {
+      const d = Math.hypot(P[i][0] - c[0], P[i][1] - c[1], P[i][2] - c[2])
+      add(i, 1.5 * (Math.exp(-(((d - r) / 6) ** 2)) * fade2 + Math.exp(-((d / 8) ** 2)) * core), tint)
+    }
+  }
+  for (let i = 0; i < N; i++) {
+    const cc = idle.v > 0 ? calmColor(i, t, col) : null
+    for (let c = 0; c < 3; c++) out[3 * i + c] = (1 - idle.v) * Math.min(1, out[3 * i + c]) + (cc ? idle.v * cc[c] : 0)
+  }
+  return out
+}
+
+// ---- drawing (as player.html): dim bulbs + their colour, then a soft glow from two downscaled copies
+const ctx = $('c').getContext('2d')
+const g1 = Object.assign(document.createElement('canvas'), { width: W / 6, height: H / 6 }), c1 = g1.getContext('2d')
+const g2 = Object.assign(document.createElement('canvas'), { width: W / 16, height: H / 16 }), c2 = g2.getContext('2d')
+let U, V, depth, order
+function layout() {
+  const s = 0.86 * H / 110, ys = P.map(p => p[1]), y0 = Math.min(...ys), y1 = Math.max(...ys)
+  U = P.map(p => W / 2 + s * p[0]); V = P.map(p => H - 0.06 * H - s * p[2])
+  depth = P.map(p => 0.55 + 0.45 * (p[1] - y0) / (y1 - y0 + 1e-9))
+  order = [...Array(N).keys()].sort((a, b) => depth[a] - depth[b])
+}
+function draw(rgb) {
+  const s = 0.86 * H / 110
+  ctx.globalCompositeOperation = 'source-over'
+  ctx.fillStyle = 'rgb(9,11,18)'; ctx.fillRect(0, 0, W, H)
+  ctx.fillStyle = 'rgb(13,28,15)'; ctx.beginPath()
+  ctx.moveTo(W / 2, H - 0.06 * H - s * 108); ctx.lineTo(W / 2 + s * 38, H - 0.06 * H); ctx.lineTo(W / 2 - s * 38, H - 0.06 * H); ctx.fill()
+  for (const c of [c1, c2]) { c.globalCompositeOperation = 'source-over'; c.fillStyle = '#000'; c.fillRect(0, 0, c.canvas.width, c.canvas.height); c.globalCompositeOperation = 'lighter' }
+  for (const i of order) {
+    const k = depth[i], r = rgb[3 * i] * k, g = rgb[3 * i + 1] * k, b = rgb[3 * i + 2] * k
+    ctx.fillStyle = `rgb(${255 * (0.16 + 0.84 * r) | 0},${255 * (0.16 + 0.84 * g) | 0},${255 * (0.16 + 0.84 * b) | 0})`
+    ctx.beginPath(); ctx.arc(U[i], V[i], 3.2, 0, 6.283); ctx.fill()
+    if (Math.max(r, g, b) > 0.05) {
+      const col = `rgb(${255 * r | 0},${255 * g | 0},${255 * b | 0})`
+      c1.fillStyle = col; c1.beginPath(); c1.arc(U[i] / 6, V[i] / 6, 1.3, 0, 6.283); c1.fill()
+      c2.fillStyle = col; c2.beginPath(); c2.arc(U[i] / 16, V[i] / 16, 0.9, 0, 6.283); c2.fill()
+    }
+  }
+  ctx.globalCompositeOperation = 'lighter'; ctx.imageSmoothingEnabled = true; ctx.imageSmoothingQuality = 'high'
+  ctx.drawImage(g1, 0, 0, W, H); ctx.drawImage(g1, 0, 0, W, H); ctx.drawImage(g2, 0, 0, W, H)
+}
+const sctx = $('strip').getContext('2d')
+function strip(t) {
+  const w = 600, h = 30, past = 3, x = tt => (tt - t + past) / (past + 0.3) * w
+  sctx.fillStyle = '#121212'; sctx.fillRect(0, 0, w, h)
+  sctx.lineWidth = 2
+  for (let k = ev.t.length - 1; k >= 0 && ev.t[k] > t - past; k--) {
+    sctx.strokeStyle = ev.down[k] ? '#ff3c3c' : '#f0f0f0'
+    sctx.beginPath(); sctx.moveTo(x(ev.t[k]), 4); sctx.lineTo(x(ev.t[k]), h - 4); sctx.stroke()
+  }
+  sctx.strokeStyle = '#ffc800'; sctx.lineWidth = 1; sctx.beginPath(); sctx.moveTo(x(t), 0); sctx.lineTo(x(t), h); sctx.stroke()
+}
+
+const spctx = $('spec').getContext('2d'), NB = 64, F0 = 30, F1 = 16000
+function spectrum() {
+  const w = 600, h = 80
+  spctx.fillStyle = '#101018'; spctx.fillRect(0, 0, w, h)
+  if (!analyser) return
+  analyser.getFloatFrequencyData(specBuf)
+  const hz = ac.sampleRate / analyser.fftSize, bw = w / NB
+  for (let b = 0; b < NB; b++) {
+    const lo = F0 * (F1 / F0) ** (b / NB), hi = F0 * (F1 / F0) ** ((b + 1) / NB)
+    let m = -140
+    for (let k = Math.floor(lo / hz); k <= Math.ceil(hi / hz) && k < specBuf.length; k++) m = Math.max(m, specBuf[k])
+    const v = Math.max(0, Math.min(1, (m + 100) / 80))  // -100..-20 dB
+    spctx.fillStyle = `hsl(${200 - 200 * b / NB},80%,${35 + 30 * v}%)`
+    spctx.fillRect(b * bw + 1, h - v * (h - 14), bw - 2, v * (h - 14))
+  }
+  spctx.fillStyle = '#777'; spctx.font = '10px system-ui'
+  for (const f of [50, 100, 200, 500, 1000, 2000, 5000, 10000]) {
+    const x = Math.log(f / F0) / Math.log(F1 / F0) * w
+    spctx.fillText(f >= 1000 ? f / 1000 + 'k' : f, x + 2, 10)
+  }
+}
+// confidence meter: the two measures with their thresholds (white tick); the tree is calm while both are
+// below them for CALM_AFTER beats in a row, and back to beats after CALM_LEAVE sure beats
+function confMeter() {
+  const [cmin, pmin, after, leave] = info.th || [0.3, 0.35, 8, 2], sure = !(info.contrast < cmin && info.periodicity < pmin)
+  const bar = (f, t, v, min) => {
+    $(f).style.width = Math.max(0, Math.min(1, v)) * 100 + '%'
+    $(f).style.background = v >= min ? '#3c9' : '#a84'
+    $(t).style.left = min * 100 + '%'
+  }
+  bar('cf', 'ct', info.contrast, cmin); bar('pf', 'pt', info.periodicity, pmin)
+  $('cv').textContent = info.contrast.toFixed(2); $('pv').textContent = info.periodicity.toFixed(2)
+  $('sf').style.width = info.strength * 100 + '%'; $('sf').style.background = `hsl(${40 + 100 * info.strength},60%,45%)`
+  $('sv').textContent = info.strength.toFixed(2)
+  const m = $('mode'), quiet = !info.gate
+  m.textContent = quiet ? 'QUIET' : info.stopped ? 'STOPPED' : info.calm ? 'CALM' : 'BEATS'
+  m.style.background = quiet ? '#333' : info.stopped ? '#5a2a4a' : info.calm ? '#6a5320' : '#1f6a3a'
+  $('hold').textContent = quiet ? 'below -60 dBFS' : info.stopped ? (info.ended ? 'music ended: calm until sure beats' : 'sound down 18 dB for 1 s: show paused') :
+    info.calm ? (sure ? `sure beats ${info.conf_beats}/${leave} to show beats` : 'unsure beats') :
+      (sure ? 'sure beats' : `unsure beats ${info.low_beats}/${after} before calm`)
+}
+const tctx = $('trace').getContext('2d')
+function trace(t) {
+  const w = 600, h = 62, past = 5, x = tt => (tt - t + past) / past * w, y = a => h - 6 - a * (h - 12)
+  tctx.fillStyle = '#101018'; tctx.fillRect(0, 0, w, h)
+  tctx.strokeStyle = '#333'; tctx.beginPath(); tctx.moveTo(0, y(0.5)); tctx.lineTo(w, y(0.5)); tctx.stroke()
+  for (let k = ev.t.length - 1; k >= 0 && ev.t[k] > t - past; k--) {
+    tctx.strokeStyle = ev.down[k] ? '#ff3c3c' : '#cccccc'; tctx.lineWidth = 2
+    tctx.beginPath(); tctx.moveTo(x(ev.t[k]), 0); tctx.lineTo(x(ev.t[k]), h); tctx.stroke()
+  }
+  tctx.strokeStyle = '#3cf'; tctx.lineWidth = 1.5; tctx.beginPath()
+  acts.forEach(([tt, a], i) => { if (i) tctx.lineTo(x(tt), y(a)); else tctx.moveTo(x(tt), y(a)) })
+  tctx.stroke()
+}
+
+// ---- audio: AudioWorklet -> ~50 ms float32 chunks -> POST /audio; replies carry beats in stream seconds
+const WORKLET = `class Tap extends AudioWorkletProcessor {
+  process(inputs) { const ch = inputs[0][0]; if (ch) this.port.postMessage({ x: ch.slice(0), f: currentFrame }); return true }
+}
+registerProcessor('tap', Tap)`
+let analyser, specBuf, hops = 0
+const acts = []  // [context time, beat probability] of the last frames
+let ac, stream, node, sid, t0 = null, queue = [], queued = 0, busy = false, rtt = 0, info = { calm: true }
+async function start() {
+  try { ac = new AudioContext({ sampleRate: 44100 }) } catch { ac = new AudioContext() }
+  const dev = $('dev').value
+  const audio = { echoCancellation: false, noiseSuppression: false, autoGainControl: false, channelCount: 1 }
+  if (dev) audio.deviceId = { exact: dev }
+  stream = await navigator.mediaDevices.getUserMedia({ audio })
+  await listDevices()
+  await ac.audioWorklet.addModule(URL.createObjectURL(new Blob([WORKLET], { type: 'text/javascript' })))
+  const src = ac.createMediaStreamSource(stream)
+  // a node only runs when it feeds the output: route the tap through a muted gain to the speakers
+  node = new AudioWorkletNode(ac, 'tap', { numberOfInputs: 1, numberOfOutputs: 1 })
+  const mute = ac.createGain(); mute.gain.value = 0
+  src.connect(node); node.connect(mute); mute.connect(ac.destination)
+  analyser = ac.createAnalyser(); analyser.fftSize = 4096; analyser.smoothingTimeConstant = 0.5
+  src.connect(analyser); specBuf = new Float32Array(analyser.frequencyBinCount)
+  hops = 0; acts.length = 0
+  sid = (await (await fetch(`start?rate=${ac.sampleRate}`, { method: 'POST' })).json()).sid
+  t0 = null; queue = []; queued = 0
+  node.port.onmessage = e => {
+    if (t0 === null) t0 = e.data.f / ac.sampleRate  // context time of the session's first sample
+    queue.push(e.data.x); queued += e.data.x.length
+    if (!busy && queued >= ac.sampleRate * 0.05) send()
+  }
+  $('go').textContent = 'Stop'; $('go').classList.add('on')
+}
+async function send() {
+  busy = true
+  const buf = new Float32Array(queued); let o = 0
+  for (const x of queue) { buf.set(x, o); o += x.length }
+  queue = []; queued = 0
+  const ts = performance.now()
+  try {
+    const r = await fetch(`audio?sid=${sid}`, { method: 'POST', body: buf.buffer })
+    if (r.status === 410) { stop(); $('stats').textContent = 'session expired: press Start again'; return }
+    info = await r.json(); rtt = performance.now() - ts
+    const now = ac.currentTime
+    setGate(info.gate, now)
+    for (const e of info.events) addEvent(t0 + e.t, e.down, e.period, e.s)
+    for (const a of info.acts) { hops++; acts.push([t0 + hops * 441 / 44100, a]) }
+    while (acts.length > 700) acts.shift()
+  } catch (err) { $('stats').textContent = 'server error: ' + err }
+  busy = false
+  if (ac && queued >= ac.sampleRate * 0.05) send()
+}
+function stop() {
+  if (stream) stream.getTracks().forEach(t => t.stop())
+  if (ac) ac.close()
+  ac = null; stream = null; sid = null; analyser = null
+  $('go').textContent = 'Start microphone'; $('go').classList.remove('on')
+}
+async function listDevices() {
+  const sel = $('dev'), cur = sel.value
+  const ds = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === 'audioinput')
+  sel.length = 1
+  for (const d of ds) sel.add(new Option(d.label || d.deviceId.slice(0, 8), d.deviceId))
+  sel.value = cur
+}
+
+let lastFrame = performance.now()
+function loop() {
+  const t = ac ? ac.currentTime : 0, wall = performance.now(), dt = (wall - lastFrame) / 1000
+  lastFrame = wall
+  if (ac) idleStep(t, dt); else idle.v = Math.min(1, idle.v + dt / 1.5)
+  draw(colors(t)); strip(t); spectrum(); trace(t)
+  if (ac && info.level !== undefined) {
+    const n = ev.t.length, bpm = n > 1 ? 60 / ev.period[n - 1] : 0
+    $('stats').textContent = `level ${info.level.toFixed(0)} dBFS · gain ${info.gain >= 0 ? '+' : ''}${info.gain.toFixed(0)} dB · ` +
+      `${!info.gate ? 'quiet (gate closed)' : info.calm ? 'calm (low beat confidence)' : 'beats'} · ` +
+      `conf ${info.contrast.toFixed(2)}/${info.periodicity.toFixed(2)} · ${bpm ? bpm.toFixed(0) + ' bpm' : '-'} · ${info.meter}/4 · beats ${n} · ` +
+      `server ${info.proc_ms.toFixed(1)} ms, round trip ${rtt.toFixed(0)} ms · peak ${info.peak.toFixed(0)} dBFS`
+    confMeter()
+    $('lvl').style.width = Math.max(0, Math.min(100, (info.level + 90) / 90 * 100)) + '%'
+    $('lvl').style.background = info.gate ? '#3c9' : '#555'
+  }
+  requestAnimationFrame(loop)
+}
+
+(async () => {
+  const D = await (await fetch('data', { cache: 'no-store' })).json()
+  P = D.bulbs; N = P.length
+  const zmax = Math.max(...P.map(p => p[2])); zn = P.map(p => p[2] / zmax)
+  layout()
+  $('go').onclick = () => (ac ? stop() : start().catch(e => { $('stats').textContent = 'microphone: ' + e.message; stop() }))
+  $('dev').onchange = () => { if (ac) { stop(); start() } }
+  requestAnimationFrame(loop)
+})()
+</script>
+</body></html>

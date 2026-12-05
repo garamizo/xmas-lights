@@ -1,0 +1,349 @@
+"""Live portal: the browser's microphone drives the simulated tree in real time.
+
+The page (live.html) captures the mic with an AudioWorklet and POSTs ~50 ms float32 chunks here; each
+session runs the madmom-lite pipeline the firmware ports (spec docs/superpowers/specs/2026-12-05-music-3d-design.md):
+DC high-pass -> level meter / silence gate / AGC -> 2048-sample frames every 441 samples -> numpy front end
+(madmom filterbank tables from model_data.h) -> madmom's int8 beat network, stepped frame by frame ->
+madmom's online DBN -> causal downbeat vote. The reply carries the beats found in that chunk (time since the
+session's first sample, downbeat flag, beat period) and the level/gain/gate; the page draws the wave show.
+
+Browsers only open the mic on https (or localhost), so it serves TLS with a tailnet certificate:
+  tailscale cert --cert-file C --key-file K <machine>.ts.net
+  python live_server.py --cert C --key K --host <tailscale-ip> --port 8767   ->  https://<machine>.ts.net:8767/
+Needs madmom and soxr (the project's .env). `just live-portal up|down` does all of the above. Not the firmware; the
+firmware's C++ is tested against this `Session` (spec test 11, `music.portal_traces`).
+"""
+import argparse, json, math, os, ssl, threading, time, uuid
+from collections import deque
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import numpy as np
+from scipy.signal import lfilter
+
+from xmas_lights import music
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+HEADER = os.path.join(music.ROOT, "Arduino", "music_3d", "model_data.h")
+SR, HOP, FRAME = music.SR, music.HOP, music.FRAME
+TABLES = music.parse_header(HEADER)
+
+
+def _filterbank():
+    fb = np.zeros((music.NBINS, music.NBANDS), np.float32)
+    off = 0
+    for b in range(music.NBANDS):
+        s, n = int(TABLES["fb_start"][b]), int(TABLES["fb_len"][b])
+        fb[s:s + n, b] = TABLES["fb_w"][off:off + n]
+        off += n
+    return fb
+
+
+FB = _filterbank()
+WINDOW = np.hanning(FRAME).astype(np.float32)
+PC = np.asarray(TABLES["chroma_pc"], int)
+PC_MASK = PC >= 0
+BASS_BANDS = int(TABLES["bass_bands"])
+
+
+class Downbeat:
+    """The spec's causal downbeat vote (section "Downbeat", plan-level decisions)."""
+
+    def __init__(self):
+        self.beats = 0
+        self.frames = []            # frame index of every beat so far (only the last 3 are used)
+        self.bass = deque(maxlen=400)  # (frame, bass onset)
+        self.seg_sum = np.zeros(12)
+        self.seg_n = 0
+        self.prev_seg = None        # chroma mean over [f_{j-2}, f_{j-1})
+        self.cur_seg = None         # chroma mean over [f_{j-1}, f_j)
+        self.bass_ref = 1e-6
+        self.acc = {3: np.zeros(3), 4: np.zeros(4)}
+        self.meter = 4
+
+    def on_frame(self, frame, feat, mag):
+        self.bass.append((frame, float(feat[music.NBANDS:music.NBANDS + BASS_BANDS].sum())))
+        e = np.bincount(PC[PC_MASK], weights=mag[PC_MASK].astype(np.float64) ** 2, minlength=12)
+        s = e.sum()
+        return e / s if s > 0 else np.zeros(12)
+
+    def add_chroma(self, ch):
+        self.seg_sum += ch
+        self.seg_n += 1
+
+    def on_beat(self, frame):
+        """Call before add_chroma() of the beat's own frame. Returns True for a downbeat."""
+        if self.beats >= 1:  # close the segment [f_{j-1}, f_j)
+            self.prev_seg, self.cur_seg = self.cur_seg, self.seg_sum / max(self.seg_n, 1)
+        self.seg_sum, self.seg_n = np.zeros(12), 0
+        j = self.beats
+        prev_f = self.frames[-1] if self.frames else None  # f_{j-1}
+        self.frames = (self.frames + [frame])[-3:]
+        if j >= 2 and self.prev_seg is not None:
+            a, b = self.prev_seg, self.cur_seg
+            chg = 1 - a @ b / (np.linalg.norm(a) * np.linalg.norm(b) + 1e-9)
+            bass = sum(v for fr, v in self.bass if prev_f - 3 <= fr <= prev_f + 2)
+            self.bass_ref = max(self.bass_ref * 0.995, bass, 1e-6)
+            v = 0.5 * bass / self.bass_ref + 4.0 * chg
+            for m in (3, 4):
+                self.acc[m] *= 0.85 ** (1 / m)
+                self.acc[m][(j - 1) % m] += v
+        if j >= 8:
+            con = {m: (self.acc[m].max() - self.acc[m].mean()) / (self.acc[m].mean() + 1e-9) for m in (3, 4)}
+            self.meter = 3 if con[3] > 1.25 * con[4] else 4
+        self.beats += 1
+        return j >= 4 and j % self.meter == int(np.argmax(self.acc[self.meter]))
+
+
+class Session:
+    def __init__(self, rate):
+        self.rate = rate
+        from madmom.features.beats import DBNBeatTrackingProcessor
+        _, self.net, _, _ = music._madmom_lite()
+        self.net.reset()
+        self.dbn = DBNBeatTrackingProcessor(fps=100, online=True)
+        self.first = True
+        self.rs = None
+        if int(rate) != SR:
+            import soxr
+            self.rs = soxr.ResampleStream(int(rate), SR, 1, dtype="float32")
+        a = math.exp(-2 * math.pi * 10 / SR)  # one-pole DC high-pass ~10 Hz
+        self.dc_b, self.dc_a, self.dc_z = [a, -a], [1, -a], np.zeros(1)
+        self.pending = np.zeros(0, np.float32)
+        self.ring = np.zeros(FRAME, np.float32)
+        self.prev_spec = None
+        self.frame = 0
+        self.ms = deque(maxlen=25)  # hop mean squares, 250 ms
+        self.gain_db = 0.0
+        self.level = -120.0
+        self.ref = -120.0           # peak hold of the 100 ms level (dB), for the sudden-stop gate
+        self.stopped = False        # music suddenly stopped: no bursts, the page fades to calm fast
+        self.nstops = self.below = self.stop_frame = 0
+        self.ended = False
+        self.gate = False
+        self.prev_beat_s = None
+        self.to_score = None        # (beat frame, previous beat frame): scored LOOK_AHEAD frames after the beat
+        self.act = 0.0
+        self.acts = []              # activations of the current chunk, for the page's trace
+        self.chunks = self.samples = self.nbeats = 0
+        self.hist = deque(maxlen=600)  # (frame, activation): 6 s for the beat confidence
+        self.contrast = self.periodicity = 0.0  # EMAs over beats (alpha 0.25)
+        self.conf_beats = 0         # consecutive confident beats (leaving calm needs 2)
+        self.low_beats = 0          # consecutive unsure beats (going calm needs CALM_AFTER)
+        self.strength = 0.0         # beat strength 0..1 from the confidence: scales the bursts and the band
+        self.calm = True            # low beat confidence: the page shows the calm pattern
+        self.down = Downbeat()
+        self.lock = threading.Lock()
+        self.seen = time.time()
+
+    def push(self, x):
+        if self.rs is not None:
+            x = self.rs.resample_chunk(x)
+        x, self.dc_z = lfilter(self.dc_b, self.dc_a, x.astype(np.float64), zi=self.dc_z)
+        self.pending = np.concatenate([self.pending, x.astype(np.float32)])
+        events = []
+        while len(self.pending) >= HOP:
+            hop, self.pending = self.pending[:HOP], self.pending[HOP:]
+            ev = self._hop(hop)
+            if ev:
+                events.append(ev)
+        return events
+
+    def _hop(self, hop):
+        self.ms.append(float(np.mean(hop.astype(np.float64) ** 2)))
+        rms = math.sqrt(sum(self.ms) / len(self.ms))
+        self.level = 20 * math.log10(max(rms, 1e-6))
+        self.gate = self.level >= -60.0
+        # sudden stop: the 100 ms level falls STOP_DROP_DB below a peak hold of the level that decays
+        # STOP_DECAY_DB per second (slow fades and the gaps between notes never get that far below it)
+        fast = 10 * math.log10(max(sum(list(self.ms)[-10:]) / min(10, len(self.ms)), 1e-12))
+        ended = self.stopped and self.frame - self.stop_frame > STOP_END_S * 100
+        if not self.stopped or ended:  # held during a break, so steady room noise cannot release it
+            self.ref = max(fast, self.ref - STOP_DECAY_DB * HOP / SR)
+        self.below = self.below + 1 if fast < self.ref - STOP_DROP_DB else 0
+        if not self.stopped and self.below > STOP_HOLD and self.ref > -60:
+            self.stopped, self.stop_frame, self.nstops = True, self.frame, self.nstops + 1
+        elif self.stopped and fast > self.ref - STOP_RELEASE_DB:
+            self.stopped = False  # a break in the music: the show comes straight back, confidence untouched
+        self.ended = self.stopped and self.frame - self.stop_frame > STOP_END_S * 100
+        if self.ended:
+            self.calm, self.conf_beats = True, 0  # stopped for good: back to the beats only after sure beats
+        if self.gate:  # AGC (plan-level decisions)
+            want = min(40.0, max(-20.0, -20.0 - self.level))
+            tau = 0.3 if self.level + self.gain_db > -14 else 3.0
+            self.gain_db += (want - self.gain_db) * (1 - math.exp(-0.01 / tau))
+        g = 10 ** (self.gain_db / 20)
+        self.ring = np.concatenate([self.ring[HOP:], hop * g])
+        mag = np.abs(np.fft.rfft(self.ring * WINDOW))[:music.NBINS].astype(np.float32)
+        spec = np.log10(1 + mag @ FB)
+        diff = np.zeros_like(spec) if self.prev_spec is None else np.maximum(spec - self.prev_spec, 0)
+        self.prev_spec = spec
+        feat = np.concatenate([spec, diff]).astype(np.float32)
+        act = float(np.asarray(self.net.process(feat[None, :], reset=False)).ravel()[0])
+        self.act = act
+        self.acts.append(round(act, 3))
+        self.hist.append((self.frame, act))
+        f = self.frame
+        self.frame += 1
+        ch = self.down.on_frame(f, feat, mag)
+        beat = len(self.dbn.process_online(np.array([act], np.float32), reset=self.first)) > 0
+        self.first = False
+        out = None
+        if beat:
+            if self.prev_beat_s is not None:
+                self.to_score = (f, int(round(self.prev_beat_s * 100)))
+            down = self.down.on_beat(f)
+            t_beat = f / 100
+            period = t_beat - self.prev_beat_s if self.prev_beat_s is not None else 0.5
+            self.prev_beat_s = t_beat
+            self.nbeats += 1
+            if self.gate and not self.stopped:  # silence gate and stop gate: only suppress emitting
+                out = dict(t=(f + 1) * HOP / SR, down=bool(down), period=round(period, 4), s=round(self.strength, 2))
+        self.down.add_chroma(ch)
+        if self.to_score and f >= self.to_score[0] + LOOK_AHEAD:
+            if not self.stopped or self.ended:  # beats in a break are not scored: it must not lower the confidence
+                self._confidence(*self.to_score)
+            self.to_score = None
+        if self.prev_beat_s is not None and f / 100 - self.prev_beat_s > BEATS_STOP_S:  # beats stopped
+            self.calm, self.conf_beats = True, 0
+        return out
+
+    def _confidence(self, f, f0):
+        """Beat confidence of the beat fired at frame f (previous beat f0), scored LOOK_AHEAD frames later because
+        the activation peak often arrives 0-3 frames after the fired beat: contrast = activation peak within
+        +-LOOK_AHEAD frames of the beat minus the median between the two beats; periodicity = normalised
+        autocorrelation of the last 5 s of activation at the beat period. Both as EMAs over beats. Calm while both are low (speech: contrast ~0.2, periodicity < 0.3;
+        music with drums: contrast >= 0.35 or periodicity >= 0.5)."""
+        a = np.array([v for _, v in self.hist])
+        fr = np.array([k for k, _ in self.hist])
+        if len(a) < 20:
+            return
+        pk = a[(fr >= f - LOOK_AHEAD) & (fr <= f + LOOK_AHEAD)].max()
+        mid_m = (fr > f0 + 3) & (fr < f - 3)
+        mid = float(np.median(a[mid_m])) if mid_m.any() else pk
+        lag = f - f0
+        w = a[fr > fr[-1] - PERIODICITY_FRAMES]
+        r = 0.0
+        if 10 < lag and len(w) > lag + 50:
+            w = w - w.mean()
+            r = float(w[lag:] @ w[:-lag] / (np.sqrt((w[lag:] ** 2).sum() * (w[:-lag] ** 2).sum()) + 1e-9))
+        self.contrast = 0.75 * self.contrast + 0.25 * (pk - mid)
+        self.periodicity = 0.75 * self.periodicity + 0.25 * r
+        # strength: 0 for speech (contrast ~0.19, regularity ~0.1), ~0.4-0.5 at the thresholds, 1 for clear beats
+        # (contrast 0.55 or regularity 0.6)
+        self.strength = float(np.clip(max((self.contrast - 0.15) / 0.40, (self.periodicity - 0.10) / 0.50), 0, 1))
+        low = self.contrast < CONTRAST_MIN and self.periodicity < PERIODICITY_MIN
+        self.conf_beats = 0 if low else self.conf_beats + 1
+        self.low_beats = self.low_beats + 1 if low else 0
+        if self.low_beats >= CALM_AFTER:       # slow to lose confidence: ~4 s of unsure beats
+            self.calm = True
+        elif self.conf_beats >= CALM_LEAVE:    # quick to regain it
+            self.calm = False
+
+
+# beat confidence -> calm pattern (tuned on the spike's clips; see _confidence)
+CONTRAST_MIN, PERIODICITY_MIN = 0.30, 0.35
+CALM_AFTER, CALM_LEAVE = 8, 2      # unsure beats in a row to go calm; sure beats in a row to leave it
+BEATS_STOP_S = 4.0                 # no beat for this long: calm
+# sudden-stop gate (see _hop): 100 ms level STOP_DROP_DB below its peak hold (decaying STOP_DECAY_DB/s) for more
+# than STOP_HOLD hops (1 s: breaks in a song do not count); released when within STOP_RELEASE_DB of it (the hold is frozen during the stop); longer
+# than STOP_END_S = the music ended: calm, and the hold decays again
+STOP_DROP_DB, STOP_RELEASE_DB, STOP_DECAY_DB, STOP_HOLD, STOP_END_S = 18.0, 6.0, 3.0, 100, 2.0
+PERIODICITY_FRAMES = 500           # autocorrelation window (5 s)
+LOOK_AHEAD = 3                     # contrast window +-30 ms around the fired beat; scored 30 ms after it
+
+SESSIONS = {}
+SLOCK = threading.Lock()
+
+
+def _reap():
+    while True:
+        time.sleep(30)
+        with SLOCK:
+            for k in [k for k, s in SESSIONS.items() if time.time() - s.seen > 120]:
+                del SESSIONS[k]
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *a):
+        pass
+
+    def _send(self, code, body, ctype="application/json"):
+        if isinstance(body, (dict, list)):
+            body = json.dumps(body).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        path = self.path.split("?")[0]
+        if path in ("/", "/live.html"):
+            self._send(200, open(os.path.join(HERE, "live.html"), "rb").read(), "text/html; charset=utf-8")
+        elif path == "/data":
+            P = music.coordinates()
+            self._send(200, dict(bulbs=P.astype(int).tolist(), xmas_hues=[0.0, 0.33, 0.12, 0.58]))
+        else:
+            self._send(404, {"error": "not found"})
+
+    def do_POST(self):
+        from urllib.parse import parse_qs, urlparse
+        q = {k: v[0] for k, v in parse_qs(urlparse(self.path).query).items()}
+        body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        if self.path.startswith("/start"):
+            sid = uuid.uuid4().hex
+            with SLOCK:
+                SESSIONS[sid] = Session(float(q.get("rate", SR)))
+            print(f"[{sid[:6]}] new session, browser rate {q.get('rate')} Hz, agent {self.headers.get('User-Agent', '')[:60]}",
+                  flush=True)
+            return self._send(200, dict(sid=sid))
+        if self.path.startswith("/audio"):
+            s = SESSIONS.get(q.get("sid", ""))
+            if s is None:
+                return self._send(410, {"error": "session expired"})
+            x = np.frombuffer(body, "<f4")
+            with s.lock:
+                s.seen = time.time()
+                s.chunks += 1
+                s.samples += len(x)
+                peak = float(np.abs(x).max()) if len(x) else 0.0
+                t0 = time.perf_counter()
+                s.acts = []
+                ev = s.push(x)
+                ms = (time.perf_counter() - t0) * 1000
+                if s.chunks % 100 == 1:  # every ~5 s: what this session is receiving
+                    print(f"[{q.get('sid', '')[:6]}] chunk {s.chunks} ({len(x)} samples, {s.samples / s.rate:.0f} s) "
+                          f"peak {20 * math.log10(max(peak, 1e-9)):.0f} dBFS level {s.level:.0f} gain {s.gain_db:+.0f} "
+                          f"gate {s.gate} beats {s.nbeats} calm {s.calm} contrast {s.contrast:.2f} periodicity {s.periodicity:.2f}",
+                          flush=True)
+                return self._send(200, dict(events=ev, level=round(s.level, 1), gain=round(s.gain_db, 1),
+                                            gate=s.gate, acts=s.acts, proc_ms=round(ms, 1), meter=s.down.meter,
+                                            peak=round(20 * math.log10(max(peak, 1e-9)), 1), calm=s.calm,
+                                            contrast=round(s.contrast, 2), periodicity=round(s.periodicity, 2),
+                                            stopped=s.stopped, ended=s.ended, low_beats=s.low_beats, strength=round(s.strength, 2), conf_beats=s.conf_beats,
+                                            th=[CONTRAST_MIN, PERIODICITY_MIN, CALM_AFTER, CALM_LEAVE]))
+        self._send(404, {"error": "not found"})
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--port", type=int, default=8767)
+    ap.add_argument("--cert")
+    ap.add_argument("--key")
+    a = ap.parse_args()
+    srv = ThreadingHTTPServer((a.host, a.port), Handler)
+    if a.cert:
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(a.cert, a.key)
+        srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
+    threading.Thread(target=_reap, daemon=True).start()
+    print(f"serving on {'https' if a.cert else 'http'}://{a.host}:{a.port}/", flush=True)
+    srv.serve_forever()
+
+
+if __name__ == "__main__":
+    main()
