@@ -105,9 +105,10 @@ def _f(v, fmt="{:.2f}"):
 
 def result(it, tracker, kw, style, color="#ffffff"):
     ev, ref = B.run(tracker, it.song, **kw), B.run("reference", it.song)
-    sc = B.score(ref, ev)
+    sc = B.score(ref, ev, dur=B.dur(it.song))
     stats = {"song / time": f"{it.song}  {it.t:.2f} s",
-             "this song": f"beat F {_f(sc['beat_f'])}  downbeat F {_f(sc['down_f'])}  offset {_f(sc['offset_ms'], '{:+.0f}')} ms",
+             "this song": f"beat F {_f(sc['beat_f'])}  downbeat F {_f(sc['down_f'])}  offset {_f(sc['offset_ms'], '{:+.0f}')} ms  "
+                          f"fires {_f(sc['per_min'], '{:.0f}')}/min" + ("  (speech only: should be ~0)" if it.song == "talk" else ""),
              "tempo now": f"{60 / B.period_at(ev, it.t):.0f} bpm (reference {60 / B.period_at(ref, it.t):.0f})",
              "beats / downbeats": f"{len(ev.t)} / {int(ev.down.sum())} (reference {len(ref.t)} / {int(ref.down.sum())})"}
     if not kw:  # all songs, default parameters (cached)

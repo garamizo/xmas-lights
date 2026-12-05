@@ -15,7 +15,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, "..", ".."))
 MUSIC = os.path.join(HERE, "music")
 CACHE = os.path.join(HERE, "cache")
-SONGS = ["choice", "vibeace", "fishin", "nutcracker", "sweetwaltz"]
+SONGS = ["choice", "vibeace", "fishin", "nutcracker", "sweetwaltz", "vibeace_talk", "nutcracker_talk", "talk"]
+# Speech clips (make_mixes.py): a mix's truth is its clean song's reference; speech alone has no beats.
+REF_OF = {"vibeace_talk": "vibeace", "nutcracker_talk": "nutcracker", "talk": None}
 SR, NFFT, HOP = 16000, 512, 256
 FPS = SR / HOP  # ODF frames per second (62.5)
 
@@ -71,6 +73,10 @@ def load(name, sr=SR):
         import librosa
         _Y[key] = librosa.load(song_path(name), sr=sr, mono=True)[0].astype(np.float32)
     return _Y[key]
+
+
+def dur(name):
+    return len(load(name)) / SR
 
 
 def front(name):
@@ -277,7 +283,9 @@ TRACKERS = {  # id: (label, fn, runs on the ESP32?)
 
 
 def run(tracker, name, **kw):
-    """Tracker result; default parameters are cached on disk."""
+    """Tracker result; default parameters are cached on disk. The reference of a speech clip comes from REF_OF."""
+    if tracker == "reference" and name in REF_OF:
+        return run("reference", REF_OF[name]) if REF_OF[name] else _ev([])
     path = os.path.join(CACHE, f"{name}__{tracker}.pkl")
     if not kw and os.path.exists(path):
         return pickle.load(open(path, "rb"))
@@ -310,12 +318,15 @@ def fscore(ref, est, tol=0.07):
     return 0.0 if h == 0 else 2 * p * r / (p + r)
 
 
-def score(ref: Events, ev: Events, skip=5.0):
-    """Beat F (+-70 ms), downbeat F, median firing offset (ms; + = late). The first `skip` s (warm-up) is ignored."""
+def score(ref: Events, ev: Events, skip=5.0, dur=None):
+    """Beat F (+-70 ms), downbeat F, median firing offset (ms; + = late), fires per minute (when dur, the clip's
+    length in s, is given). The first `skip` s (warm-up) is ignored. No reference beats (speech only): F is NaN."""
     rb, eb = ref.t[ref.t > skip], ev.t[ev.t > skip]
     rd, ed = ref.t[ref.down & (ref.t > skip)], ev.t[ev.down & (ev.t > skip)]
     _, offs = match(rb, eb)
-    return dict(beat_f=fscore(rb, eb), down_f=fscore(rd, ed) if ev.down.any() else float("nan"),
+    nan = float("nan")
+    return dict(beat_f=fscore(rb, eb) if len(rb) else nan, down_f=fscore(rd, ed) if ev.down.any() and len(rd) else nan,
+                per_min=len(eb) / (dur - skip) * 60 if dur else nan,
                 offset_ms=float(np.median(offs) * 1000) if len(offs) else float("nan"))
 
 

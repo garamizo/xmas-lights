@@ -10,9 +10,11 @@ small{color:#999}</style></head><body>
 <p><b>Grid</b>: six trackers side by side, fireworks style (burst per beat, big burst + white flash per downbeat).
 Strip under each tree: top row = reference beats (grey; red = downbeat; future ones show what is coming),
 bottom row = what the tracker fired (white; red = its downbeat guess), orange line = now.<br>
-<b>Show</b>: one tree, madmom online tracker (best live one, needs a PC), fireworks.</p>
+<b>Show</b>: one tree, madmom online tracker (best live one, needs a PC), fireworks.<br>
+<b>Speech tests</b>: <i>*_talk</i> = audiobook speech looped over the song at the same loudness (someone talking
+next to the mic; scored against the clean song's beats); <i>talk</i> = speech only, no music (the tree should stay dark).</p>
 <p><small>Music (CC licensed, via librosa's example data): Admiral Bob "Choice"; Kevin MacLeod "Vibe Ace";
-Karissa Hobbs "Let's Go Fishin'"; Kevin MacLeod / Tchaikovsky "Dance of the Sugar Plum Fairy"; Setuniman "Sweet Waltz".</small></p>
+Karissa Hobbs "Let's Go Fishin'"; Kevin MacLeod / Tchaikovsky "Dance of the Sugar Plum Fairy"; Setuniman "Sweet Waltz". Speech: LibriVox readings (public domain) via librosa's libri1-3.</small></p>
 """
 sec = "".join(f'<section><h2>{s}</h2><div class="row">'
               f'<video controls preload="metadata" src="{s}_grid.mp4" width="900"></video>'

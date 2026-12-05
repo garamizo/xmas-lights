@@ -10,10 +10,10 @@ for s in songs:
     for k, (label, _, esp) in B.TRACKERS.items():
         t0 = time.time()
         ev = B.run(k, s)
-        sc = B.score(ref, ev)
+        sc = B.score(ref, ev, dur=B.dur(s))
         rows.append((s, k, sc))
         print(f"{s:11s} {k:14s} beats {len(ev.t):4d}  F {sc['beat_f']:.2f}  downbeat F {sc['down_f']:.2f}  "
-              f"offset {sc['offset_ms']:+6.0f} ms  ({time.time() - t0:.1f} s)", flush=True)
+              f"offset {sc['offset_ms']:+6.0f} ms  {sc['per_min']:5.0f}/min  ({time.time() - t0:.1f} s)", flush=True)
 print("\nmean over songs")
 for k in B.TRACKERS:
     r = [sc for s, kk, sc in rows if kk == k]

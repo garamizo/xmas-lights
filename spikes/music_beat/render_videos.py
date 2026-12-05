@@ -48,7 +48,7 @@ def grid(song):
     P, ref = B.bulbs(), B.run("reference", song)
     keys = list(B.TRACKERS)
     evs = {k: B.run(k, song) for k in keys}
-    sc = {k: B.score(ref, evs[k]) for k in keys}
+    sc = {k: B.score(ref, evs[k], dur=B.dur(song)) for k in keys}
     pw, ph = 360, 480
     n = int(len(B.load(song)) / B.SR * FPS)
 
@@ -59,7 +59,8 @@ def grid(song):
             for k in keys:
                 lab, _, esp = B.TRACKERS[k]
                 s = sc[k]
-                sub = f"beat F {s['beat_f']:.2f}" + (f"  downbeat F {s['down_f']:.2f}" if np.isfinite(s['down_f']) else "  (no downbeats)")
+                sub = (f"speech only: fires {s['per_min']:.0f}/min (should be 0)" if song == "talk" else
+                       f"beat F {s['beat_f']:.2f}" + (f"  downbeat F {s['down_f']:.2f}" if np.isfinite(s['down_f']) else "  (no downbeats)"))
                 tiles.append(np.vstack([label(("[ESP32] " if esp else "[PC] ") + lab, pw, sub=sub),
                                         B.draw_tree(P, B.colors(P, evs[k], t, "fireworks"), pw, ph, angle=0.25 * t),
                                         strip(evs[k], ref, t, pw)]))
