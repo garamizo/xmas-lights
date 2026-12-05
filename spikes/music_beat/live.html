@@ -1,0 +1,209 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Tree, live from your microphone</title>
+<style>
+body{background:#0b0d14;color:#ddd;font:14px system-ui;margin:0;display:flex;flex-direction:column;align-items:center}
+.bar{display:flex;gap:12px;flex-wrap:wrap;align-items:center;justify-content:center;padding:10px 8px 4px}
+button,select{background:#1c2030;color:#eee;border:1px solid #444;border-radius:6px;padding:6px 12px;font:inherit;cursor:pointer}
+button.on{background:#5a1d1d;border-color:#a33}
+#stats{color:#9c9;font:13px ui-monospace,monospace;min-height:18px;text-align:center;padding:2px 8px}
+#meter{width:min(96vw,calc(62vh*0.75));height:8px;background:#1a1a22;border-radius:4px;overflow:hidden;margin:4px 0}
+#lvl{height:100%;width:0;background:#3c9;transition:width .05s}
+#c{width:min(96vw,calc(62vh*0.75));height:auto}
+#strip{width:min(96vw,calc(62vh*0.75));height:auto}
+small{color:#888;max-width:720px;text-align:center;padding:4px 10px 14px}
+</style></head><body>
+<div class="bar">
+  <button id="go">Start microphone</button>
+  <label>Mic <select id="dev"><option value="">default</option></select></label>
+</div>
+<div id="stats">press Start and play music near the microphone</div>
+<div id="meter"><div id="lvl"></div></div>
+<canvas id="c" width="600" height="800"></canvas>
+<canvas id="strip" width="600" height="44"></canvas>
+<small>The audio goes to the server, which runs the firmware's beat tracker (madmom lite: one int8 network +
+madmom's online beat tracker + the causal downbeat vote); the tree draws the firmware's wave show: a band in
+the bar's colour rises on each downbeat, a burst at a random bulb on every beat; warm white after 3 s of quiet.
+Strip: fired beats (white; red = downbeat), yellow line = now. Meter: input level (green = above the -60 dBFS gate).</small>
+<script>
+const $ = id => document.getElementById(id)
+const W = 600, H = 800, XMAS = [0.0, 0.33, 0.12, 0.58], WARM = [0.6, 0.372, 0.15]
+let P, N, zn
+const hsv = (h, s = 1, v = 1) => [5, 3, 1].map(n => { const k = ((n + h * 6) % 6 + 6) % 6; return v * (1 - s * Math.max(0, Math.min(1, Math.min(k, 4 - k)))) })
+
+// beat events in AudioContext seconds: t, down, period; bars = downbeats so far
+const ev = { t: [], down: [], period: [], bars: [], lastDown: -1 }
+function addEvent(t, down, period) {
+  ev.t.push(t); ev.down.push(down); ev.period.push(period)
+  ev.bars.push((ev.bars.length ? ev.bars[ev.bars.length - 1] : 0) + (down ? 1 : 0))
+  if (down) ev.lastDown = ev.t.length - 1
+}
+
+// idle ramp (plan-level decisions): fade to warm white after 3 s of quiet, back on the first beat after the gate reopens
+const idle = { v: 1, gate: false, closedAt: 0, openedAt: 0, last: 0 }
+function idleStep(now, dt) {
+  const lastBeat = ev.t.length ? ev.t[ev.t.length - 1] : -1e9
+  const quiet = !idle.gate && now - Math.max(idle.closedAt, lastBeat) >= 3
+  if (quiet) idle.v = Math.min(1, idle.v + dt / 1.5)
+  else if (lastBeat >= idle.openedAt) idle.v = Math.max(0, idle.v - dt / 0.3)
+}
+function setGate(g, now) {
+  if (g !== idle.gate) { if (g) idle.openedAt = now; else idle.closedAt = now }
+  idle.gate = g
+}
+
+function colors(t) {  // the wave show (beatlab.colors "wave", spec "Light show: wave"), then the idle blend
+  const out = new Float32Array(N * 3).fill(0.02)
+  const add = (i, k, c) => { out[3 * i] += k * c[0]; out[3 * i + 1] += k * c[1]; out[3 * i + 2] += k * c[2] }
+  let np = ev.t.length; while (np && ev.t[np - 1] > t) np--
+  const nbar = np ? ev.bars[np - 1] : 0, col = hsv(XMAS[nbar % 4], 0.9), tint = col.map(c => 0.6 * c + 0.4)
+  const Pd = np ? ev.period[np - 1] : 0.5
+  let ld = -1; for (let k = np - 1; k >= 0; k--) if (ev.down[k]) { ld = k; break }
+  const aw = ld >= 0 ? t - ev.t[ld] : 1e9
+  const h = 0.7 * Math.min(1, aw / (1.1 * Pd)), fade = aw < 1.6 * Pd ? Math.pow(1 - aw / (1.6 * Pd), 1.5) : 0
+  for (let i = 0; i < N; i++) {
+    add(i, 0.05, col)
+    if (fade > 0) add(i, fade * (Math.exp(-(((zn[i] - h) / 0.09) ** 2)) + (zn[i] < h ? 0.35 : 0)), col)
+  }
+  for (let k = Math.max(0, np - 3); k < np; k++) {
+    const a = t - ev.t[k]
+    if (a >= 0.9) continue
+    const c = P[Math.floor((Math.round(ev.t[k] * 1000) * 2654435761) % 4294967296 / 4294967296 * N)]
+    const r = 32 * (1 - Math.exp(-a / 0.18)), fade2 = (1 - a / 0.9) ** 2, core = Math.exp(-a / 0.08)
+    for (let i = 0; i < N; i++) {
+      const d = Math.hypot(P[i][0] - c[0], P[i][1] - c[1], P[i][2] - c[2])
+      add(i, 1.5 * (Math.exp(-(((d - r) / 6) ** 2)) * fade2 + Math.exp(-((d / 8) ** 2)) * core), tint)
+    }
+  }
+  for (let i = 0; i < 3 * N; i++) out[i] = (1 - idle.v) * Math.min(1, out[i]) + idle.v * WARM[i % 3]
+  return out
+}
+
+// ---- drawing (as player.html): dim bulbs + their colour, then a soft glow from two downscaled copies
+const ctx = $('c').getContext('2d')
+const g1 = Object.assign(document.createElement('canvas'), { width: W / 6, height: H / 6 }), c1 = g1.getContext('2d')
+const g2 = Object.assign(document.createElement('canvas'), { width: W / 16, height: H / 16 }), c2 = g2.getContext('2d')
+let U, V, depth, order
+function layout() {
+  const s = 0.86 * H / 110, ys = P.map(p => p[1]), y0 = Math.min(...ys), y1 = Math.max(...ys)
+  U = P.map(p => W / 2 + s * p[0]); V = P.map(p => H - 0.06 * H - s * p[2])
+  depth = P.map(p => 0.55 + 0.45 * (p[1] - y0) / (y1 - y0 + 1e-9))
+  order = [...Array(N).keys()].sort((a, b) => depth[a] - depth[b])
+}
+function draw(rgb) {
+  const s = 0.86 * H / 110
+  ctx.globalCompositeOperation = 'source-over'
+  ctx.fillStyle = 'rgb(9,11,18)'; ctx.fillRect(0, 0, W, H)
+  ctx.fillStyle = 'rgb(13,28,15)'; ctx.beginPath()
+  ctx.moveTo(W / 2, H - 0.06 * H - s * 108); ctx.lineTo(W / 2 + s * 38, H - 0.06 * H); ctx.lineTo(W / 2 - s * 38, H - 0.06 * H); ctx.fill()
+  for (const c of [c1, c2]) { c.globalCompositeOperation = 'source-over'; c.fillStyle = '#000'; c.fillRect(0, 0, c.canvas.width, c.canvas.height); c.globalCompositeOperation = 'lighter' }
+  for (const i of order) {
+    const k = depth[i], r = rgb[3 * i] * k, g = rgb[3 * i + 1] * k, b = rgb[3 * i + 2] * k
+    ctx.fillStyle = `rgb(${255 * (0.16 + 0.84 * r) | 0},${255 * (0.16 + 0.84 * g) | 0},${255 * (0.16 + 0.84 * b) | 0})`
+    ctx.beginPath(); ctx.arc(U[i], V[i], 3.2, 0, 6.283); ctx.fill()
+    if (Math.max(r, g, b) > 0.05) {
+      const col = `rgb(${255 * r | 0},${255 * g | 0},${255 * b | 0})`
+      c1.fillStyle = col; c1.beginPath(); c1.arc(U[i] / 6, V[i] / 6, 1.3, 0, 6.283); c1.fill()
+      c2.fillStyle = col; c2.beginPath(); c2.arc(U[i] / 16, V[i] / 16, 0.9, 0, 6.283); c2.fill()
+    }
+  }
+  ctx.globalCompositeOperation = 'lighter'; ctx.imageSmoothingEnabled = true; ctx.imageSmoothingQuality = 'high'
+  ctx.drawImage(g1, 0, 0, W, H); ctx.drawImage(g1, 0, 0, W, H); ctx.drawImage(g2, 0, 0, W, H)
+}
+const sctx = $('strip').getContext('2d')
+function strip(t) {
+  const w = 600, h = 44, past = 3, x = tt => (tt - t + past) / (past + 0.3) * w
+  sctx.fillStyle = '#121212'; sctx.fillRect(0, 0, w, h)
+  sctx.lineWidth = 2
+  for (let k = ev.t.length - 1; k >= 0 && ev.t[k] > t - past; k--) {
+    sctx.strokeStyle = ev.down[k] ? '#ff3c3c' : '#f0f0f0'
+    sctx.beginPath(); sctx.moveTo(x(ev.t[k]), 6); sctx.lineTo(x(ev.t[k]), h - 6); sctx.stroke()
+  }
+  sctx.strokeStyle = '#ffc800'; sctx.lineWidth = 1; sctx.beginPath(); sctx.moveTo(x(t), 0); sctx.lineTo(x(t), h); sctx.stroke()
+}
+
+// ---- audio: AudioWorklet -> ~50 ms float32 chunks -> POST /audio; replies carry beats in stream seconds
+const WORKLET = `class Tap extends AudioWorkletProcessor {
+  process(inputs) { const ch = inputs[0][0]; if (ch) this.port.postMessage({ x: ch.slice(0), f: currentFrame }); return true }
+}
+registerProcessor('tap', Tap)`
+let ac, stream, node, sid, t0 = null, queue = [], queued = 0, busy = false, rtt = 0, info = {}
+async function start() {
+  try { ac = new AudioContext({ sampleRate: 44100 }) } catch { ac = new AudioContext() }
+  const dev = $('dev').value
+  const audio = { echoCancellation: false, noiseSuppression: false, autoGainControl: false, channelCount: 1 }
+  if (dev) audio.deviceId = { exact: dev }
+  stream = await navigator.mediaDevices.getUserMedia({ audio })
+  await listDevices()
+  await ac.audioWorklet.addModule(URL.createObjectURL(new Blob([WORKLET], { type: 'text/javascript' })))
+  const src = ac.createMediaStreamSource(stream)
+  node = new AudioWorkletNode(ac, 'tap', { numberOfInputs: 1, numberOfOutputs: 0 })
+  src.connect(node)
+  sid = (await (await fetch(`start?rate=${ac.sampleRate}`, { method: 'POST' })).json()).sid
+  t0 = null; queue = []; queued = 0
+  node.port.onmessage = e => {
+    if (t0 === null) t0 = e.data.f / ac.sampleRate  // context time of the session's first sample
+    queue.push(e.data.x); queued += e.data.x.length
+    if (!busy && queued >= ac.sampleRate * 0.05) send()
+  }
+  $('go').textContent = 'Stop'; $('go').classList.add('on')
+}
+async function send() {
+  busy = true
+  const buf = new Float32Array(queued); let o = 0
+  for (const x of queue) { buf.set(x, o); o += x.length }
+  queue = []; queued = 0
+  const ts = performance.now()
+  try {
+    const r = await fetch(`audio?sid=${sid}`, { method: 'POST', body: buf.buffer })
+    if (r.status === 410) { stop(); $('stats').textContent = 'session expired: press Start again'; return }
+    info = await r.json(); rtt = performance.now() - ts
+    const now = ac.currentTime
+    setGate(info.gate, now)
+    for (const e of info.events) addEvent(t0 + e.t, e.down, e.period)
+  } catch (err) { $('stats').textContent = 'server error: ' + err }
+  busy = false
+  if (ac && queued >= ac.sampleRate * 0.05) send()
+}
+function stop() {
+  if (stream) stream.getTracks().forEach(t => t.stop())
+  if (ac) ac.close()
+  ac = null; stream = null; sid = null
+  $('go').textContent = 'Start microphone'; $('go').classList.remove('on')
+}
+async function listDevices() {
+  const sel = $('dev'), cur = sel.value
+  const ds = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === 'audioinput')
+  sel.length = 1
+  for (const d of ds) sel.add(new Option(d.label || d.deviceId.slice(0, 8), d.deviceId))
+  sel.value = cur
+}
+
+let lastFrame = performance.now()
+function loop() {
+  const t = ac ? ac.currentTime : 0, wall = performance.now(), dt = (wall - lastFrame) / 1000
+  lastFrame = wall
+  if (ac) idleStep(t, dt); else idle.v = Math.min(1, idle.v + dt / 1.5)
+  draw(colors(t)); strip(t)
+  if (ac && info.level !== undefined) {
+    const n = ev.t.length, bpm = n > 1 ? 60 / ev.period[n - 1] : 0
+    $('stats').textContent = `level ${info.level.toFixed(0)} dBFS · gain ${info.gain >= 0 ? '+' : ''}${info.gain.toFixed(0)} dB · ` +
+      `${info.gate ? 'listening' : 'quiet (gate closed)'} · ${bpm ? bpm.toFixed(0) + ' bpm' : '-'} · ${info.meter}/4 · beats ${n} · ` +
+      `server ${info.proc_ms.toFixed(1)} ms, round trip ${rtt.toFixed(0)} ms`
+    $('lvl').style.width = Math.max(0, Math.min(100, (info.level + 90) / 90 * 100)) + '%'
+    $('lvl').style.background = info.gate ? '#3c9' : '#555'
+  }
+  requestAnimationFrame(loop)
+}
+
+(async () => {
+  const D = await (await fetch('data', { cache: 'no-store' })).json()
+  P = D.bulbs; N = P.length
+  const zmax = Math.max(...P.map(p => p[2])); zn = P.map(p => p[2] / zmax)
+  layout()
+  $('go').onclick = () => (ac ? stop() : start().catch(e => { $('stats').textContent = 'microphone: ' + e.message; stop() }))
+  $('dev').onchange = () => { if (ac) { stop(); start() } }
+  requestAnimationFrame(loop)
+})()
+</script>
+</body></html>
