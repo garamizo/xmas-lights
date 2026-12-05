@@ -222,9 +222,20 @@ void DownbeatVote::on_frame(const float* feat, const float* mag) {
   seg_n_++;
 }
 
+void DownbeatVote::on_gap() {
+  // Frames are missing, so a bass window or chroma segment spanning the gap is wrong: the bass history
+  // restarts (a gap reads as no onset), the beat whose bass window was open scores bass 0 (its chroma term
+  // stays), and the chroma segment restarts from the frames after the gap.
+  memset(bass_hist_, 0, sizeof bass_hist_);
+  bass_cur_ = 0;
+  bass_left_ = 0;
+  memset(seg_sum_, 0, sizeof seg_sum_);
+  seg_n_ = 0;
+}
+
 bool DownbeatVote::on_beat(uint32_t) {
   const int j = beats_;
-  if (j >= 1) {  // close [f_{j-1}, f_j)
+  if (j >= 1 && seg_n_ > 0) {  // close [f_{j-1}, f_j); no frames since a gap: keep the old segments
     memcpy(prev_seg_, cur_seg_, sizeof prev_seg_);
     const float inv = 1.0f / (float)(seg_n_ > 0 ? seg_n_ : 1);
     for (int c = 0; c < kPc; c++) cur_seg_[c] = seg_sum_[c] * inv;
@@ -273,10 +284,73 @@ bool DownbeatVote::on_beat(uint32_t) {
   return j % meter_ == best;
 }
 
+namespace {
+constexpr float kDcAlpha = 0.998575f;  // exp(-2 pi 10 / 44100): one-pole high-pass at 10 Hz
+constexpr int kShortGapMax = 44100;    // samples (1 s)
+constexpr int64_t kStormWindowUs = 10000000;
+}  // namespace
+
+void BeatTracker::full_reset() {
+  fe_.reset_ring();
+  fe_.reset_diff();
+  net_.reset();
+  dbn_.reset();
+  vote_.reset();
+  have_beat_ = false;
+  last_beat_frame_ = 0;
+  act_ = 0;
+  gap_n_ = 0;
+  gap_pos_ = 0;
+  stats_.full_resets++;
+}
+
+void BeatTracker::discontinuity(uint32_t lost, int64_t t_us) {
+  stats_.count++;
+  gap_t_us_[gap_pos_] = t_us;
+  gap_pos_ = (gap_pos_ + 1) % 10;
+  if (gap_n_ < 10) gap_n_++;
+  const bool storm = gap_n_ == 10 && t_us - gap_t_us_[gap_pos_] <= kStormWindowUs;  // oldest of the ten
+  if (lost > (uint32_t)kShortGapMax || storm) {
+    full_reset();
+    return;
+  }
+  fe_.reset_ring();
+  fe_.reset_diff();
+  dbn_.skip_frames((lost + kHop / 2) / kHop);
+  vote_.on_gap();
+}
+
 bool BeatTracker::push_hop(const float* x441, int64_t t_end_us, BeatEvent* out) {
-  float buf[kHop];
-  const float g = powf(10.0f, cfg_.fixed_gain_db / 20.0f);
-  for (int i = 0; i < kHop; i++) buf[i] = x441[i] * g;
+  float hp[kHop], buf[kHop];
+  double ss = 0;
+  for (int i = 0; i < kHop; i++) {
+    float v = x441[i];
+    if (cfg_.dc_filter) {
+      const float y = kDcAlpha * (dc_y_ + v - dc_x_);
+      dc_x_ = v;
+      dc_y_ = y;
+      v = y;
+    }
+    hp[i] = v;
+    ss += (double)v * v;
+  }
+  hop_ms_[level_pos_] = (float)(ss / kHop);
+  level_pos_ = (level_pos_ + 1) % kLevelHops;
+  if (level_n_ < kLevelHops) level_n_++;
+  double ms = 0;
+  for (int i = 0; i < level_n_; i++) ms += hop_ms_[i];
+  ms /= level_n_;
+  level_db_ = ms > 1e-12 ? (float)fmax(-120.0, 10.0 * log10(ms)) : -120.0f;
+  gate_open_ = level_db_ >= cfg_.silence_dbfs;
+
+  if (cfg_.agc && gate_open_) {  // frozen while the gate is closed
+    float want = -20.0f - level_db_;
+    want = want < -20.0f ? -20.0f : (want > 40.0f ? 40.0f : want);
+    const float tau = level_db_ + gain_db_ > -14.0f ? 0.3f : 3.0f;
+    gain_db_ += (want - gain_db_) * (1.0f - expf(-0.01f / tau));
+  }
+  const float g = powf(10.0f, gain_db() / 20.0f);
+  for (int i = 0; i < kHop; i++) buf[i] = hp[i] * g;
   fe_.push_hop(buf);
   act_ = net_.step(fe_.features());
   const uint32_t f = dbn_.frame();
@@ -285,13 +359,15 @@ bool BeatTracker::push_hop(const float* x441, int64_t t_end_us, BeatEvent* out) 
   if (beat) down = vote_.on_beat(f);
   vote_.on_frame(fe_.features(), fe_.mag());
   if (!beat) return false;
+  const float period = have_beat_ ? (float)(f - last_beat_frame_) / 100.0f : 0.5f;
+  last_beat_frame_ = f;
+  have_beat_ = true;
+  if (!gate_open_) return false;  // the vote above already counted this beat
   out->t_us = t_end_us;
   out->frame = f;
   out->downbeat = down;
   out->strength = 1.0f;
-  out->period_s = have_beat_ ? (float)(f - last_beat_frame_) / 100.0f : 0.5f;
-  last_beat_frame_ = f;
-  have_beat_ = true;
+  out->period_s = period;
   return true;
 }
 

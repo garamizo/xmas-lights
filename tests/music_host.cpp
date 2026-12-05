@@ -10,6 +10,12 @@
 //   track     in: audio, whole hops only  out: one row (frame, downbeat, period_s) per emitted beat event
 //             options: agc=0|1 gain=<dB> dc=0|1 silence=<dBFS> (TrackerConfig; conformance: agc=0 gain=0
 //             dc=0 silence=-999). Unknown keys exit with code 2 in every mode.
+//   level     in: audio, whole hops only  out: one row (level_dbfs, gain_db, gate_open, emitted) per hop
+//   gap       in: audio, whole hops only  out: rows (frame, dbn_uniform, net_initial, vote_beats, diff_sum,
+//             discontinuities, full_resets). Options gap_at=<hop> lost=<samples> [gap_every=<hops>
+//             gap_count=<n>]: before pushing hop gap_at (and every gap_every hops, gap_count times in all)
+//             discontinuity(lost, hop * 10 ms) is called and one extra row is written (state right after it,
+//             diff_sum 0); then every hop writes its row after the push (frame = DBN frames done).
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -44,6 +50,7 @@ int main(int argc, char** argv) {
   }
   const char* mode = argv[1];
   music::TrackerConfig cfg;
+  long gap_at = -1, lost = 0, gap_every = 1, gap_count = 1;
   for (int i = 4; i < argc; i++) {
     const char* eq = strchr(argv[i], '=');
     const size_t n = eq ? (size_t)(eq - argv[i]) : 0;
@@ -52,6 +59,10 @@ int main(int argc, char** argv) {
     else if (n == 4 && !strncmp(argv[i], "gain", n)) cfg.fixed_gain_db = (float)atof(v);
     else if (n == 2 && !strncmp(argv[i], "dc", n)) cfg.dc_filter = atof(v) != 0;
     else if (n == 7 && !strncmp(argv[i], "silence", n)) cfg.silence_dbfs = (float)atof(v);
+    else if (n == 6 && !strncmp(argv[i], "gap_at", n)) gap_at = atol(v);
+    else if (n == 4 && !strncmp(argv[i], "lost", n)) lost = atol(v);
+    else if (n == 9 && !strncmp(argv[i], "gap_every", n)) gap_every = atol(v);
+    else if (n == 9 && !strncmp(argv[i], "gap_count", n)) gap_count = atol(v);
     else { fprintf(stderr, "unknown option %s\n", argv[i]); return 2; }
   }
   std::vector<float> in = read_f32(argv[2]);
@@ -92,6 +103,41 @@ int main(int argc, char** argv) {
         out.push_back(ev.downbeat ? 1.f : 0.f);
         out.push_back(ev.period_s);
       }
+    }
+  } else if (!strcmp(mode, "level")) {
+    static music::BeatTracker trk(cfg);
+    const size_t t = in.size() / music::kHop;
+    for (size_t i = 0; i < t; i++) {
+      music::BeatEvent ev;
+      const bool e = trk.push_hop(&in[i * music::kHop], (int64_t)(i + 1) * 10000, &ev);
+      out.push_back(trk.level_dbfs());
+      out.push_back(trk.gain_db());
+      out.push_back(trk.gate_open() ? 1.f : 0.f);
+      out.push_back(e ? 1.f : 0.f);
+    }
+  } else if (!strcmp(mode, "gap")) {
+    static music::BeatTracker trk(cfg);
+    const size_t t = in.size() / music::kHop;
+    auto row = [&](float diff_sum) {
+      out.push_back((float)trk.dbn().frame());
+      out.push_back(trk.dbn().is_uniform() ? 1.f : 0.f);
+      out.push_back(trk.net().is_initial() ? 1.f : 0.f);
+      out.push_back((float)trk.vote().beats());
+      out.push_back(diff_sum);
+      out.push_back((float)trk.stats().count);
+      out.push_back((float)trk.stats().full_resets);
+    };
+    for (size_t i = 0; i < t; i++) {
+      if (gap_at >= 0 && (long)i >= gap_at && ((long)i - gap_at) % gap_every == 0 &&
+          ((long)i - gap_at) / gap_every < gap_count) {
+        trk.discontinuity((uint32_t)lost, (int64_t)i * 10000);
+        row(0.f);
+      }
+      music::BeatEvent ev;
+      trk.push_hop(&in[i * music::kHop], (int64_t)(i + 1) * 10000, &ev);
+      float d = 0.f;
+      for (int k = 0; k < music::kBands; k++) d += trk.front().features()[music::kBands + k];
+      row(d);
     }
   } else {
     fprintf(stderr, "unknown mode %s\n", mode);

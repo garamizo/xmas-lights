@@ -295,3 +295,140 @@ def test_driver_rejects_unknown_key(host, tmp_path):
     f.write_bytes(np.zeros(441, "<f4").tobytes())
     r = __import__("subprocess").run([str(host), "track", str(f), str(tmp_path / "o.f32"), "bogus=1"])
     assert r.returncode == 2
+
+
+# --- Task 6: level meter, gate, AGC, DC filter, discontinuities ------------------------------------------
+
+SR = 44100
+
+
+def _kick_tone(seconds, rms_dbfs, square=False, bpm=128):
+    """440 Hz tone plus a decaying 60 Hz kick on every beat and a snare-ish noise tick on the offbeats,
+    scaled to the given RMS (dBFS). square=True: sign() of that mix at full scale (0 dBFS, clipped)."""
+    n = int(seconds * SR)
+    t = np.arange(n) / SR
+    ph = (t * bpm / 60.0) % 1.0
+    kick = np.sin(2 * np.pi * 60 * ph / (bpm / 60.0)) * np.exp(-ph * 12)
+    tick = np.random.default_rng(3).uniform(-1, 1, n) * np.exp(-((ph - 0.5) % 1.0) * 25)
+    x = 0.15 * np.sin(2 * np.pi * 440 * t) + 0.8 * kick + 0.3 * tick
+    if square:
+        return np.sign(x).astype(np.float32)
+    x *= 10 ** (rms_dbfs / 20) / np.sqrt(np.mean(x * x))
+    return x.astype(np.float32)
+
+
+def _whole_hops(x):
+    return x[: len(x) // music.HOP * music.HOP]
+
+
+def _level(host, x, **kw):
+    """Rows (level_dbfs, gain_db, gate_open, emitted) per hop, TrackerConfig defaults unless overridden."""
+    return music.run_host(host, "level", _whole_hops(x), cols=4, **kw)
+
+
+def _step_rows(host, db_step):
+    a = _kick_tone(10, -20)
+    b = _kick_tone(20, -20) * np.float32(10 ** (db_step / 20))
+    return _level(host, np.concatenate([a, b]))
+
+
+@needs_cxx
+def test_agc_step_up(host):
+    r = _step_rows(host, 20)
+    s = 1000  # hop index of the step
+    assert abs(r[s - 1, 0] + r[s - 1, 1] + 20) < 3  # near target before the step (250 ms RMS ripples with the kick)
+    assert r[s + 100, 0] + r[s + 100, 1] <= -13.5
+    assert abs(r[s + 1500, 0] + r[s + 1500, 1] + 20) < 1
+    assert r[:, 1].min() >= -20 - 1e-4 and r[:, 1].max() <= 40 + 1e-4
+
+
+@needs_cxx
+def test_agc_step_down(host):
+    r = _step_rows(host, -20)
+    s = 1000
+    assert abs(r[s + 1500, 0] + r[s + 1500, 1] + 20) < 1
+    assert r[:, 1].min() >= -20 - 1e-4 and r[:, 1].max() <= 40 + 1e-4
+
+
+@needs_cxx
+def test_gate_blocks_quiet(host):
+    r = _level(host, _kick_tone(20, -70))
+    assert r[-1, 2] == 0 and not r[:, 2].any()
+    assert not r[:, 3].any()
+    assert np.all(r[:, 1] == 0)  # gain frozen at its start value
+    # the same signal 20 dB louder is heard
+    loud = _level(host, _kick_tone(20, -50), silence=-60)
+    assert loud[-1, 2] == 1 and loud[:, 3].any()
+
+
+@needs_cxx
+def test_digital_silence(host):
+    x = np.concatenate([_kick_tone(5, -20), np.zeros(5 * SR, np.float32)])
+    r = _level(host, x)
+    assert np.isfinite(r).all()
+    assert r[-1, 0] == -120 and r[-1, 2] == 0
+    z = _level(host, np.zeros(5 * SR, np.float32))
+    assert np.isfinite(z).all() and not z[:, 3].any() and not z[:, 2].any()
+    assert np.all(z[:, 0] == -120)
+
+
+@needs_cxx
+def test_full_scale_clipped(host):
+    r = _level(host, _kick_tone(15, 0, square=True))
+    assert np.isfinite(r).all()
+    assert r[:, 1].min() >= -20 - 1e-4
+    assert r[500:, 3].any(), "no events after 5 s"
+
+
+@needs_cxx
+def test_dc_filter_removes_offset(host):
+    x = _kick_tone(5, -20) + np.float32(0.3)
+    on = _level(host, x, dc=1, agc=0)
+    off = _level(host, x, dc=0, agc=0)
+    assert on[-1, 0] < -19 and off[-1, 0] > -12  # DC would dominate the meter without the filter
+
+
+def _gap(host, x, **kw):
+    return music.run_host(host, "gap", _whole_hops(x), cols=7, **kw)
+
+
+GAP_AUDIO = lambda: _kick_tone(12, -20)  # noqa: E731
+
+
+@needs_cxx
+def test_short_gap_keeps_state(host):
+    x = GAP_AUDIO()
+    base = _gap(host, x)
+    g = 800
+    r = _gap(host, x, gap_at=g, lost=2205)
+    assert r[g, 0] == base[g - 1, 0] + 5
+    assert r[g, 2] == 0 and r[g, 1] == 0
+    assert r[g, 3] == base[g - 1, 3] > 0
+    assert r[g + 1, 4] == 0 and r[g + 1, 0] == r[g, 0] + 1
+    assert r[g + 1, 2] == 0 and r[g + 1, 1] == 0
+
+
+@needs_cxx
+def test_long_gap_resets_all(host):
+    r = _gap(host, GAP_AUDIO(), gap_at=800, lost=88200)
+    assert r[799, 3] > 0 and r[799, 0] == 800
+    assert r[800, 0] == 0 and r[800, 1] == 1 and r[800, 2] == 1 and r[800, 3] == 0
+    assert r[800, 6] == 1
+
+
+@needs_cxx
+def test_discontinuity_storm(host):
+    r = _gap(host, GAP_AUDIO(), gap_at=100, gap_every=100, gap_count=10, lost=441)
+    resets = np.flatnonzero(r[:, 0] == 0)
+    assert len(resets) == 1 and r[-1, 6] == 1 and r[-1, 5] == 10
+    # nine short gaps (frame advances by 1 each), then the 10th resets
+    assert r[resets[0] - 1, 6] == 0
+    # 11 gaps would restart the window: the 11th after a full reset is short again
+    r2 = _gap(host, GAP_AUDIO(), gap_at=50, gap_every=50, gap_count=11, lost=441)
+    assert r2[-1, 6] == 1 and r2[-1, 5] == 11
+
+
+@needs_cxx
+def test_slow_gaps_are_not_a_storm(host):
+    r = _gap(host, _kick_tone(12, -20), gap_at=100, gap_every=120, gap_count=9, lost=441)
+    assert r[-1, 6] == 0 and r[-1, 5] == 9  # 9 gaps, then none: never 10

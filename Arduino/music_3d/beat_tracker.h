@@ -94,6 +94,9 @@ class DownbeatVote {
   void reset();
   void on_frame(const float* feat162, const float* mag1024);
   bool on_beat(uint32_t frame);  // true = this beat is a downbeat
+  // A short gap in the audio: beats and votes stay, but the partial per-frame accumulators the gap
+  // corrupts are cleared (bass history and the bass window in progress, the chroma segment in progress).
+  void on_gap();
   int beats() const { return beats_; }
 
  private:
@@ -112,14 +115,19 @@ class DownbeatVote {
   int beats_ = 0;
 };
 
-// Per-run configuration. Only fixed_gain_db is applied by this version (to the samples before the front
-// end); agc, dc_filter and silence_dbfs are read by Task 6 (AGC, DC high-pass, level meter, silence gate)
-// and have no effect yet: every DBN-reported beat is emitted.
+// Per-run configuration. Signal chain per hop: DC high-pass (dc_filter) -> level meter (pre-gain) -> silence
+// gate (level >= silence_dbfs) -> AGC (agc; otherwise the fixed gain) -> front end. A beat is emitted only
+// while the gate is open; the downbeat vote runs regardless.
 struct TrackerConfig {
   bool agc = true;
-  float fixed_gain_db = 0;
+  float fixed_gain_db = 0;  // the gain when agc is off
   bool dc_filter = true;
   float silence_dbfs = -60;
+};
+
+struct DiscontinuityStats {
+  uint32_t count = 0;        // discontinuity() calls
+  uint32_t full_resets = 0;  // those that reset the whole tracker
 };
 
 struct BeatEvent {
@@ -138,11 +146,18 @@ class BeatTracker {
   explicit BeatTracker(const TrackerConfig& cfg) : cfg_(cfg) {}
   // One 441-sample hop ending at t_end_us. Returns true when *out holds an event.
   bool push_hop(const float* x441, int64_t t_end_us, BeatEvent* out);
-  // void discontinuity(uint32_t lost_samples, int64_t t_us);  // Task 6
+  // Audio was lost before the next hop (t_us = capture time of the loss). lost <= 44100 samples: short
+  // reset (frame ring and difference state cleared, the frame counter advances by round(lost / 441),
+  // LSTM, DBN and vote kept apart from the vote's partial accumulators). More than that, or the 10th
+  // discontinuity within 10 s of capture time: full reset (LSTM, DBN, min-interval rule, vote, beat
+  // period; the 10 s window restarts). Level meter, AGC gain and DC filter state are signal state and
+  // survive. Board-side queue flushing is the caller's job.
+  void discontinuity(uint32_t lost_samples, int64_t t_us);
+  const DiscontinuityStats& stats() const { return stats_; }
   float activation() const { return act_; }
-  float level_dbfs() const { return -120.0f; }  // Task 6
-  float gain_db() const { return cfg_.fixed_gain_db; }
-  bool gate_open() const { return true; }       // Task 6
+  float level_dbfs() const { return level_db_; }  // RMS of the last 25 hops (250 ms), -120 floor
+  float gain_db() const { return cfg_.agc ? gain_db_ : cfg_.fixed_gain_db; }
+  bool gate_open() const { return gate_open_; }   // false until the first hop
   const FrontEnd& front() const { return fe_; }
   const BeatNet& net() const { return net_; }
   const BeatDBN& dbn() const { return dbn_; }
@@ -154,7 +169,19 @@ class BeatTracker {
   BeatNet net_;
   BeatDBN dbn_;
   DownbeatVote vote_;
+  void full_reset();
   float act_ = 0;
+  static constexpr int kLevelHops = 25;
+  float hop_ms_[kLevelHops] = {0};  // mean square of each of the last hops (high-passed, pre-gain)
+  int level_pos_ = 0;
+  int level_n_ = 0;
+  float level_db_ = -120.0f;
+  float gain_db_ = 0;
+  bool gate_open_ = false;
+  float dc_x_ = 0, dc_y_ = 0;
+  int64_t gap_t_us_[10] = {0};  // capture times of the last discontinuities (ring)
+  int gap_pos_ = 0, gap_n_ = 0;
+  DiscontinuityStats stats_;
   uint32_t last_beat_frame_ = 0;
   bool have_beat_ = false;
 };
