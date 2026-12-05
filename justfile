@@ -72,6 +72,8 @@ pio *args:
       echo "  -DLED_PIN=N         data GPIO (default 13)"
       echo "  -DLED_COUNT=N       bulb count (default 450); calibrate_blinker: 1-512, must match coordinates.h"
       echo "  -DLED_BRIGHTNESS=N  1-255, calibrate_blinker and strip_test (default 255), patterns_1d (default 128)"
+      echo "  -DFRONT_DEG=N       patterns_layered: viewing direction, degrees CCW from +x seen from above (default in the .ino)"
+      echo "  -DCOMPASS           patterns_layered: show the eight azimuth sectors to measure FRONT_DEG"
       echo "  -DLED_GREEN=N, -DLED_RED=N  1-255, calibrate_blinker code colours (default 255)"
     }
     if [[ $# -eq 0 ]]; then usage; exit 0; fi
@@ -98,6 +100,10 @@ lights-layered *args:
     if [[ $# -eq 0 ]]; then exec {{just_executable()}} pio; fi
     port="$1"; shift
     exec {{just_executable()}} pio "$port" patterns_layered "$@"
+
+# Render a pattern (default: whole playlist, 40 s) on the PC into build/preview_<name>.mp4: `just preview [pattern] [seconds] [--out P] [--fps N] [--orbit]`
+preview *args:
+    .env/bin/python -m xmas_lights.firmware_preview "$@"
 
 # Flash the calibration-free patterns (twinkle, rainbow, red/green, candy cane), with Alexa: `just lights-1d <port> [-D flags]`
 lights-1d *args:

@@ -3,6 +3,7 @@ import shutil
 import numpy as np
 import pytest
 
+from xmas_lights.firmware_preview import front_deg_default, main
 from xmas_lights.firmware_host import build_host, bulb_fields, fastled_dir, glow, list_patterns, output, render, run
 
 
@@ -127,3 +128,13 @@ def test_star_continuous_across_wrap(exe):
     g, _ = render(exe, "star", seconds=4, fps=50, start_ms=1_000_000)
     jump = lambda x: np.abs(np.diff(x.astype(int), axis=0)).max()
     assert jump(f) <= jump(g) + 2   # no bigger step at the wrap than anywhere else
+
+
+def test_front_deg_default_parses():
+    assert front_deg_default() == 0.0
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="needs ffmpeg")
+def test_preview_writes_video(exe, tmp_path):
+    out = main(["stripes", "2", "--out", str(tmp_path / "p.mp4")])
+    assert out.exists() and out.stat().st_size > 1000

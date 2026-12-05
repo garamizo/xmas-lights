@@ -21,6 +21,15 @@ of every bulb, so the firmware can draw space-dependent patterns.
     from `coordinates.h` (`NUM_LEDS`, `const int8_t cartesian[NUM_LEDS][3]`). PlatformIO (FastLED 3.10.3, SinricPro 3.5.2;
     app at ~96% of the 1.25 MB partition): `just pio <port> patterns_3d [-DLED_PIN=N]`.
     Alexa via `common/alexa.h`. `just lights-3d <port>`.
+  - `patterns_layered/` — PlatformIO layered 3D patterns (warm glow + a 12-pattern rotating playlist,
+    30 s each with fades), Alexa via `common/alexa.h`. Includes `../patterns_3d/coordinates.h` (unchanged).
+    Files: `geometry.h`, `show.h`, `patterns.h`, `host/` (PC driver, FastLED stub). `just lights-layered <port>`.
+    `-DFRONT_DEG=N` sets the viewing direction (degrees CCW from +x seen from above; default `#define` in
+    the `.ino`); `-DCOMPASS` shows the eight azimuth sectors to measure it (this intentionally replaces the
+    glow with the eight sector colours, hues read better; the sector table is reprinted on serial with each
+    10 s stats line). Recalibrating `coordinates.h` changes the axes: re-measure FRONT_DEG. `just preview
+    [pattern] [seconds]` renders the firmware on the PC to `build/preview_<name>.mp4` (matplotlib + ffmpeg).
+    Host tests (`tests/test_patterns_layered.py`) need the FastLED source: `pio pkg install -d Arduino/patterns_layered` once.
   - `common/` — shared by `patterns_3d` and `patterns_1d`: `alexa.h` (Alexa on/off + brightness,
     background WiFi, Sinric Pro in its own core-0 task; patterns run without WiFi) and
     `credentials.h` (`WIFI_SSID`, `WIFI_PASS`, `APP_KEY`, `APP_SECRET`, `LIGHT_ID`; gitignored,

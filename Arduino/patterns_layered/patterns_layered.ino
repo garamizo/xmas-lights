@@ -31,15 +31,21 @@ static uint32_t stats_last = 0;
 static uint32_t stats_frames = 0;
 static uint32_t stats_worst_us = 0;
 
+#ifdef COMPASS
+static void print_sectors() {
+  static const char *const names[8] = {"red", "orange", "yellow", "green", "aqua", "blue", "purple", "pink"};
+  for (int s = 0; s < 8; s++)
+    Serial.printf("sector %d: centre %d deg, hue %d (%s)\n", s, s * 45, s * 32, names[s]);
+}
+#endif
+
 void setup() {
   FastLED.addLeds<WS2811, LED_PIN, RGB>(leds, NUM_LEDS).setCorrection(TypicalLEDStrip);
   random16_add_entropy(esp_random());
   geometry_init(FRONT_DEG);
   alexa_begin(BRIGHTNESS);  // also Serial.begin(115200)
 #ifdef COMPASS
-  static const char *const names[8] = {"red", "orange", "yellow", "green", "aqua", "blue", "purple", "pink"};
-  for (int s = 0; s < 8; s++)
-    Serial.printf("sector %d: centre %d deg, hue %d (%s)\n", s, s * 45, s * 32, names[s]);
+  print_sectors();
 #endif
   stats_start = stats_last = micros();
 }
@@ -63,6 +69,9 @@ void loop() {
     stats_start = t;
     stats_frames = 0;
     stats_worst_us = 0;
+#ifdef COMPASS
+    print_sectors();  // so the monitor can be opened after boot
+#endif
   }
   yield();
 }
