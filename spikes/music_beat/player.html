@@ -15,7 +15,7 @@ small{color:#888;max-width:720px;text-align:center;padding:0 10px 14px}
   <label>Song <select id="song"></select></label>
   <label>Tracker <select id="tracker"></select></label>
   <label>Style <select id="style">
-    <option value="wave">wave: downbeat rises, on-beat left</option>
+    <option value="wave">wave: downbeat rises, every beat bursts</option>
     <option value="fireworks">fireworks</option></select></label>
 </div>
 <div id="score"></div>
@@ -25,7 +25,7 @@ small{color:#888;max-width:720px;text-align:center;padding:0 10px 14px}
 <small>Drawn live from each tracker's beat events (the same events as the videos), timed by the audio clock.
 Strip: top = reference (grey, red = downbeat, short = off-beat; ahead of "now" shows what is coming);
 bottom = what the tracker fired (white, red = its downbeat guess, pink = off-beat, taller = stronger groove).
-Wave uses a fixed front view: left/right are the viewer's. Space = play/pause.</small>
+Space = play/pause.</small>
 <script>
 const $ = id => document.getElementById(id)
 const W = 600, H = 800
@@ -63,12 +63,19 @@ function colors(e, t, style) {  // per-bulb [r, g, b] 0..1, as beatlab.colors
     const ld = np ? e.lastDown[np - 1] : -1
     const aw = ld >= 0 ? t - e.t[ld] : 1e9
     const h = 0.7 * Math.min(1, aw / (1.1 * Pd)), fade = aw < 1.6 * Pd ? Math.pow(1 - aw / (1.6 * Pd), 1.5) : 0
-    const aon = np ? t - e.t[np - 1] : 1e9, on = 0.55 * Math.exp(-aon / (0.22 * Pd))
     for (let i = 0; i < N; i++) {
       add(i, 0.05, col)
       if (fade > 0) add(i, fade * (Math.exp(-(((zn[i] - h) / 0.09) ** 2)) + (zn[i] < h ? 0.35 : 0)), col)
-      const left = 1 / (1 + Math.exp(P[i][0] / 4))
-      add(i, on * left, tint)
+    }
+    for (let k = Math.max(0, np - 3); k < np; k++) {  // every beat: a small burst at a random bulb (beatlab.burst_center)
+      const a = t - e.t[k]
+      if (a >= 0.9) continue
+      const c = P[Math.floor((Math.round(e.t[k] * 1000) * 2654435761) % 4294967296 / 4294967296 * N)]
+      const r = 32 * (1 - Math.exp(-a / 0.18)) * (0.6 + 0.4 * e.s[k]), fade2 = (1 - a / 0.9) ** 2, core = Math.exp(-a / 0.08)
+      for (let i = 0; i < N; i++) {
+        const d = Math.hypot(P[i][0] - c[0], P[i][1] - c[1], P[i][2] - c[2])
+        add(i, 1.5 * (Math.exp(-(((d - r) / 6) ** 2)) * fade2 + Math.exp(-((d / 8) ** 2)) * core), tint)
+      }
     }
   } else {  // fireworks
     for (let k = Math.max(0, np - 8); k < np; k++) {

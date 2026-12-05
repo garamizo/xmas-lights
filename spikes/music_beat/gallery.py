@@ -8,8 +8,8 @@ section{margin-bottom:36px}h2{margin:6px 0}.row{display:flex;gap:16px;flex-wrap:
 small{color:#999}</style></head><body>
 <h1>Music-reactive tree: beat tracker spike</h1>
 <p style="font-size:17px">▶ <a href="player.html" style="color:#ffd76a">Live player</a>: pick song, tracker and style; plays the music and draws the tree in real time.</p>
-<p><b>Wave</b> (down / on beat, the main view): downbeat = a band in the bar's colour (red, green, gold, ice
-blue) rising from the base; on-beat = soft flash on the left half; no off-beats. Fixed front view (left needs one).<br>
+<p><b>Wave</b> (the main view): downbeat = a band in the bar's colour (red, green, gold, ice
+blue) rising from the base; every beat, downbeats included = a small firework burst at a random spot, in the bar's colour; no off-beats.<br>
 <b>Tick-tock</b> (the earlier, busier version, linked below each song): downbeat = whole tree + white flash and a new colour for the bar;
 on-beat = half the tree by angle, alternating sides; off-beat = sparkle on the top two thirds in the opposite colour,
 as bright as the song's off-beat groove (hi-hat/snare activity on past off-beats).<br>

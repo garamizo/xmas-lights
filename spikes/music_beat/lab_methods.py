@@ -134,7 +134,7 @@ def changed(fn, p, keys):
 
 
 STYLE = Choice("style", "Light show", ["wave", "ticktock", "fireworks", "pulse", "sweep"], "wave",
-               "wave: downbeat = colour band rising from the base, on-beat = left flash; ticktock: downbeat = whole tree + flash, on-beat = alternating halves, off-beat = sparkle up top; fireworks: a burst per beat, a big one + flash per downbeat; pulse: whole tree flashes, colour per bar; "
+               "wave: downbeat = colour band rising from the base, every beat = a small burst at a random spot; ticktock: downbeat = whole tree + flash, on-beat = alternating halves, off-beat = sparkle up top; fireworks: a burst per beat, a big one + flash per downbeat; pulse: whole tree flashes, colour per bar; "
                "sweep: a band rises once per beat (shows tempo lock)")
 METER = Choice("meter", "Meter (downbeat vote)", ["auto", "4", "3"], "auto", "beats per bar the downbeat vote assumes")
 GATE = Range("floor_db", "Silence gate (dBFS)", -80, -20, 1, -50, "no beats while the last 0.25 s is quieter")
@@ -188,7 +188,7 @@ stage("show", "2 Light show", "Same beats, different looks. Pick the tracker in 
 TRACK = Choice("tracker", "Beats from", list(B.TRACKERS), "madmom_online")
 
 
-@method("show", "Wave + left (down / on)", params=[TRACK])
+@method("show", "Wave + bursts (down / every beat)", params=[TRACK])
 def wave(it, p, ctx):
     return result(it, p["tracker"], {}, "wave")
 

@@ -454,8 +454,8 @@ def colors(P, ev: Events, t, style="fireworks"):
             out += (mask * ev.off_s[k] * np.exp(-a / 0.09))[:, None] * _hsv(np.full(N, (bar_hue + 0.5) % 1), 0.5)
     elif style == "wave":
         # calm: downbeat = a band in the bar's colour rising from the base through the lower two thirds;
-        # on-beat = soft flash on the left half (no off-beats: too flashy).
-        # Left is in the viewer's frame: x < 0 is left from the front (render with view_angle(style) = 0).
+        # every beat (downbeats too) = a small firework burst at a random bulb, in the bar's colour lightened
+        # (burst_center: the same hash as the browser player). No off-beats: too flashy.
         nbar = np.count_nonzero(ev.down[past]) if len(past) else 0
         col = _hsv(XMAS_HUES[nbar % len(XMAS_HUES)], 0.9)
         Pd = period_at(ev, t)
@@ -468,18 +468,27 @@ def colors(P, ev: Events, t, style="fireworks"):
                 fade = (1 - a / (1.6 * Pd)) ** 1.5
                 band = np.exp(-((z - h) / 0.09) ** 2) + 0.35 * (z < h)  # bright front + a glow left behind it
                 out += (fade * band)[:, None] * col
-        left = 1 / (1 + np.exp(P[:, 0] / 4.0))                        # soft edge across the middle
-        if len(past):
-            a = t - ev.t[past[-1]]
-            out += (0.55 * np.exp(-a / (0.22 * Pd)) * left)[:, None] * (0.6 * col + 0.4)
+        for k in past[-3:]:
+            a = t - ev.t[k]
+            if a < BURST_S:
+                d = np.linalg.norm(P - P[burst_center(ev.t[k], N)], axis=1)
+                r = 32 * (1 - np.exp(-a / 0.18)) * (0.6 + 0.4 * ev.strength[k])
+                g = np.exp(-((d - r) / 6) ** 2) * (1 - a / BURST_S) ** 2 + np.exp(-(d / 8) ** 2) * np.exp(-a / 0.08)
+                out += (1.5 * g)[:, None] * (0.6 * col + 0.4)
     return np.clip(out, 0, 1)
 
 
 XMAS_HUES = [0.0, 0.33, 0.12, 0.58]  # red, green, gold, ice blue: one per bar
+BURST_S = 0.9                         # wave style: a beat burst's life (s)
+
+
+def burst_center(t, n):
+    """Bulb index of a beat's burst: an integer hash of the beat time in ms (exact in JS doubles too)."""
+    return ((int(round(t * 1000)) * 2654435761) % 2 ** 32) * n >> 32   # high bits: the low ones barely change
 
 
 def view_angle(style, t):
-    """Render view angle (rad) at time t: fixed for styles with a left/right, else a slow turn."""
+    """Render view angle (rad) at time t: fixed for wave (matches the browser player), else a slow turn."""
     return 0.0 if style == "wave" else 0.25 * t
 
 
