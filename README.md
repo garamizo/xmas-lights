@@ -37,6 +37,10 @@ it (or absolute).
    (gitignored) and fill in `WIFI_SSID`, `WIFI_PASS`, `APP_KEY`, `APP_SECRET` and `LIGHT_ID`.
 6. `just lights-3d /dev/ttyUSB0` (the production firmware `Arduino/patterns_3d`; `-DLED_PIN=N` works here too).
    Alexa turns it on/off and sets the brightness; without WiFi or internet the patterns still run.
+   `just lights-layered /dev/ttyUSB0` flashes `Arduino/patterns_layered` instead (warm glow plus rotating
+   patterns); `just preview` renders it on the PC to `build/preview_playlist.mp4` (`just preview fire 10`:
+   one pattern for 10 s; `just preview playlist 400`: the whole show). Set `-DFRONT_DEG=N` to
+   the direction you view the tree from (measure it with `-DCOMPASS`).
 
 The board's serial port is always the first argument of `just pio` and `just flash`; there is no
 default. Find it with `ls /dev/ttyUSB* /dev/ttyACM*` or `pio device list` (often `/dev/ttyUSB0`).

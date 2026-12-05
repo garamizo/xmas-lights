@@ -1,4 +1,5 @@
 import os
+import re
 import shutil
 from pathlib import Path
 
@@ -205,10 +206,12 @@ def test_update_header_rejects_bad_structure():
     text = HEADER.read_text()
     cart = np.zeros((450, 3), np.int8)
     arr = text[text.index("const int8_t cartesian") : text.index("};") + 2]
+    no_diameter = re.sub(r"const float diameter\s*=[^;]*;", "", text)
+    assert no_diameter != text
     bad = [
         text.replace("NUM_LEDS    450", "NUM_LEDS    449"),
         text.replace(arr, arr + "\n" + arr),
-        text.replace("const float diameter = 72;", ""),
+        no_diameter,
     ]
     for b in bad:
         with pytest.raises(CalibrationError):

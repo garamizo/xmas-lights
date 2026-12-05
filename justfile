@@ -67,11 +67,13 @@ pio *args:
       if (( ${#ports[@]} )); then printf '  %s\n' "${ports[@]}"; else echo "  none found (board plugged in?)"; fi
       echo "sketches:"
       for f in Arduino/*/platformio.ini; do f=${f%/platformio.ini}; echo "  ${f#Arduino/}"; done
-      echo "  (patterns_3d and patterns_1d need Arduino/common/credentials.h)"
+      echo "  (patterns_3d, patterns_layered and patterns_1d need Arduino/common/credentials.h)"
       echo "flags:"
       echo "  -DLED_PIN=N         data GPIO (default 13)"
       echo "  -DLED_COUNT=N       bulb count (default 450); calibrate_blinker: 1-512, must match coordinates.h"
       echo "  -DLED_BRIGHTNESS=N  1-255, calibrate_blinker and strip_test (default 255), patterns_1d (default 128)"
+      echo "  -DFRONT_DEG=N       patterns_layered: viewing direction, degrees CCW from +x seen from above (default in the .ino)"
+      echo "  -DCOMPASS           patterns_layered: show the eight azimuth sectors to measure FRONT_DEG"
       echo "  -DLED_GREEN=N, -DLED_RED=N  1-255, calibrate_blinker code colours (default 255)"
     }
     if [[ $# -eq 0 ]]; then usage; exit 0; fi
@@ -91,6 +93,17 @@ lights-3d *args:
     if [[ $# -eq 0 ]]; then exec {{just_executable()}} pio; fi
     port="$1"; shift
     exec {{just_executable()}} pio "$port" patterns_3d "$@"
+
+# Flash the layered 3D patterns (warm glow + rotating patterns), with Alexa: `just lights-layered <port> [-D flags]`
+lights-layered *args:
+    #!/usr/bin/env bash
+    if [[ $# -eq 0 ]]; then exec {{just_executable()}} pio; fi
+    port="$1"; shift
+    exec {{just_executable()}} pio "$port" patterns_layered "$@"
+
+# Render a pattern or the whole playlist (default, 40 s) on the PC into build/preview_<name>.mp4: `just preview [pattern|playlist] [seconds] [--out P] [--fps N] [--front-deg D] [--orbit]`
+preview *args:
+    .env/bin/python -m xmas_lights.firmware_preview "$@"
 
 # Flash the calibration-free patterns (twinkle, rainbow, red/green, candy cane), with Alexa: `just lights-1d <port> [-D flags]`
 lights-1d *args:
