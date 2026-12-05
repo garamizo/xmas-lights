@@ -1,0 +1,417 @@
+"""madmom lite for the `music_3d` firmware: exporter, golden fixture and synthetic test clip.
+
+`export_tables()` reads madmom's online beat tracker (one network, `BEATS_LSTM[0]`, weights rounded to
+int8 with one symmetric scale per matrix, as the spike's `madmom_lite`) and returns every table the
+firmware needs: the logarithmic filterbank, the chroma map, the LSTM tensors and the online DBN's
+transition and observation tables. `write_header` turns them into `Arduino/music_3d/model_data.h`
+(deterministic text, so a regeneration is byte-identical) and `parse_header` reads that header back.
+`golden(path)` writes the test fixture: madmom's features, the int8 network's activations and the DBN's
+beat frames for `synth_clip(seed)`.
+
+madmom is imported lazily: only `export_tables`, `export_header` and `golden` need it (a git install
+pinned to `MADMOM_COMMIT`; see README). The model is CC BY-NC-SA 4.0 (non-commercial use).
+"""
+import argparse
+import hashlib
+import json
+import re
+from pathlib import Path
+
+import numpy as np
+
+SR = 44100  # sample rate [Hz]
+HOP = 441  # hop size [samples] (100 frames/s)
+FRAME = 2048  # frame and FFT size [samples]
+NBINS = 1024  # FFT magnitude bins 0..1023 (no Nyquist)
+NBANDS = 81  # logarithmic filterbank bands
+NFEAT = 2 * NBANDS  # [log spectrum, positive difference]
+NUNITS = 25  # LSTM units per layer
+FPS = 100
+
+MADMOM_COMMIT = "27f032e8947204902c675e5e341a3faf5dc86dae"
+EXPORTER_VERSION = 1
+SEED = 2026
+
+GATES = ("input_gate", "forget_gate", "cell", "output_gate")  # order of the stacked LSTM tensors
+PEEPHOLE_GATES = ("input_gate", "forget_gate", "output_gate")  # the cell has no peepholes
+
+ROOT = Path(__file__).resolve().parents[2]
+COORDINATES_H = ROOT / "Arduino" / "patterns_3d" / "coordinates.h"
+
+
+# --- synthetic clip ------------------------------------------------------------------------------
+
+def _midi_hz(m):
+    return 440.0 * 2.0 ** ((m - 69) / 12)
+
+
+def synth_clip(seed: int = SEED) -> np.ndarray:
+    """12 s of float32 audio at 44.1 kHz: 10 s of 128 bpm 4/4 (kick on 1 and 3, snare on 2 and 4, hats
+    on eighths, a bass line on eighths and one chord per bar: C, Am, F, G), mixed to about -20 dBFS RMS,
+    then 2 s of uniform noise at -70 dBFS RMS. Deterministic: noise from numpy's PCG64 (uniform draws
+    only), the rest closed-form, computed in float64."""
+    rng = np.random.Generator(np.random.PCG64(seed))
+    n, n_music = 12 * SR, 10 * SR
+    beat = 60.0 / 128
+    t0 = 0.05  # first downbeat [s]
+    y = np.zeros(n)
+
+    def add(start_s, sig):
+        i = int(round(start_s * SR))
+        seg = sig[: max(0, n_music - i)]
+        y[i:i + len(seg)] += seg
+
+    def tt(dur):
+        return np.arange(int(round(dur * SR))) / SR
+
+    def noise(m):
+        return rng.random(m) * 2 - 1
+
+    tk = tt(0.3)
+    kick = np.sin(2 * np.pi * np.cumsum(50 + 100 * np.exp(-tk / 0.03)) / SR) * np.exp(-tk / 0.12)
+    ts = tt(0.25)
+    th = tt(0.08)
+    chords = [(60, 64, 67), (57, 60, 64), (53, 57, 60), (55, 59, 62)]  # C, Am, F, G
+    roots = [36, 33, 41, 43]
+
+    nbeats = int(np.floor((10.0 - t0) / beat)) + 1
+    for k in range(nbeats):
+        tb = t0 + k * beat
+        bar, pos = divmod(k, 4)
+        if pos in (0, 2):
+            add(tb, 0.9 * kick)
+        else:
+            add(tb, 0.5 * (0.6 * noise(len(ts)) * np.exp(-ts / 0.08)
+                           + 0.4 * np.sin(2 * np.pi * 180 * ts) * np.exp(-ts / 0.05)))
+        for half in (0, 1):
+            te = tb + half * beat / 2
+            hat = np.diff(noise(len(th) + 1)) * np.exp(-th / 0.02)
+            add(te, (0.12 if half else 0.08) * hat)
+            tn = tt(beat / 2)
+            f = _midi_hz(roots[bar % 4])
+            env = np.minimum(1, tn / 0.005) * np.exp(-tn / 0.15)
+            add(te, 0.35 * env * sum(np.sin(2 * np.pi * h * f * tn) / h for h in (1, 2, 3, 4)))
+        if pos == 0:
+            tc = tt(4 * beat)
+            env = np.minimum(1, tc / 0.02) * np.minimum(1, (4 * beat - tc) / 0.05)
+            pad = sum(np.sin(2 * np.pi * _midi_hz(m) * tc) + 0.3 * np.sin(4 * np.pi * _midi_hz(m) * tc)
+                      for m in chords[bar % 4])
+            add(tb, 0.08 * env * pad)
+
+    fade = int(0.02 * SR)
+    y[n_music - fade:n_music] *= np.linspace(1, 0, fade)
+    music = y[:n_music]
+    y[:n_music] *= min(10 ** (-20 / 20) / np.sqrt(np.mean(music ** 2)), 0.95 / np.abs(music).max())
+    y[n_music:] = noise(n - n_music) * 10 ** (-70 / 20) * np.sqrt(3)
+    return y.astype(np.float32)
+
+
+# --- madmom ---------------------------------------------------------------------------------------
+
+def installed_madmom_commit():
+    """The git commit madmom was installed from (its `direct_url.json`), or None."""
+    from importlib import metadata
+    try:
+        info = json.loads(metadata.distribution("madmom").read_text("direct_url.json") or "{}")
+    except metadata.PackageNotFoundError:
+        return None
+    return info.get("vcs_info", {}).get("commit_id")
+
+
+def _quantize(nn, bits=8):
+    """The spike's rule (`beatlab._quantize`): round every weight, recurrent-weight and peephole matrix
+    (size > 1) of a madmom network to `bits`-bit symmetric integers, one scale per matrix
+    (max|w| / 127); biases unchanged. Sets the rounded float weights in place and returns
+    {(id(owner), name): (int8 values, float32 scale)}."""
+    q = {}
+    for layer in nn.layers:
+        for g in [v for v in vars(layer).values() if hasattr(v, "__dict__")] + [layer]:
+            for k in ("weights", "recurrent_weights", "peephole_weights"):
+                w = getattr(g, k, None)
+                if isinstance(w, np.ndarray) and w.size > 1:
+                    sc = np.abs(w).max() / (2 ** (bits - 1) - 1)
+                    r = np.round(w / sc)
+                    setattr(g, k, (r * sc).astype(w.dtype))
+                    q[(id(g), k)] = (r.astype(np.int8), np.float32(sc))
+    return q
+
+
+def _madmom_lite():
+    """madmom's online beat activation processor with network 0 rounded to int8 (as the spike's
+    `madmom_lite`, origin 'online'), the network and its quantised tensors."""
+    from madmom.features.beats import RNNBeatProcessor
+    from madmom.models import BEATS_LSTM
+    proc = RNNBeatProcessor(online=True, nn_files=[BEATS_LSTM[0]], origin="online")
+    nets = proc.processors[-1].processors[0].processors
+    assert len(nets) == 1
+    return proc, nets[0], _quantize(nets[0], 8), BEATS_LSTM[0]
+
+
+def export_tables() -> dict:
+    """Every table `model_data.h` holds, derived from madmom (see `write_header` for the layouts)."""
+    from madmom.audio.stft import fft_frequencies
+    from madmom.features.beats import DBNBeatTrackingProcessor
+    proc, nn, q, model_file = _madmom_lite()
+    t = {}
+    t["model_sha256"] = hashlib.sha256(Path(model_file).read_bytes()).hexdigest()
+    t["madmom_commit"] = installed_madmom_commit() or "unknown"
+
+    # filterbank, from the processor's own settings
+    chain = proc.processors[0].processors[1].processors[0].processors
+    framing, stft, filt, logp, diff = chain
+    assert (framing.frame_size, framing.hop_size, framing.origin) == (FRAME, HOP, "online")
+    assert stft.include_nyquist is False and stft.fft_size is None
+    assert (logp.mul, logp.add) == (1, 1) and diff.positive_diffs
+    fb = filt.filterbank(fft_frequencies(NBINS, SR), num_bands=filt.num_bands, fmin=filt.fmin,
+                         fmax=filt.fmax, fref=filt.fref, norm_filters=filt.norm_filters,
+                         unique_filters=filt.unique_filters)
+    fb = np.asarray(fb, np.float32)
+    assert fb.shape == (NBINS, NBANDS)
+    start, length, w = [], [], []
+    for b in range(NBANDS):
+        nz = np.nonzero(fb[:, b])[0]
+        start.append(nz[0])
+        length.append(nz[-1] - nz[0] + 1)
+        w.append(fb[nz[0]:nz[-1] + 1, b])
+    t["fb_start"] = np.array(start, np.uint16)
+    t["fb_len"] = np.array(length, np.uint16)
+    t["fb_w"] = np.concatenate(w).astype(np.float32)
+    from madmom.audio.filters import Filterbank
+    centre = np.asarray(Filterbank(fb, fft_frequencies(NBINS, SR)).center_frequencies, np.float32)
+    t["band_centre_hz"] = centre
+    t["bass_bands"] = np.array(int(np.argmax(centre > 200)), np.int32)  # leading bands with centre <= 200 Hz
+
+    # chroma: pitch class of every bin in 60 Hz..5 kHz (A4 = 440 Hz, C = 0), -1 elsewhere
+    f = np.arange(NBINS) * SR / FRAME
+    pc = np.full(NBINS, -1, np.int8)
+    inside = (f >= 60) & (f <= 5000)
+    pc[inside] = (np.round(12 * np.log2(f[inside] / 440)).astype(int) + 9) % 12
+    t["chroma_pc"] = pc
+
+    # network: 3 LSTM layers + feed-forward output
+    lstms, ff = nn.layers[:-1], nn.layers[-1]
+    assert len(lstms) == 3 and type(ff).__name__ == "FeedForwardLayer"
+    for i, layer in enumerate(lstms):
+        gates = [getattr(layer, g) for g in GATES]
+        peep = [getattr(layer, g) for g in PEEPHOLE_GATES]
+        assert layer.cell.peephole_weights is None
+        t[f"lstm{i}_w"] = np.stack([q[(id(g), "weights")][0] for g in gates])
+        t[f"lstm{i}_w_scale"] = np.array([q[(id(g), "weights")][1] for g in gates], np.float32)
+        t[f"lstm{i}_r"] = np.stack([q[(id(g), "recurrent_weights")][0] for g in gates])
+        t[f"lstm{i}_r_scale"] = np.array([q[(id(g), "recurrent_weights")][1] for g in gates], np.float32)
+        t[f"lstm{i}_p"] = np.stack([q[(id(g), "peephole_weights")][0] for g in peep])
+        t[f"lstm{i}_p_scale"] = np.array([q[(id(g), "peephole_weights")][1] for g in peep], np.float32)
+        t[f"lstm{i}_b"] = np.stack([g.bias for g in gates]).astype(np.float32)
+        t[f"lstm{i}_h0"] = np.asarray(layer.init, np.float32)
+        t[f"lstm{i}_c0"] = np.asarray(layer.cell_init, np.float32)
+    ffq, ffs = q[(id(ff), "weights")]
+    assert ffq.shape == (NUNITS, 1) and ff.bias.shape == (1,)
+    t["ff_w"] = ffq[:, 0].copy()
+    t["ff_scale"] = np.array(ffs, np.float32)
+    t["ff_b"] = np.array(ff.bias[0], np.float32)
+
+    # online DBN (defaults): transition CSR by destination state, observation pointers (1 = beat)
+    dbn = DBNBeatTrackingProcessor(fps=FPS, online=True)
+    tm, om = dbn.tm, dbn.om
+    assert tm.states.max() < 2 ** 16 and tm.pointers.max() < 2 ** 16 and set(np.unique(om.pointers)) == {0, 1}
+    assert np.allclose(dbn.hmm.initial_distribution, 1 / tm.num_states)  # uniform start
+    t["dbn_states"] = tm.states.astype(np.uint16)
+    t["dbn_pointers"] = tm.pointers.astype(np.uint16)
+    t["dbn_probs"] = tm.probabilities.astype(np.float32)
+    t["dbn_beat"] = om.pointers.astype(np.uint8)
+    t["dbn_obs_lambda"] = np.array(om.observation_lambda, np.float32)
+    t["dbn_max_bpm"] = np.array(dbn.max_bpm, np.float32)
+    return t
+
+
+# --- header ----------------------------------------------------------------------------------------
+
+_CTYPE = {np.dtype(np.int8): "int8_t", np.dtype(np.uint8): "uint8_t", np.dtype(np.uint16): "uint16_t",
+          np.dtype(np.int32): "int", np.dtype(np.float32): "float"}
+_NPTYPE = {"int8_t": np.int8, "uint8_t": np.uint8, "uint16_t": np.uint16, "int": np.int32,
+           "float": np.float32}
+
+_LAYOUT = """\
+// Layouts (row-major, C order):
+//   fb_start/fb_len[band], fb_w: band b weighs FFT magnitude bins fb_start[b] .. fb_start[b]+fb_len[b]-1
+//     with fb_w[sum(fb_len[:b]) ...] (madmom LogarithmicFilterbank, 12/octave, 30 Hz..17 kHz, norm, unique).
+//   band_centre_hz[band]; bass_bands = number of leading bands with centre <= 200 Hz.
+//   chroma_pc[bin]: pitch class 0..11 (C = 0, A4 = 440 Hz) of FFT bins 60 Hz..5 kHz, -1 elsewhere.
+//   lstmL_w[g][i][j], lstmL_r[g][k][j], lstmL_b[g][j]: gate g in (input, forget, cell, output), input i,
+//     previous output k, unit j; weight = int8 * lstmL_w_scale[g] (resp. lstmL_r_scale[g]); pre-activation
+//     x.W + h_prev.R + b (+ peephole * c). lstmL_p[g][j], g in (input, forget, output): peephole =
+//     int8 * lstmL_p_scale[g]. lstmL_h0/c0: initial output and cell state.
+//   ff_w[j] * ff_scale, ff_b: output = sigmoid(h.w + b).
+//   dbn_states/dbn_probs[k] for k in dbn_pointers[s] .. dbn_pointers[s+1]-1: transitions into state s
+//     (from dbn_states[k], with probability dbn_probs[k]); dbn_beat[s] = 1 for the beat states.
+//   dbn_obs_lambda: beat states get density act, the others (1 - act) / (lambda - 1).
+//   dbn_max_bpm: reported beats are at least 60 / dbn_max_bpm s apart.
+"""
+
+
+def _fmt(v, ctype):
+    if ctype == "float":
+        v = float(v)
+        assert np.isfinite(v)
+        s = "%.9g" % v
+        if not any(c in s for c in ".e"):
+            s += ".0"
+        return s + "f"
+    return "%d" % int(v)
+
+
+def _array(a, ctype, per_line):
+    """Nested-brace C initializer of `a`; innermost rows wrapped at `per_line` values."""
+    if a.ndim == 1:
+        vals = [_fmt(v, ctype) for v in a]
+        lines = [", ".join(vals[i:i + per_line]) for i in range(0, len(vals), per_line)]
+        return "{\n    " + ",\n    ".join(lines) + "\n}"
+    return "{\n" + ",\n".join(_array(s, ctype, per_line) for s in a) + "\n}"
+
+
+def write_header(tables: dict, path):
+    """Write `model_data.h`: one `static const` per table (arrays with literal dimensions), `constexpr`
+    sizes, all inside `namespace model`. Deterministic text (floats as %.9g, exact for float32)."""
+    t = tables
+    out = [
+        "// model_data.h -- generated by xmas-music-export; do not edit.",
+        "// Tables for Arduino/music_3d (madmom lite): filterbank, chroma map, int8 LSTM beat network,",
+        "// online DBN beat tracker. Regenerate: xmas-music-export --header Arduino/music_3d/model_data.h",
+        "//",
+        "// Model and algorithms: madmom, CPJKU, CC BY-NC-SA 4.0 (non-commercial use only),",
+        "//   https://github.com/CPJKU/madmom -- models/beats/2016/beats_lstm_1.pkl (BEATS_LSTM[0]),",
+        "//   weights rounded to int8 with one symmetric scale per matrix (max|w| / 127).",
+        f"// Model SHA-256: {t['model_sha256']}",
+        f"// madmom commit: {t['madmom_commit']}",
+        f"// Exporter version: {EXPORTER_VERSION}",
+        "//",
+        _LAYOUT.rstrip("\n"),
+        "#pragma once",
+        "#include <stdint.h>",
+        "",
+        "namespace model {",
+        "",
+        f"constexpr int kSampleRate = {SR};",
+        f"constexpr int kHop = {HOP};",
+        f"constexpr int kFrame = {FRAME};",
+        f"constexpr int kNumBins = {NBINS};",
+        f"constexpr int kNumBands = {NBANDS};",
+        f"constexpr int kNumFeatures = {NFEAT};",
+        f"constexpr int kFbWeights = {len(t['fb_w'])};",
+        f"constexpr int kLstmLayers = 3;",
+        f"constexpr int kLstmUnits = {NUNITS};",
+        f"constexpr int kDbnStates = {len(t['dbn_beat'])};",
+        f"constexpr int kDbnTransitions = {len(t['dbn_states'])};",
+        f"constexpr int kDbnBeatStates = {int(t['dbn_beat'].sum())};",
+        f"constexpr int kExporterVersion = {EXPORTER_VERSION};",
+        "",
+    ]
+    for name, v in t.items():
+        if isinstance(v, str):
+            out += [f'static const char {name}[] = "{v}";', ""]
+            continue
+        v = np.asarray(v)
+        ctype = _CTYPE[v.dtype]
+        if v.ndim == 0:
+            out.append(f"static const {ctype} {name} = {_fmt(v, ctype)};")
+        else:
+            dims = "".join(f"[{d}]" for d in v.shape)
+            per_line = 8 if ctype == "float" else 25
+            out.append(f"static const {ctype} {name}{dims} = {_array(v, ctype, per_line)};")
+        out.append("")
+    out += ["}  // namespace model", ""]
+    Path(path).write_text("\n".join(out))
+
+
+_DECL = re.compile(r"^static const (\w+) (\w+)(\[\]|(?:\[\d+\])*) = (.*?);$", re.M | re.S)
+
+
+def parse_header(path) -> dict:
+    """Read `model_data.h` back into the dict `export_tables` returns (same keys, dtypes, shapes)."""
+    t = {}
+    for ctype, name, dims, body in _DECL.findall(Path(path).read_text()):
+        if ctype == "char":
+            t[name] = body.strip().strip('"')
+            continue
+        dt = _NPTYPE[ctype]
+        vals = [s.strip() for s in body.replace("{", " ").replace("}", " ").split(",")]
+        vals = [float(s.rstrip("f")) if ctype == "float" else int(s) for s in vals if s]
+        shape = tuple(int(d) for d in re.findall(r"\d+", dims))
+        t[name] = np.array(vals, dt).reshape(shape)
+    return t
+
+
+def export_header(path):
+    write_header(export_tables(), path)
+
+
+# --- golden fixture ---------------------------------------------------------------------------------
+
+def coordinates(path=COORDINATES_H) -> np.ndarray:
+    """Bulb positions (NUM_LEDS, 3) int8 from a `coordinates.h`."""
+    s = Path(path).read_text()
+    n = int(re.search(r"#define\s+NUM_LEDS\s+(\d+)", s).group(1))
+    s = s[s.index("cartesian"):]
+    s = s[:s.index("};")]
+    rows = re.findall(r"\{\s*(-?\d+),\s*(-?\d+),\s*(-?\d+)\s*\}", s)
+    assert len(rows) == n, (len(rows), n)
+    return np.array(rows, int).astype(np.int8)
+
+
+def golden(path, spike=None):
+    """Write the test fixture (npz) for `synth_clip(SEED)`: madmom's 162 features per frame, the int8
+    network's activations, the online DBN's reported beats as frame indices, a frozen copy of the bulb
+    positions, every `export_tables()` entry as `tab_<key>`, the model hash and madmom commit.
+
+    `spike`, if given, is called with the fixture dict and returns `(spike_t (40,), spike_rgb (40, 450, 3))`,
+    the spike's own wave colours at 40 instants; stored as `spike_t`/`spike_rgb`."""
+    from madmom.audio.signal import Signal
+    from madmom.features.beats import DBNBeatTrackingProcessor
+    clip = synth_clip(SEED)
+    proc = _madmom_lite()[0]
+    feats = proc.processors[0](Signal(clip, sample_rate=SR, num_channels=1))
+    act = proc.processors[1](feats)
+    feats, act = np.asarray(feats), np.asarray(act).ravel()
+    assert feats.dtype == np.float32 and feats.shape == (int(np.ceil(len(clip) / HOP)), NFEAT)
+    beats = DBNBeatTrackingProcessor(fps=FPS, online=True).process_online(act, reset=True)
+    tables = export_tables()
+    fx = {
+        "seed": np.array(SEED, np.int64),
+        "clip_sha256": hashlib.sha256(clip.tobytes()).hexdigest(),
+        "features": feats,
+        "activations": act.astype(np.float32),
+        "beat_frames": np.round(np.asarray(beats, np.float64) * FPS).astype(np.int64),
+        "bulbs": coordinates(),
+        "model_sha256": tables["model_sha256"],
+        "madmom_commit": tables["madmom_commit"],
+    }
+    if spike is not None:
+        st, srgb = spike(dict(fx))
+        st, srgb = np.asarray(st, np.float64), np.asarray(srgb, np.float32)
+        assert st.shape == (40,) and srgb.shape == (40, len(fx["bulbs"]), 3)
+        fx["spike_t"], fx["spike_rgb"] = st, srgb
+    fx.update({f"tab_{k}": v for k, v in tables.items()})
+    np.savez_compressed(path, **fx)
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="xmas-music-export", description=(
+        "Export madmom lite (madmom at the pinned commit required) to the music_3d firmware header "
+        "and/or write the golden test fixture."))
+    ap.add_argument("--header", type=Path, help="write model_data.h here")
+    ap.add_argument("--golden", type=Path, help="write the golden fixture (npz) here")
+    a = ap.parse_args(argv)
+    if not (a.header or a.golden):
+        ap.error("nothing to do: give --header and/or --golden")
+    commit = installed_madmom_commit()
+    if commit != MADMOM_COMMIT:
+        print(f"warning: madmom commit {commit}, pinned {MADMOM_COMMIT}; output will not match the fixture")
+    if a.header:
+        a.header.parent.mkdir(parents=True, exist_ok=True)
+        export_header(a.header)
+        print(f"wrote {a.header}")
+    if a.golden:
+        a.golden.parent.mkdir(parents=True, exist_ok=True)
+        golden(a.golden)
+        print(f"wrote {a.golden}")
+    return 0
