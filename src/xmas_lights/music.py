@@ -358,10 +358,14 @@ def coordinates(path=COORDINATES_H) -> np.ndarray:
     return np.array(rows, int).astype(np.int8)
 
 
-def golden(path, spike=None):
+def golden(path, spike=None, bulbs=None):
     """Write the test fixture (npz) for `synth_clip(SEED)`: madmom's 162 features per frame, the int8
     network's activations, the online DBN's reported beats as frame indices, a frozen copy of the bulb
     positions, every `export_tables()` entry as `tab_<key>`, the model hash and madmom commit.
+
+    `bulbs` (N, 3) int8: the frozen positions to store. Pass the existing fixture's `bulbs` when
+    regenerating, so a recalibrated `coordinates.h` does not re-base the fixture; None reads
+    `coordinates.h` (first generation, or a deliberate re-base).
 
     `spike`, if given, is called with the fixture dict and returns `(spike_t (40,), spike_rgb (40, 450, 3))`,
     the spike's own wave colours at 40 instants; stored as `spike_t`/`spike_rgb`."""
@@ -381,7 +385,7 @@ def golden(path, spike=None):
         "features": feats,
         "activations": act.astype(np.float32),
         "beat_frames": np.round(np.asarray(beats, np.float64) * FPS).astype(np.int64),
-        "bulbs": coordinates(),
+        "bulbs": coordinates() if bulbs is None else np.asarray(bulbs).astype(np.int8),
         "model_sha256": tables["model_sha256"],
         "madmom_commit": tables["madmom_commit"],
     }
@@ -400,6 +404,9 @@ def main(argv=None):
         "and/or write the golden test fixture."))
     ap.add_argument("--header", type=Path, help="write model_data.h here")
     ap.add_argument("--golden", type=Path, help="write the golden fixture (npz) here")
+    ap.add_argument("--fresh-bulbs", action="store_true", help=(
+        "take the fixture's bulb positions from patterns_3d/coordinates.h even if the fixture exists "
+        "(default: keep the existing fixture's frozen copy)"))
     a = ap.parse_args(argv)
     if not (a.header or a.golden):
         ap.error("nothing to do: give --header and/or --golden")
@@ -412,6 +419,11 @@ def main(argv=None):
         print(f"wrote {a.header}")
     if a.golden:
         a.golden.parent.mkdir(parents=True, exist_ok=True)
-        golden(a.golden)
-        print(f"wrote {a.golden}")
+        bulbs = None
+        if a.golden.exists() and not a.fresh_bulbs:
+            with np.load(a.golden, allow_pickle=False) as z:
+                bulbs = z["bulbs"]
+        golden(a.golden, bulbs=bulbs)
+        src = "coordinates.h" if bulbs is None else "the existing fixture"
+        print(f"wrote {a.golden} (bulbs from {src})")
     return 0

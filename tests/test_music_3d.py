@@ -27,6 +27,7 @@ def parsed():
     return music.parse_header(HEADER)
 
 
+# The hash pins numpy's float64 sin/exp: it can differ on another CPU or numpy build (SIMD paths).
 def test_synth_clip_is_deterministic(fix):
     seed = int(fix["seed"])
     x = music.synth_clip(seed)
@@ -111,6 +112,12 @@ def test_fixture_contents(fix):
     assert np.all(np.abs(np.diff(music_beats[3:]) - 6000 / 128) <= 1.5)
 
 
+def _spike_hook():
+    """The callable `music.golden(spike=...)` needs to recompute `spike_t`/`spike_rgb`; Task 7 wires it.
+    None until then: the regenerated fixture is compared without the `spike_*` keys."""
+    return None
+
+
 def _installed_commit():
     pytest.importorskip("madmom")
     return music.installed_madmom_commit()
@@ -123,10 +130,12 @@ def test_regenerates_byte_for_byte(tmp_path, fix):
     music.write_header(music.export_tables(), h)
     assert h.read_bytes() == HEADER.read_bytes()
     g = tmp_path / "golden.npz"
-    music.golden(g)
+    spike = _spike_hook()
+    music.golden(g, spike=spike, bulbs=fix["bulbs"])  # the frozen bulbs, never today's coordinates.h
     with np.load(g, allow_pickle=False) as z:
         new = {k: z[k] for k in z.files}
-    assert set(new) == set(fix)
-    for k in fix:
+    keys = set(fix) if spike else {k for k in fix if not k.startswith("spike_")}
+    assert set(new) == keys
+    for k in keys:
         assert new[k].dtype == fix[k].dtype, k
         assert np.array_equal(new[k], fix[k]), k
