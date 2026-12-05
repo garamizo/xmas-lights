@@ -82,3 +82,39 @@ class Show {
   bool begun_ = false;
   uint32_t t_cur_ = 0, t_in_ = 0;
 };
+
+// ---- background, topper, compass, compositing ----
+constexpr CRGB GLOW = CRGB(40, 18, 3);  // under everything, every frame (tunable; mean output ~0.08)
+
+// Gold twinkle on bulbs with h >= 0.9, added over every pattern. Adds nothing elsewhere.
+// Time phase: uint8_t((now >> 4) + offset). Truncating a power-of-two shift of now to 8 bits is
+// continuous across the 2^32 wrap (2^32 is a multiple of 2^4 * 2^8); no float division of now.
+static void draw_star(uint32_t now, CRGB *out) {
+  for (int i = 0; i < NUM_LEDS; i++) {
+    if (geo.h[i] < 0.9f) continue;
+    const uint8_t phase = (uint8_t)((now >> 4) + (uint8_t)(i * 37));
+    const uint8_t v = scale8(cubicwave8(phase), 200);
+    out[i] += CRGB(v, scale8(v, 150), scale8(v, 20));  // gold
+  }
+}
+
+// Debug view: eight 45-degree sectors by azimuth (sector 0 = +x), ignores FRONT_DEG.
+static void draw_compass(CRGB *out) {
+  for (int i = 0; i < NUM_LEDS; i++) {
+    float a = geo.angle[i] * 180.0f / (float)M_PI;
+    a -= 360.0f * floorf(a / 360.0f);
+    const int s = (int)floorf((a + 22.5f) / 45.0f) & 7;
+    out[i] = CHSV((uint8_t)(s * 32), 255, 160);
+  }
+}
+
+// glow, then the playlist overlay, then the star, with saturating adds.
+static void compose(Show &show, uint32_t now, CRGB *leds) {
+  static CRGB overlay[NUM_LEDS], star[NUM_LEDS];
+  fill_solid(leds, NUM_LEDS, GLOW);
+  show.frame(now, overlay);
+  for (int i = 0; i < NUM_LEDS; i++) leds[i] += overlay[i];
+  fill_solid(star, NUM_LEDS, CRGB::Black);
+  draw_star(now, star);
+  for (int i = 0; i < NUM_LEDS; i++) leds[i] += star[i];
+}
