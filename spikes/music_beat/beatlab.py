@@ -344,6 +344,28 @@ def madmom_lite(name, net=0, bits=8, meter="auto", origin="online"):
     return _ev(t, downbeat_vote(fr, t, meter), None, t[1:], 60 / np.maximum(np.diff(t), 1e-3))
 
 
+def madmom_cpp(name):
+    """The firmware's C++ tracker (Arduino/music_3d/beat_tracker.cpp) through the host driver, with the board
+    defaults (AGC, DC filter, silence gate -60 dBFS, stop gate), fed as the board is: whole 441-sample hops, no
+    leading zeros. The event of DBN frame f is timed at the end of that frame, (f + 1) / 100 s (the conformance
+    runs prepend 440 zeros, which makes frame f end at f / 100 s: the same audio instant). Downbeat: the causal
+    vote of the spec. Never cached (it depends on the C++ and the vote constants)."""
+    import sys, tempfile
+    sys.path.insert(0, os.path.join(REPO, "src"))
+    from xmas_lights import music
+    global _HOST
+    if _HOST is None:
+        _HOST = music.build_host(tempfile.mkdtemp(prefix="music_host_"))
+    x = load(name, 44100)
+    x = x[:len(x) // 441 * 441]
+    r = music.run_host(_HOST, "track", x, cols=3)
+    t = (r[:, 0].astype(float) + 1) / 100
+    return _ev(t, r[:, 1] > 0.5, None, t[1:], 60 / np.maximum(np.diff(t), 1e-3))
+
+
+_HOST = None
+
+
 def reference(name):
     """madmom offline RNN + DBN joint beat/downbeat tracker (3/4 and 4/4). Sees the whole song: not real-time."""
     from madmom.audio.signal import Signal
@@ -361,6 +383,7 @@ TRACKERS = {  # id: (label, fn, runs on the ESP32?)
     "flux_pll2": ("BTrack-like v2 (bass, half-beat tempo)", flux_pll2, True),
     "aubio_tempo": ("aubio tempo", aubio_tempo, True),
     "madmom_lite": ("madmom lite: 1 net, int8", madmom_lite, True),
+    "madmom_cpp": ("madmom lite in C++ (the firmware)", madmom_cpp, True),
     "madmom_online": ("madmom online RNN (PC)", madmom_online, False),
     "reference": ("Offline reference (sees future)", reference, False),
 }
@@ -371,6 +394,10 @@ def run(tracker, name, **kw):
     comes from REF_OF."""
     if tracker == "reference" and name in REF_OF:
         return run("reference", REF_OF[name]) if REF_OF[name] else _ev([])
+    if tracker in NO_CACHE:
+        ev = TRACKERS[tracker][1](name, **kw)
+        ev.off_t, ev.off_s = offbeats(name, ev, tracker)
+        return ev
     if not kw and (tracker, name) in _RUN:
         return _RUN[tracker, name]
     path = os.path.join(CACHE, f"{name}__{tracker}.pkl")
@@ -387,6 +414,7 @@ def run(tracker, name, **kw):
     return ev
 
 
+NO_CACHE = {"madmom_cpp"}  # depend on code, not only on parameters: never cached (the disk cache is keyed by name)
 _RUN = {}  # default-parameter results of this process
 
 
@@ -439,12 +467,12 @@ def fscore(ref, est, tol=0.07):
 
 def score(ref: Events, ev: Events, skip=5.0, dur=None):
     """Beat F (+-70 ms), downbeat F, median firing offset (ms; + = late), fires per minute (when dur, the clip's
-    length in s, is given). The first `skip` s (warm-up) is ignored. No reference beats (speech only): F is NaN."""
+    length in s, is given). The first `skip` s (warm-up) is ignored. No reference beats (speech only): F is NaN; no downbeats emitted against a reference with some: down F is 0."""
     rb, eb = ref.t[ref.t > skip], ev.t[ev.t > skip]
     rd, ed = ref.t[ref.down & (ref.t > skip)], ev.t[ev.down & (ev.t > skip)]
     _, offs = match(rb, eb)
     nan = float("nan")
-    return dict(beat_f=fscore(rb, eb) if len(rb) else nan, down_f=fscore(rd, ed) if ev.down.any() and len(rd) else nan,
+    return dict(beat_f=fscore(rb, eb) if len(rb) else nan, down_f=(fscore(rd, ed) if ev.down.any() else 0.0) if len(rd) else nan,
                 per_min=len(eb) / (dur - skip) * 60 if dur else nan,
                 off_f=fscore(ref.off_t[ref.off_t > skip], ev.off_t[ev.off_t > skip]) if len(ev.off_t) and len(ref.off_t) else nan,
                 offset_ms=float(np.median(offs) * 1000) if len(offs) else float("nan"))
