@@ -10,7 +10,8 @@ button.on{background:#5a1d1d;border-color:#a33}
 #meter{width:min(96vw,calc(62vh*0.75));height:8px;background:#1a1a22;border-radius:4px;overflow:hidden;margin:4px 0}
 #lvl{height:100%;width:0;background:#3c9;transition:width .05s}
 #c{width:min(96vw,calc(62vh*0.75));height:auto}
-#strip{width:min(96vw,calc(62vh*0.75));height:auto}
+#strip,#spec,#trace{width:min(96vw,calc(62vh*0.75));height:auto}
+.lab{color:#888;font-size:12px;width:min(96vw,calc(62vh*0.75));margin-top:6px}
 small{color:#888;max-width:720px;text-align:center;padding:4px 10px 14px}
 </style></head><body>
 <div class="bar">
@@ -21,6 +22,10 @@ small{color:#888;max-width:720px;text-align:center;padding:4px 10px 14px}
 <div id="meter"><div id="lvl"></div></div>
 <canvas id="c" width="600" height="800"></canvas>
 <canvas id="strip" width="600" height="44"></canvas>
+<div class="lab">Microphone spectrum (in the browser, before the server): 30 Hz - 16 kHz, log scale</div>
+<canvas id="spec" width="600" height="120"></canvas>
+<div class="lab">Server: beat probability of each 10 ms frame (cyan), fired beats (white; red = downbeat), last 5 s</div>
+<canvas id="trace" width="600" height="90"></canvas>
 <small>The audio goes to the server, which runs the firmware's beat tracker (madmom lite: one int8 network +
 madmom's online beat tracker + the causal downbeat vote); the tree draws the firmware's wave show: a band in
 the bar's colour rises on each downbeat, a burst at a random bulb on every beat; warm white after 3 s of quiet.
@@ -122,11 +127,48 @@ function strip(t) {
   sctx.strokeStyle = '#ffc800'; sctx.lineWidth = 1; sctx.beginPath(); sctx.moveTo(x(t), 0); sctx.lineTo(x(t), h); sctx.stroke()
 }
 
+const spctx = $('spec').getContext('2d'), NB = 64, F0 = 30, F1 = 16000
+function spectrum() {
+  const w = 600, h = 120
+  spctx.fillStyle = '#101018'; spctx.fillRect(0, 0, w, h)
+  if (!analyser) return
+  analyser.getFloatFrequencyData(specBuf)
+  const hz = ac.sampleRate / analyser.fftSize, bw = w / NB
+  for (let b = 0; b < NB; b++) {
+    const lo = F0 * (F1 / F0) ** (b / NB), hi = F0 * (F1 / F0) ** ((b + 1) / NB)
+    let m = -140
+    for (let k = Math.floor(lo / hz); k <= Math.ceil(hi / hz) && k < specBuf.length; k++) m = Math.max(m, specBuf[k])
+    const v = Math.max(0, Math.min(1, (m + 100) / 80))  // -100..-20 dB
+    spctx.fillStyle = `hsl(${200 - 200 * b / NB},80%,${35 + 30 * v}%)`
+    spctx.fillRect(b * bw + 1, h - v * (h - 14), bw - 2, v * (h - 14))
+  }
+  spctx.fillStyle = '#777'; spctx.font = '10px system-ui'
+  for (const f of [50, 100, 200, 500, 1000, 2000, 5000, 10000]) {
+    const x = Math.log(f / F0) / Math.log(F1 / F0) * w
+    spctx.fillText(f >= 1000 ? f / 1000 + 'k' : f, x + 2, 10)
+  }
+}
+const tctx = $('trace').getContext('2d')
+function trace(t) {
+  const w = 600, h = 90, past = 5, x = tt => (tt - t + past) / past * w, y = a => h - 6 - a * (h - 12)
+  tctx.fillStyle = '#101018'; tctx.fillRect(0, 0, w, h)
+  tctx.strokeStyle = '#333'; tctx.beginPath(); tctx.moveTo(0, y(0.5)); tctx.lineTo(w, y(0.5)); tctx.stroke()
+  for (let k = ev.t.length - 1; k >= 0 && ev.t[k] > t - past; k--) {
+    tctx.strokeStyle = ev.down[k] ? '#ff3c3c' : '#cccccc'; tctx.lineWidth = 2
+    tctx.beginPath(); tctx.moveTo(x(ev.t[k]), 0); tctx.lineTo(x(ev.t[k]), h); tctx.stroke()
+  }
+  tctx.strokeStyle = '#3cf'; tctx.lineWidth = 1.5; tctx.beginPath()
+  acts.forEach(([tt, a], i) => { if (i) tctx.lineTo(x(tt), y(a)); else tctx.moveTo(x(tt), y(a)) })
+  tctx.stroke()
+}
+
 // ---- audio: AudioWorklet -> ~50 ms float32 chunks -> POST /audio; replies carry beats in stream seconds
 const WORKLET = `class Tap extends AudioWorkletProcessor {
   process(inputs) { const ch = inputs[0][0]; if (ch) this.port.postMessage({ x: ch.slice(0), f: currentFrame }); return true }
 }
 registerProcessor('tap', Tap)`
+let analyser, specBuf, hops = 0
+const acts = []  // [context time, beat probability] of the last frames
 let ac, stream, node, sid, t0 = null, queue = [], queued = 0, busy = false, rtt = 0, info = {}
 async function start() {
   try { ac = new AudioContext({ sampleRate: 44100 }) } catch { ac = new AudioContext() }
@@ -137,8 +179,13 @@ async function start() {
   await listDevices()
   await ac.audioWorklet.addModule(URL.createObjectURL(new Blob([WORKLET], { type: 'text/javascript' })))
   const src = ac.createMediaStreamSource(stream)
-  node = new AudioWorkletNode(ac, 'tap', { numberOfInputs: 1, numberOfOutputs: 0 })
-  src.connect(node)
+  // a node only runs when it feeds the output: route the tap through a muted gain to the speakers
+  node = new AudioWorkletNode(ac, 'tap', { numberOfInputs: 1, numberOfOutputs: 1 })
+  const mute = ac.createGain(); mute.gain.value = 0
+  src.connect(node); node.connect(mute); mute.connect(ac.destination)
+  analyser = ac.createAnalyser(); analyser.fftSize = 4096; analyser.smoothingTimeConstant = 0.5
+  src.connect(analyser); specBuf = new Float32Array(analyser.frequencyBinCount)
+  hops = 0; acts.length = 0
   sid = (await (await fetch(`start?rate=${ac.sampleRate}`, { method: 'POST' })).json()).sid
   t0 = null; queue = []; queued = 0
   node.port.onmessage = e => {
@@ -161,6 +208,8 @@ async function send() {
     const now = ac.currentTime
     setGate(info.gate, now)
     for (const e of info.events) addEvent(t0 + e.t, e.down, e.period)
+    for (const a of info.acts) { hops++; acts.push([t0 + hops * 441 / 44100, a]) }
+    while (acts.length > 700) acts.shift()
   } catch (err) { $('stats').textContent = 'server error: ' + err }
   busy = false
   if (ac && queued >= ac.sampleRate * 0.05) send()
@@ -168,7 +217,7 @@ async function send() {
 function stop() {
   if (stream) stream.getTracks().forEach(t => t.stop())
   if (ac) ac.close()
-  ac = null; stream = null; sid = null
+  ac = null; stream = null; sid = null; analyser = null
   $('go').textContent = 'Start microphone'; $('go').classList.remove('on')
 }
 async function listDevices() {
@@ -184,12 +233,12 @@ function loop() {
   const t = ac ? ac.currentTime : 0, wall = performance.now(), dt = (wall - lastFrame) / 1000
   lastFrame = wall
   if (ac) idleStep(t, dt); else idle.v = Math.min(1, idle.v + dt / 1.5)
-  draw(colors(t)); strip(t)
+  draw(colors(t)); strip(t); spectrum(); trace(t)
   if (ac && info.level !== undefined) {
     const n = ev.t.length, bpm = n > 1 ? 60 / ev.period[n - 1] : 0
     $('stats').textContent = `level ${info.level.toFixed(0)} dBFS · gain ${info.gain >= 0 ? '+' : ''}${info.gain.toFixed(0)} dB · ` +
       `${info.gate ? 'listening' : 'quiet (gate closed)'} · ${bpm ? bpm.toFixed(0) + ' bpm' : '-'} · ${info.meter}/4 · beats ${n} · ` +
-      `server ${info.proc_ms.toFixed(1)} ms, round trip ${rtt.toFixed(0)} ms`
+      `server ${info.proc_ms.toFixed(1)} ms, round trip ${rtt.toFixed(0)} ms · peak ${info.peak.toFixed(0)} dBFS`
     $('lvl').style.width = Math.max(0, Math.min(100, (info.level + 90) / 90 * 100)) + '%'
     $('lvl').style.background = info.gate ? '#3c9' : '#555'
   }

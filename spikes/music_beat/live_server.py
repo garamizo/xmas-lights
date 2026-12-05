@@ -95,6 +95,7 @@ class Downbeat:
 
 class Session:
     def __init__(self, rate):
+        self.rate = rate
         from madmom.features.beats import DBNBeatTrackingProcessor
         _, self.net, _, _ = music._madmom_lite()
         self.net.reset()
@@ -116,6 +117,8 @@ class Session:
         self.gate = False
         self.prev_beat_s = None
         self.act = 0.0
+        self.acts = []              # activations of the current chunk, for the page's trace
+        self.chunks = self.samples = self.nbeats = 0
         self.down = Downbeat()
         self.lock = threading.Lock()
         self.seen = time.time()
@@ -151,6 +154,7 @@ class Session:
         feat = np.concatenate([spec, diff]).astype(np.float32)
         act = float(np.asarray(self.net.process(feat[None, :], reset=False)).ravel()[0])
         self.act = act
+        self.acts.append(round(act, 3))
         f = self.frame
         self.frame += 1
         ch = self.down.on_frame(f, feat, mag)
@@ -162,6 +166,7 @@ class Session:
             t_beat = f / 100
             period = t_beat - self.prev_beat_s if self.prev_beat_s is not None else 0.5
             self.prev_beat_s = t_beat
+            self.nbeats += 1
             if self.gate:  # silence gate: only suppresses emitting the event
                 out = dict(t=(f + 1) * HOP / SR, down=bool(down), period=round(period, 4))
         self.down.add_chroma(ch)
@@ -214,6 +219,8 @@ class Handler(BaseHTTPRequestHandler):
             sid = uuid.uuid4().hex
             with SLOCK:
                 SESSIONS[sid] = Session(float(q.get("rate", SR)))
+            print(f"[{sid[:6]}] new session, browser rate {q.get('rate')} Hz, agent {self.headers.get('User-Agent', '')[:60]}",
+                  flush=True)
             return self._send(200, dict(sid=sid))
         if self.path.startswith("/audio"):
             s = SESSIONS.get(q.get("sid", ""))
@@ -222,12 +229,20 @@ class Handler(BaseHTTPRequestHandler):
             x = np.frombuffer(body, "<f4")
             with s.lock:
                 s.seen = time.time()
+                s.chunks += 1
+                s.samples += len(x)
+                peak = float(np.abs(x).max()) if len(x) else 0.0
                 t0 = time.perf_counter()
+                s.acts = []
                 ev = s.push(x)
                 ms = (time.perf_counter() - t0) * 1000
+                if s.chunks % 100 == 1:  # every ~5 s: what this session is receiving
+                    print(f"[{q.get('sid', '')[:6]}] chunk {s.chunks} ({len(x)} samples, {s.samples / s.rate:.0f} s) "
+                          f"peak {20 * math.log10(max(peak, 1e-9)):.0f} dBFS level {s.level:.0f} gain {s.gain_db:+.0f} "
+                          f"gate {s.gate} beats {s.nbeats} act max {max(s.acts, default=0):.2f}", flush=True)
                 return self._send(200, dict(events=ev, level=round(s.level, 1), gain=round(s.gain_db, 1),
-                                            gate=s.gate, act=round(getattr(s, "act", 0.0), 3), proc_ms=round(ms, 1),
-                                            meter=s.down.meter))
+                                            gate=s.gate, acts=s.acts, proc_ms=round(ms, 1), meter=s.down.meter,
+                                            peak=round(20 * math.log10(max(peak, 1e-9)), 1)))
         self._send(404, {"error": "not found"})
 
 
