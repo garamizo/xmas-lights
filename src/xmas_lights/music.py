@@ -12,6 +12,7 @@ madmom is imported lazily: only `export_tables`, `export_header` and `golden` ne
 pinned to `MADMOM_COMMIT`; see README). The model is CC BY-NC-SA 4.0 (non-commercial use).
 """
 import argparse
+import collections
 import hashlib
 import json
 import re
@@ -179,11 +180,11 @@ def downbeat_vote(feats, mag, beat_frames, tables, meter="auto") -> np.ndarray:
     return out
 
 
-# --- wave show twin (C++ `WaveShow` / `IdleRamp` in wave.h) -----------------------------------------------------
+# --- wave show twin (C++ `WaveShow` / `ShowMix` in wave.h) -----------------------------------------------------
 
 XMAS_HUES = (0.0, 0.33, 0.12, 0.58)  # red, green, gold, ice blue: one per bar
 BURST_S = 0.9  # a beat burst's life [s]
-WARM = np.array([1.0, 0.62, 0.25]) * 0.6  # idle show: steady warm white
+WARM = np.array([1.0, 0.62, 0.25]) * 0.6  # calm show in silence: steady warm white
 
 
 def _hsv(h, s=0.9):
@@ -196,14 +197,36 @@ def burst_centre(t_ms, n):
     return ((int(t_ms) * 2654435761 & 0xFFFFFFFF) * n) >> 32
 
 
-def wave_colors(P, beat_t, beat_down, beat_period, t, idle=0.0) -> np.ndarray:
-    """numpy twin of `WaveShow::render` and the spike's `beatlab.colors(..., "wave")` (strength 1, no
-    off-beats) at time `t` [s]. `P` (n, 3) bulb positions (z up); `beat_t` [s], `beat_down` (bool) and
-    `beat_period` [s] one entry per event in time order; only events at or before `t` count. P for the
-    band is the latest event's `period_s`. Returns (n, 3) in 0..1 blended with WARM by `idle`."""
+NEVER = -(2 ** 63)  # INT64_MIN: "no beat yet" / "no gate edge yet" (C++ `kNever`)
+ShowStatus = collections.namedtuple(
+    "ShowStatus", "level_dbfs gate_open calm stopped gate_opened_us gate_closed_us")
+
+
+def safe_status(stopped_us) -> ShowStatus:
+    """The audio task's status when capture is unavailable: silent, gate closed since `stopped_us`, calm."""
+    return ShowStatus(-120.0, False, True, False, NEVER, int(stopped_us))
+
+
+def calm_colors(z_n, now_us, bar_colour, breath) -> np.ndarray:
+    """Twin of the calm show: warm white, with a slow band of the bar's colour (8 s up the tree) that breathes
+    with the loudness. `band = max(0, sin(2 pi (0.8 z_n - t / 8)))^3`, `t / 8` from integer microseconds."""
+    z_n = np.asarray(z_n, float)
+    phase = (int(now_us) % 8_000_000) / 8e6
+    band = np.maximum(0.0, np.sin(2 * np.pi * (0.8 * z_n - phase))) ** 3
+    return np.minimum(1.0, (1 + 0.25 * breath) * WARM + (0.35 * breath * band)[:, None] * np.asarray(bar_colour))
+
+
+def wave_colors(P, beat_t, beat_down, beat_period, t, strengths=None, mix=None) -> np.ndarray:
+    """numpy twin of `WaveShow::render` and the spike's `beatlab.colors(..., "wave")` at time `t` [s]. `P`
+    (n, 3) bulb positions (z up); `beat_t` [s], `beat_down` (bool), `beat_period` [s] and `strengths` (0..1,
+    default 1) one entry per event in time order; only events at or before `t` count. The band's period is
+    the latest event's `period_s`. Bursts scale with their own beat's strength (radius `0.6 + 0.4 s`,
+    brightness `0.12 + 0.88 s`), the band with the last downbeat's (`0.15 + 0.85 s`). `mix` (a `ShowMix`, or
+    anything with `m` and `breath`) blends in the calm show: `(1 - m) wave + m calm`. Returns (n, 3), 0..1."""
     P = np.asarray(P, float)
     n = len(P)
     bt, bd, bp = (np.asarray(a) for a in (beat_t, beat_down, beat_period))
+    bs = np.ones(len(bt)) if strengths is None else np.asarray(strengths, float)
     z = P[:, 2] / max(P[:, 2].max(), 1)
     past = np.flatnonzero(bt <= t)
     out = np.zeros((n, 3)) + 0.02
@@ -217,7 +240,7 @@ def wave_colors(P, beat_t, beat_down, beat_period, t, idle=0.0) -> np.ndarray:
             a = t - bt[dn[-1]]
             if a < 1.6 * Pd:
                 h = 0.7 * min(1.0, a / (1.1 * Pd))
-                fade = (1 - a / (1.6 * Pd)) ** 1.5
+                fade = (0.15 + 0.85 * bs[dn[-1]]) * (1 - a / (1.6 * Pd)) ** 1.5
                 band = np.exp(-((z - h) / 0.09) ** 2) + 0.35 * (z < h)
                 out += (fade * band)[:, None] * col
         for k in past[-3:]:
@@ -225,42 +248,45 @@ def wave_colors(P, beat_t, beat_down, beat_period, t, idle=0.0) -> np.ndarray:
             if a < BURST_S:
                 c = burst_centre(np.floor(bt[k] * 1000 + 0.5), n)
                 d = np.linalg.norm(P - P[c], axis=1)
-                r = 32 * (1 - np.exp(-a / 0.18))
-                g = np.exp(-((d - r) / 6) ** 2) * (1 - a / BURST_S) ** 2 + np.exp(-(d / 8) ** 2) * np.exp(-a / 0.08)
+                r = 32 * (1 - np.exp(-a / 0.18)) * (0.6 + 0.4 * bs[k])
+                sf = 0.12 + 0.88 * bs[k]
+                g = sf * (np.exp(-((d - r) / 6) ** 2) * (1 - a / BURST_S) ** 2 + np.exp(-(d / 8) ** 2) * np.exp(-a / 0.08))
                 out += (1.5 * g)[:, None] * (0.6 * col + 0.4)
-    return (1 - idle) * np.clip(out, 0, 1) + idle * WARM
+    out = np.clip(out, 0, 1)
+    if mix is None or mix.m <= 0:
+        return out
+    now_us = int(round(t * 1e6))
+    return (1 - mix.m) * out + mix.m * calm_colors(z, now_us, col, mix.breath)
 
 
-class IdleRamp:
-    """Twin of C++ `IdleRamp`: `update(now_us, gate_open, last_beat_us)` once per draw frame (times in
-    integer microseconds; `last_beat_us` None before the first beat); returns `idle`."""
+class ShowMix:
+    """Twin of C++ `ShowMix`: the wave/calm blend `m` (1 = calm) and the loudness `breath`, stepped once per
+    render instant by `update(now_us, status, last_beat_us)` (integer microseconds; `last_beat_us` None before
+    the first beat); the first update has dt = 0. Rules in order: stopped `m += dt/0.25`; quiet (gate closed
+    for 3 s with no beat since) or calm `m += dt/1.5`; a beat at or after the gate's last reopen
+    `m -= dt/0.3`. The edge times come from the status (capture time). Returns `m`."""
 
     def __init__(self):
-        self.idle = 1.0
-        self._started = False
+        self.m, self.breath = 1.0, 0.0
+        self._prev = None
 
-    def update(self, now_us, gate_open, last_beat_us=None):
+    def update(self, now_us, st, last_beat_us=None):
         now_us = int(now_us)
-        last = None if last_beat_us is None else int(last_beat_us)
-        dt = 0.0
-        if not self._started:
-            self._started = True
-            self._closed = now_us
-            self._opened = now_us if gate_open else float("inf")
-        else:
-            dt = (now_us - self._prev) * 1e-6
-            if gate_open and not self._gate:
-                self._opened = now_us
-            if not gate_open and self._gate:
-                self._closed = now_us
-        self._gate, self._prev = bool(gate_open), now_us
-        ref = self._closed if last is None else max(self._closed, last)
-        if not gate_open and now_us - ref >= 3_000_000:
-            self.idle += dt / 1.5
-        elif last is not None and last >= self._opened:
-            self.idle -= dt / 0.3
-        self.idle = min(1.0, max(0.0, self.idle))
-        return self.idle
+        dt = 0.0 if self._prev is None else (now_us - self._prev) * 1e-6
+        self._prev = now_us
+        last = NEVER if last_beat_us is None else int(last_beat_us)
+        ref = max(int(st.gate_closed_us), last)
+        quiet = (not st.gate_open) and (ref == NEVER or now_us - ref >= 3_000_000)
+        if st.stopped:
+            self.m += dt / 0.25
+        elif quiet or st.calm:
+            self.m += dt / 1.5
+        elif last != NEVER and last >= int(st.gate_opened_us):
+            self.m -= dt / 0.3
+        self.m = min(1.0, max(0.0, self.m))
+        loud = min(1.0, max(0.0, (st.level_dbfs + 50) / 30)) if st.gate_open else 0.0
+        self.breath += (loud - self.breath) * min(1.0, dt / 1.0)
+        return self.m
 
 
 # --- beat confidence and stop gate (twin of BeatTracker's confidence code) --------------------------
@@ -483,28 +509,33 @@ def _split_us(t_us):
     return t_us >> 24, t_us & 0xFFFFFF
 
 
-def run_wave(exe, bulbs, beats, instants, idle):
-    """C++ `WaveShow` through the driver. `beats`: (t_us, downbeat, period_s) in time order; `instants`:
-    render times in microseconds; `idle`: one blend value per instant. Beats at or before an instant are
-    delivered first. Returns (len(instants), n, 3) float32."""
+def run_wave(exe, bulbs, beats, instants, statuses=None, mix0=(0.0, 0.0), full=False):
+    """C++ `WaveShow` and `ShowMix` through the driver. `beats`: (t_us, downbeat, period_s[, strength[,
+    delivery_us]]) in capture-time order, strength default 1, delivered to the show at `delivery_us`
+    (default the capture time); `instants`: render times in microseconds and `statuses` one `ShowStatus` per
+    instant (default: gate open, loud, not calm); both update the mix, then render. A beat delivered at or
+    before an instant is delivered first. `mix0` = (m, breath) forces the mix's start (default pure wave).
+    Returns (len(instants), n, 3) float32 colours, or with `full` also the arrays m and breath."""
     bulbs = np.asarray(bulbs)
-    recs = []
-    order = sorted([(int(t), 0, (1, t, d, p)) for t, d, p in beats] +
-                   [(int(t), 1, (2, t, i, 0.0)) for t, i in zip(instants, idle)], key=lambda r: r[:2])
-    for _, _, (kind, t, a, b) in order:
-        hi, lo = _split_us(t)
-        recs.append([kind, hi, lo, float(a), float(b), 0.0])
+    if statuses is None:
+        statuses = [ShowStatus(-20.0, True, False, False, NEVER, NEVER)] * len(instants)
+    sp = lambda t: _split_us(t)  # noqa: E731
+    order = [(int(b[4] if len(b) > 4 else b[0]), 0, i, b) for i, b in enumerate(beats)]
+    order += [(int(t), 1, i, st) for i, (t, st) in enumerate(zip(instants, statuses))]
+    recs = [[5, 0, 0, mix0[0], mix0[1], 0, 0, 0, 0, 0, 0, 0]]
+    for _, kind, i, v in sorted(order, key=lambda r: r[:3]):
+        if kind == 0:
+            hi, lo = sp(v[0])
+            recs.append([1, hi, lo, float(v[1]), float(v[2]), float(v[3]) if len(v) > 3 else 1.0, 0, 0, 0, 0, 0, 0])
+        else:
+            hi, lo = sp(instants[i])
+            flags = int(v.gate_open) | 2 * int(v.calm) | 4 * int(v.stopped)
+            recs.append([2, hi, lo, v.level_dbfs, float(flags), 0, *sp(v.gate_opened_us), *sp(v.gate_closed_us), 0, 0])
     data = np.concatenate([[len(bulbs)], bulbs.astype(np.float32).ravel(), np.ravel(recs)])
-    return run_host(exe, "wave", data).reshape(len(instants), len(bulbs), 3)
-
-
-def run_idle(exe, rows):
-    """C++ `IdleRamp` through the driver. `rows`: (t_us, gate_open, last_beat_us or -1 for none) per
-    draw frame. Returns the idle value after each update."""
-    data = []
-    for t, g, b in rows:
-        data.append([*_split_us(t), float(bool(g)), *(_split_us(b) if b >= 0 else (-1, 0))])
-    return run_host(exe, "idle", np.array(data, np.float32))
+    n = len(bulbs)
+    out = run_host(exe, "wave", data).reshape(len(instants), 3 * n + 2)
+    rgb = out[:, :3 * n].reshape(-1, n, 3)
+    return (rgb, out[:, 3 * n], out[:, 3 * n + 1]) if full else rgb
 
 
 # --- madmom ---------------------------------------------------------------------------------------

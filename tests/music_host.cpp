@@ -12,12 +12,15 @@
 //             dc=0 silence=-999). Unknown keys exit with code 2 in every mode.
 //   level     in: audio, whole hops only  out: one row (level_dbfs, gain_db, gate_open, emitted, downbeat,
 //             period_s) per hop (downbeat and period_s are 0 unless emitted; event time = (hop + 1) * 10 ms)
-//   wave      in: n, n x (x, y, z) int8 positions, then records of 6 floats (kind, t_hi, t_lo, a, b, 0):
-//             kind 1 = beat (a = downbeat, b = period_s) -> WaveShow::on_beat; kind 2 = render (a = idle).
-//             Times are int64 microseconds split as t = t_hi * 2^24 + t_lo (both exact in float32).
-//             out: n x 3 RGB floats per render record.
-//   idle      in: rows of 5 floats (t_hi, t_lo, gate_open, beat_hi, beat_lo; beat_hi < 0 = no beat yet)
-//             -> IdleRamp::update; out: the idle value after each row.
+//   wave      in: n, n x (x, y, z) int8 positions, then records of 12 floats (kind, t_hi, t_lo, a, b, c,
+//             opened_hi, opened_lo, closed_hi, closed_lo, 0, 0). Times are int64 microseconds split as
+//             t = t_hi * 2^24 + t_lo (both exact in float32; INT64_MIN = hi -2^39, lo 0).
+//             kind 1 = beat (a = downbeat, b = period_s, c = strength) -> WaveShow::on_beat;
+//             kind 2 = render: ShowStatus{level_dbfs = a, flags b (1 gate_open, 2 calm, 4 stopped),
+//             gate_opened = opened, gate_closed = closed} -> ShowMix::update(t, status, the last delivered
+//             beat's time or kNever), then WaveShow::render;
+//             kind 5 = force the mix (a = m, b = breath).
+//             out per render record: n x 3 RGB floats, then m, breath.
 //   gap       in: audio, whole hops only  out: rows (frame, dbn_uniform, net_initial, vote_beats, diff_sum,
 //             discontinuities, full_resets). Options gap_at=<hop> lost=<samples> [gap_every=<hops>
 //             gap_count=<n>]: before pushing hop gap_at (and every gap_every hops, gap_count times in all)
@@ -29,7 +32,8 @@
 //             hi * 2^24 + lo, exact in float32), act, reported (the DBN reported a beat), hop_ms (mean square
 //             of the hop, high-passed, pre-gain), level_dbfs, gate_open, gate_opened_hi, gate_opened_lo,
 //             gate_closed_hi, gate_closed_lo (hi = -2^39, lo = 0 = INT64_MIN: no edge yet), emitted,
-//             downbeat, period_s (0 unless emitted), strength (the tracker's s after the hop), calm,
+//             downbeat, period_s (0 unless emitted), strength (the emitted event's s on an emitted hop, else the
+//             tracker's s after the hop), calm,
 //             stopped, ended, contrast, periodicity. Time of hop i ends at (i + 1) * 10 ms.
 //   confact   in: rows of 4 floats (act, reported, hop_ms, gap) -> BeatConfidence alone, no audio (gap: 0 none,
 //             > 0 a short gap of that many frames before the hop, < 0 a full reset); out: one row of 12 per
@@ -148,25 +152,30 @@ int main(int argc, char** argv) {
     }
   } else if (!strcmp(mode, "wave")) {
     static music::WaveShow show;
+    static music::ShowMix mix;
     const int n = (int)in[0];
     std::vector<int8_t> pos(3 * (size_t)n);
     for (size_t i = 0; i < pos.size(); i++) pos[i] = (int8_t)in[1 + i];
     std::vector<float> rgb(3 * (size_t)n);
-    for (size_t i = 1 + pos.size(); i + 6 <= in.size(); i += 6) {
+    int64_t last_beat = music::kNever;
+    for (size_t i = 1 + pos.size(); i + 12 <= in.size(); i += 12) {
       const int64_t t = t64(in[i + 1], in[i + 2]);
       if (in[i] == 1) {
-        show.on_beat(t, in[i + 3] != 0, in[i + 4]);
+        show.on_beat(t, in[i + 3] != 0, in[i + 4], in[i + 5]);
+        last_beat = t;
+      } else if (in[i] == 5) {
+        mix.m = in[i + 3];
+        mix.breath = in[i + 4];
       } else {
-        show.render(t, (const int8_t(*)[3])pos.data(), n, in[i + 3], (float(*)[3])rgb.data());
+        const int fl = (int)in[i + 4];
+        const music::ShowStatus st = {in[i + 3], (fl & 1) != 0, (fl & 2) != 0, (fl & 4) != 0,
+                                      t64(in[i + 6], in[i + 7]), t64(in[i + 8], in[i + 9])};
+        mix.update(t, st, last_beat);
+        show.render(t, (const int8_t(*)[3])pos.data(), n, mix, (float(*)[3])rgb.data());
         out.insert(out.end(), rgb.begin(), rgb.end());
+        out.push_back(mix.m);
+        out.push_back(mix.breath);
       }
-    }
-  } else if (!strcmp(mode, "idle")) {
-    static music::IdleRamp ramp;
-    for (size_t i = 0; i + 5 <= in.size(); i += 5) {
-      const int64_t last = in[i + 3] < 0 ? music::IdleRamp::kNever : t64(in[i + 3], in[i + 4]);
-      ramp.update(t64(in[i], in[i + 1]), in[i + 2] != 0, last);
-      out.push_back(ramp.idle);
     }
   } else if (!strcmp(mode, "conf")) {
     static music::BeatTracker trk(cfg);
@@ -186,7 +195,7 @@ int main(int argc, char** argv) {
       out.push_back(e ? 1.f : 0.f);
       out.push_back(e && ev.downbeat ? 1.f : 0.f);
       out.push_back(e ? ev.period_s : 0.f);
-      out.push_back(trk.strength());
+      out.push_back(e ? ev.strength : trk.strength());
       out.push_back(trk.calm() ? 1.f : 0.f);
       out.push_back(trk.stopped() ? 1.f : 0.f);
       out.push_back(trk.ended() ? 1.f : 0.f);

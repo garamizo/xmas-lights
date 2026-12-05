@@ -440,7 +440,7 @@ def test_slow_gaps_are_not_a_storm(host):
     assert r[-1, 6] == 0 and r[-1, 5] == 9  # 9 gaps, then none: never 10
 
 
-# --- Task 7: wave show, idle ramp and their twins ---------------------------------------------------------
+# --- Task 7 and 12: wave show, calm show, the mix and their twins ---------------------------------------------------------
 
 def _golden_events(fix, parsed):
     """The fixture's beats as (t_s, downbeat, period_s) arrays, flags from the twin vote, period = the
@@ -468,77 +468,197 @@ def _us(t_s, off_us=0):
     return int(round(t_s * 1e6)) + off_us
 
 
-@needs_cxx
-def test_wave_matches_twin(host, fix, parsed):
-    # Tracker events and gate from the C++ `level` output on clip ++ 4 s of zeros ++ clip[:3 s]
-    clip = music.synth_clip(int(fix["seed"]))
-    x = np.concatenate([clip, np.zeros(4 * SR, np.float32), clip[: 3 * SR]])
-    r = music.run_host(host, "level", _whole_hops(x), cols=6)
-    gate, emitted, down, period = r[:, 2] > 0, r[:, 3] > 0, r[:, 4] > 0, r[:, 5]
-    hop_us = (np.arange(len(r)) + 1) * 10000
-    ev = np.flatnonzero(emitted)
-    assert len(ev) > 20 and ev.max() * 0.01 > 16, "no events after the music returns"
-    beats = [(int(hop_us[i]), bool(down[i]), float(period[i])) for i in ev]
-    # idle ramp, stepped every hop (the draw rate), in C++ and twin
-    last = np.full(len(r), -1, np.int64)
-    k = -1
-    for i in range(len(r)):
-        if emitted[i]:
-            k = int(hop_us[i])
-        last[i] = k
-    rows = np.column_stack([hop_us, gate, last])
-    cpp_idle = music.run_idle(host, rows)
-    tw = music.IdleRamp()
-    twin_idle = np.array([tw.update(int(a), bool(g), None if b < 0 else int(b)) for a, g, b in rows])
-    assert np.abs(cpp_idle - twin_idle).max() < 1e-5
-    sel = np.linspace(0, len(r) - 1, 300).astype(int)
-    inst = hop_us[sel]
-    idle = cpp_idle[sel]
-    assert (idle > 0.99).any() and (idle < 0.01).any() and ((idle > 0.05) & (idle < 0.95)).any()
-    # fade-in 13-14.5 s and fade-out right after the music returns (16 s)
-    t_in = hop_us[sel] / 1e6
-    assert ((idle > 0.05) & (idle < 0.95) & (t_in > 13) & (t_in < 15)).any()
-    assert ((idle > 0.05) & (idle < 0.95) & (t_in > 16)).any()
-    got = music.run_wave(host, fix["bulbs"], beats, inst, idle)
+def _replay(d):
+    """A `conf` run (C++ tracker) -> what the draw loop sees: the emitted events (t_us, downbeat, period_s,
+    strength) and one `ShowStatus` per hop (the audio task's latest, with capture-time gate edges)."""
+    e = np.flatnonzero(d["emitted"] > 0)
+    beats = [(int(d["t_us"][i]), bool(d["downbeat"][i]), float(d["period_s"][i]), float(d["strength"][i]))
+             for i in e]
+    stat = [music.ShowStatus(float(d["level_dbfs"][i]), bool(d["gate_open"][i]), bool(d["calm"][i]),
+                             bool(d["stopped"][i]), int(d["opened_us"][i]), int(d["closed_us"][i]))
+            for i in range(len(d["t_us"]))]
+    return beats, stat
+
+
+def _twin_replay(bulbs, d, beats, stat, sel):
+    """The twin over the same replay: ShowMix stepped at every hop, wave colours at the hops `sel`."""
+    mix = music.ShowMix()
     bt = np.array([b[0] for b in beats]) / 1e6
-    ref = np.stack([music.wave_colors(fix["bulbs"], bt, np.array([b[1] for b in beats]),
-                                      np.array([b[2] for b in beats]), t / 1e6, idle=i)
-                    for t, i in zip(inst, idle)])
-    err = np.abs(got - ref).max()
-    assert got.shape == ref.shape == (300, 450, 3)
-    assert err < 1e-3, err
-    assert ref.max() > 0.5 and got.min() >= 0 and got.max() <= 1
+    bd = np.array([b[1] for b in beats])
+    bp = np.array([b[2] for b in beats])
+    bs = np.array([b[3] for b in beats])
+    ev_t = [b[0] for b in beats]
+    ms, br, rgb = [], [], {}
+    for i, (t, st) in enumerate(zip(d["t_us"], stat)):
+        k = int(np.searchsorted(ev_t, t, side="right"))
+        mix.update(int(t), st, ev_t[k - 1] if k else None)
+        ms.append(mix.m)
+        br.append(mix.breath)
+        if i in sel:
+            rgb[i] = music.wave_colors(bulbs, bt[:k], bd[:k], bp[:k], t / 1e6, strengths=bs[:k], mix=mix)
+    return np.array(ms), np.array(br), rgb
 
 
-def _ramp_rows(off_us):
-    """Draw-rate (10 ms) updates from t = -2 s to 5.2 s: beats at -1.9, -1, -0.2 with the gate open, gate
-    closed from 0 to 4.6 s, then open again with a first beat at 4.6 s."""
-    off_us += 10_000_000  # keep every time positive (-1 means "no beat" in the driver rows)
-    beats = [-1.9, -1.0, -0.2, 4.6]
-    ts = np.arange(-200, 521) * 0.01
-    rows = []
-    for t in ts:
-        gate = t < 0 or t >= 4.6 - 1e-9
-        last = max([b for b in beats if b <= t + 1e-9], default=None)
-        rows.append((_us(t, off_us), gate, -1 if last is None else _us(last, off_us)))
-    return ts, np.array(rows, np.int64)
+@needs_cxx
+def test_wave_matches_twin(host, fix, parsed, conf_runs, clip):
+    # Tracker events and status per hop from the C++ `conf` rows on clip ++ 4 s of zeros ++ clip[:3 s] and on
+    # the stop-gate cut input; the C++ show replays them (mailbox status at every hop), the twin the same.
+    x = np.concatenate([clip, np.zeros(4 * SR, np.float32), clip[: 3 * SR]])
+    runs = {"gap": music.run_conf(host, x), "cut": conf_runs["cut"]}
+    bulbs = fix["bulbs"]
+    seen = {"m": [], "breath": [], "s": []}
+    for name, d in runs.items():
+        beats, stat = _replay(d)
+        assert len(beats) > 10, name
+        sel = set(np.linspace(0, len(stat) - 1, 300).astype(int).tolist())
+        rgb, m, br = music.run_wave(host, bulbs, beats, d["t_us"], stat, mix0=(1.0, 0.0), full=True)
+        tm, tb, trgb = _twin_replay(bulbs, d, beats, stat, sel)
+        assert np.abs(m - tm).max() < 1e-4 and np.abs(br - tb).max() < 1e-4, (name, np.abs(m - tm).max())
+        err = max(np.abs(rgb[i] - trgb[i]).max() for i in sel)
+        assert rgb.shape == (len(stat), 450, 3) and err < 1e-3, (name, err)
+        assert rgb.min() >= 0 and rgb.max() <= 1
+        seen["m"].append(m)
+        seen["breath"].append(br)
+        seen["s"] += [b[3] for b in beats]
+    m = np.concatenate(seen["m"])
+    br = np.concatenate(seen["breath"])
+    s = np.array(seen["s"])
+    assert (m > 0.99).any() and (m < 0.01).any() and ((m > 0.05) & (m < 0.95)).any()
+    assert (br > 0.5).any() and (br < 0.01).any() and ((br > 0.05) & (br < 0.95)).any()
+    assert s.min() >= 0 and s.max() <= 1 and (s < 0.95).any()
+    d = runs["cut"]  # the stop fade: a fast rise to calm after the cut, and the silent tail of the gap run
+    st = int(np.argmax(d["stopped"] > 0))
+    mc = seen["m"][1]
+    assert mc[st - 1] < 0.01 and mc[st + 30] > 0.99
+    g = runs["gap"]
+    sil = np.flatnonzero((g["t_us"] > 14_000_000) & (g["t_us"] < 15_500_000))
+    assert seen["m"][0][sil[-1]] > 0.99 and seen["breath"][0][sil[-1]] < 0.05
+
+
+def _status(**kw):
+    base = dict(level_dbfs=-20.0, gate_open=True, calm=False, stopped=False, gate_opened_us=-(2 ** 63),
+                gate_closed_us=-(2 ** 63))
+    base.update(kw)
+    return music.ShowStatus(**base)
+
+
+ONE = np.array([[0, 0, 1]], np.int8)  # one bulb: only the mix is looked at
 
 
 @needs_cxx
 @pytest.mark.parametrize("off_us", [0, (2 ** 33) * 1000])
-def test_idle_ramp_timing(host, off_us):
-    ts, rows = _ramp_rows(off_us)
-    idle = music.run_idle(host, rows)
-    at = lambda t: idle[np.argmin(np.abs(ts - t))]  # noqa: E731
-    assert at(-1.0) < 1e-4  # a beat while the gate is open lights it within 0.3 s (from the initial 1)
-    assert at(0.0) < 1e-4 and at(2.9) < 1e-4
-    assert at(3.1) > 0.05
-    assert at(4.5) > 1 - 1e-4
-    assert at(4.6) > 0.9 and at(4.61) < 1  # the beat is at 4.6: still idle on that frame
-    assert at(4.91) < 1e-4  # first beat after reopening: dark within 0.3 s
-    tw = music.IdleRamp()
-    twin = [tw.update(int(a), bool(g), None if b < 0 else int(b)) for a, g, b in rows]
-    assert np.abs(idle - np.array(twin)).max() < 1e-5
+@pytest.mark.parametrize("cap_dt", [10_000, -10_000])
+def test_mix_timing(host, off_us, cap_dt):
+    base = 20_000_000 + off_us
+    us = lambda t: base + int(round(t * 1e6))  # noqa: E731
+    ts = np.arange(-200, 700) * 0.01
+    reopen = 5.0
+    beats = [(us(t), False, 0.5, 1.0) for t in np.arange(-1.9, 4.0, 0.5)] + [(us(1.1), False, 0.5, 1.0)]
+    beats.append((us(reopen) + cap_dt, False, 0.5, 1.0, us(reopen + 0.05)))  # captured at reopen +- 10 ms, drawn 50 ms later
+    stat = []
+    for t in ts:
+        stat.append(_status(stopped=0 <= t < 1, calm=2 <= t < 5, gate_open=not 4 <= t < reopen,
+                            gate_opened_us=us(reopen) if t >= reopen else -(2 ** 63),
+                            gate_closed_us=us(4.0) if t >= 4 else -(2 ** 63)))
+    inst = [us(t) for t in ts]
+    _, m, _ = music.run_wave(host, ONE, beats, inst, stat, mix0=(1.0, 0.0), full=True)
+    at = lambda t: m[int(np.argmin(np.abs(ts - t)))]  # noqa: E731
+    assert at(-1.5) < 1e-4  # beats while the gate is open light the show within 0.3 s
+    assert at(-0.01) < 1e-4 and at(0.2) < 1  # stopped (from t = 0): rises ...
+    assert at(0.0 + 0.26) > 0.999  # ... to 1 within 0.25 s
+    assert at(1.5) < 1e-3  # the beat at 1.1 after the stop: back to 0 within 0.3 s
+    assert at(3.4) < 1 and at(3.52) > 0.999  # calm: within 1.5 s
+    assert at(reopen) > 0.999  # gate reopened, no beat since
+    if cap_dt > 0:  # captured after the reopen (drawn later): counts, m is back to 0 within 0.3 s of drawing
+        assert at(reopen + 0.04) > 0.999 and at(reopen + 0.36) < 1e-4
+    else:  # captured before the reopen: it does not
+        assert at(reopen + 1.0) > 0.999
+    tw = music.ShowMix()
+    twin, last = [], None
+    bs = sorted((b[4] if len(b) > 4 else b[0], b[0]) for b in beats)  # (delivery, capture)
+    for t, st in zip(inst, stat):
+        late = [cap for dl, cap in bs if dl <= t]
+        last = late[-1] if late else None
+        twin.append(tw.update(t, st, last))
+    assert np.abs(m - np.array(twin)).max() < 1e-4
+
+
+@needs_cxx
+def test_breath_decays(host, fix):
+    bulbs = fix["bulbs"]
+    ts = np.arange(0, 1100) * 0.01  # 8 s loud, then the safe status for 3 s
+    t_stop = 8.0
+    base = 5_000_000
+    stat = [_status(level_dbfs=-20.0) if t < t_stop else
+            music.safe_status(base + int(t_stop * 1e6)) for t in ts]
+    inst = [base + int(round(t * 1e6)) for t in ts]
+    rgb, m, br = music.run_wave(host, bulbs, [], inst, stat, mix0=(1.0, 0.0), full=True)
+    i_stop = int(np.argmin(np.abs(ts - t_stop)))
+    assert br[i_stop - 1] > 0.99 and br[-1] < 0.05 and np.all(m > 0.999)
+    assert np.abs(np.diff(rgb, axis=0)).max() < 0.05
+    assert np.abs(rgb[-1] - music.WARM).max() < 0.04
+    assert np.abs(rgb[i_stop - 1] - music.WARM).max() > 0.2  # loud: visibly brighter and banded
+    ss = music.safe_status(123)
+    assert (ss.level_dbfs, ss.gate_open, ss.calm, ss.stopped, ss.gate_opened_us, ss.gate_closed_us) == (
+        -120.0, False, True, False, -(2 ** 63), 123)
+
+
+@needs_cxx
+def test_calm_hand_values(host):
+    bulbs = np.array([[0, 0, 5], [0, 0, 16], [3, -2, 16]], np.int8)  # z_n = 0.3125, 1, 1
+    quiet = music.safe_status(0)
+    got = music.run_wave(host, bulbs, [], [0], [quiet], mix0=(1.0, 0.0))[0]
+    assert np.abs(got - music.WARM).max() < 1e-6  # silence: exactly the steady warm white
+    bar = music._hsv(music.XMAS_HUES[0])  # no downbeat yet: the first bar's colour
+    want = np.minimum(1, 1.25 * music.WARM + 0.35 * bar)  # band = sin(2 pi 0.25)^3 = 1 at z_n 0.3125, t 0
+    got = music.run_wave(host, bulbs, [], [0], [_status()], mix0=(1.0, 1.0))[0]
+    assert np.abs(got[0] - want).max() < 1e-5, (got[0], want)
+    assert np.abs(got[0] - music.calm_colors(np.array([0.3125]), 0, bar, 1.0)[0]).max() < 1e-6
+    assert np.abs(got[1] - music.calm_colors(np.array([1.0]), 0, bar, 1.0)[0]).max() < 1e-5
+
+
+@needs_cxx
+def test_faint_bursts(host, fix):
+    bulbs = fix["bulbs"]
+    t0 = 8_000_000
+    now = t0 + 500_000
+    out = {}
+    for s in (0.0, 1.0, 0.5):
+        out[s] = music.run_wave(host, bulbs, [(t0, False, 0.5, s)], [now], [_status()], mix0=(0.0, 0.0))[0]
+        twin = music.wave_colors(bulbs, np.array([8.0]), np.array([False]), np.array([0.5]), now / 1e6,
+                                 strengths=np.array([s]))
+        assert np.abs(out[s] - twin).max() < 1e-3
+    base = 0.02 + 0.05 * music._hsv(music.XMAS_HUES[0])
+    c = bulbs[music.burst_centre(round(t0 / 1000), len(bulbs))].astype(float)
+    d = np.linalg.norm(bulbs - c, axis=1)
+    ex = {s: (out[s] - base).sum(axis=1) for s in out}
+    assert abs(ex[0.0].max() / ex[1.0].max() - 0.12) < 0.012
+    r = lambda s: d[int(np.argmax(ex[s]))]  # noqa: E731
+    assert abs(r(1.0) - 30.0) < 3 and abs(r(0.0) - 18.0) < 3
+    # the downbeat band scales with the last downbeat's strength: 0.15 at s = 0, 1 at s = 1
+    now = t0 + 550_000
+    b = {s: music.run_wave(host, bulbs, [(t0, True, 0.5, s)], [now], [_status()], mix0=(0.0, 0.0))[0]
+         for s in (0.0, 1.0)}
+    far = np.linalg.norm(bulbs - c, axis=1) > 45
+    base1 = 0.02 + 0.05 * music._hsv(music.XMAS_HUES[1])  # the downbeat starts the second bar
+    e0, e1 = [(b[s] - base1).sum(axis=1)[far].sum() for s in (0.0, 1.0)]
+    assert abs(e0 / e1 - 0.15) < 0.01, e0 / e1
+
+
+@needs_cxx
+def test_calm_phase_long_uptime(host, fix):
+    bulbs = fix["bulbs"]
+    k = 1_234_567
+    big = 8_000_000 * 2 ** 20 + k  # about 97 days, a whole number of 8 s periods plus k
+    st = _status(level_dbfs=-20.0)
+    a = music.run_wave(host, bulbs, [], [k], [st], mix0=(1.0, 1.0))[0]
+    b = music.run_wave(host, bulbs, [], [big], [st], mix0=(1.0, 1.0))[0]
+    assert np.abs(a - b).max() < 1e-6
+    z = bulbs[:, 2] / bulbs[:, 2].max()
+    bar = music._hsv(music.XMAS_HUES[0])
+    assert np.abs(music.calm_colors(z, k, bar, 1.0) - music.calm_colors(z, big, bar, 1.0)).max() < 1e-9
+    assert np.abs(a - music.calm_colors(z, k, bar, 1.0)).max() < 1e-5
+    assert a.std(axis=0).max() > 0.01  # the band is really there
 
 
 @needs_cxx
@@ -548,7 +668,7 @@ def test_burst_centre_long_uptime(host, fix):
     expect = music.burst_centre(t_ms, n)
     assert 0 <= expect < n
     assert expect == (((t_ms * 2654435761) & 0xFFFFFFFF) * n) >> 32
-    got = music.run_wave(host, fix["bulbs"], [(t_ms * 1000, False, 0.5)], [t_ms * 1000], [0.0])[0]
+    got = music.run_wave(host, fix["bulbs"], [(t_ms * 1000, False, 0.5)], [t_ms * 1000], [_status()])[0]
     assert int(np.argmax(got.sum(axis=1))) == expect
     twin = music.wave_colors(fix["bulbs"], np.array([t_ms / 1000.0]), np.array([False]), np.array([0.5]),
                              t_ms / 1000.0)
@@ -561,7 +681,7 @@ def test_band_uses_event_period(host, fix):
     bulbs = fix["bulbs"]
     t0 = 8_000_000
     now = t0 + 550_000  # 1.1 x 0.5 s: the front has reached its top (0.7); with P = 8 s it would be at 0.04
-    got = music.run_wave(host, bulbs, [(t0, True, 0.5)], [now], [0.0])[0]
+    got = music.run_wave(host, bulbs, [(t0, True, 0.5)], [now], [_status()])[0]
     twin = music.wave_colors(bulbs, np.array([8.0]), np.array([True]), np.array([0.5]), now / 1e6)
     assert np.abs(got - twin).max() < 1e-3
     z = bulbs[:, 2] / bulbs[:, 2].max()
@@ -630,6 +750,8 @@ def test_confidence_matches_twin(conf_runs):
             assert np.array_equal(t[c], d[c].astype(bool)), (name, c, np.flatnonzero(t[c] != d[c])[:5])
         for c in ("contrast", "periodicity", "strength"):
             assert np.abs(t[c] - d[c]).max() < 1e-4, (name, c)
+        e = d["emitted"] > 0  # an emitted hop's row carries the event's strength, not the tracker's after it
+        assert np.abs(t["strength_at_emit"][e] - d["strength"][e]).max() < 1e-4, name
     c = conf_runs["clip"]
     assert c["reported"].sum() > 15 and not c["calm"].all() and c["emitted"].any()
     assert conf_runs["cut"]["stopped"].any() and conf_runs["break"]["stopped"].any()
