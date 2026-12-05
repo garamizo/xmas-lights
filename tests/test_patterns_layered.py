@@ -124,15 +124,6 @@ def test_star_alone(exe):
     assert (np.diff(f.astype(int), axis=0) != 0).any()
 
 
-def test_compass_sectors(exe):
-    f, _ = render(exe, "compass", seconds=0.05)
-    a = np.degrees(bulb_fields()["angle"]) % 360
-    sector = (((a + 22.5) // 45) % 8).astype(int)
-    colours = {s: {tuple(c) for c in f[0, sector == s]} for s in range(8)}
-    assert all(len(c) == 1 for c in colours.values()) and len({next(iter(c)) for c in colours.values()}) == 8
-    r, g, b = next(iter(colours[0])); assert r > g and r > b   # sector 0 (+x) is red
-
-
 def test_composite_never_below_glow(exe):
     f, _ = render(exe, "composite", seconds=70)
     assert (f >= glow()).all()
@@ -162,11 +153,11 @@ def test_front_deg_default_parses():   # the shipped .ino, whatever FRONT_DEG it
     assert np.isfinite(front_deg_default())
 
 
-@pytest.mark.parametrize("text, deg", [("#define FRONT_DEG -45\n", -45.0),
-                                       ("// x\n  #define FRONT_DEG 135  // measured\n", 135.0),
-                                       ("#define FRONT_DEG 12.5\n", 12.5)])
-def test_front_deg_parser(text, deg):
-    assert front_deg_default(text) == deg
+@pytest.mark.parametrize("text, offset", [("#define FRONT_DEG -45\n", -45.0),
+                                          ("// x\n  #define FRONT_DEG 135  // tuned\n", 135.0),
+                                          ("#ifndef FRONT_DEG\n#define FRONT_DEG 12.5\n#endif\n", 12.5)])
+def test_front_deg_is_offset_from_bulb0(text, offset):
+    assert front_deg_default(text) == pytest.approx(_bulb0_deg() + offset)
 
 
 def _bulb0_deg():
@@ -174,9 +165,8 @@ def _bulb0_deg():
     return float(np.degrees(np.arctan2(c[0, 1], c[0, 0])))
 
 
-def test_front_deg_defaults_to_bulb0():   # no #define: the front is where bulb 0 is
+def test_front_deg_defaults_to_bulb0():   # no #define: offset 0, the front is where bulb 0 is
     assert front_deg_default("#define OTHER 3\n") == pytest.approx(_bulb0_deg())
-    assert front_deg_default() == pytest.approx(_bulb0_deg())   # the shipped .ino has no override
 
 
 def test_driver_default_front_is_bulb0(exe):   # firmware (host build) and preview agree on the default
@@ -202,12 +192,12 @@ def test_preview_rejects_unknown_pattern(exe, args, capsys):   # a clean argpars
     assert e.value.code == 2 and "playlist" in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("args, deg", [([], None), (["--front-deg", "90"], 90.0)])
+@pytest.mark.parametrize("args, deg", [([], None), (["--front-deg", "90"], 90.0)])   # --front-deg: offset like FRONT_DEG
 def test_preview_front_deg(exe, monkeypatch, tmp_path, args, deg):
     import xmas_lights.firmware_preview as fp
     seen = {}
     monkeypatch.setattr(fp, "render", lambda *a, **k: (seen.update(k), (np.zeros((1, 1, 3), np.uint8), []))[1])
     monkeypatch.setattr(fp, "write_video", lambda frames, out, fps, front, orbit: seen.setdefault("video_front", front))
     fp.main(["playlist", "1", "--out", str(tmp_path / "p.mp4"), *args])
-    want = front_deg_default() if deg is None else deg
+    want = front_deg_default() if deg is None else _bulb0_deg() + deg
     assert seen["front_deg"] == want and seen["video_front"] == want and seen["pattern"] is None

@@ -40,7 +40,8 @@ it (or absolute).
    `just lights-layered /dev/ttyUSB0` flashes `Arduino/patterns_layered` instead (warm glow plus rotating
    patterns); `just preview` renders it on the PC to `build/preview_playlist.mp4` (`just preview fire 10`:
    one pattern for 10 s; `just preview playlist 400`: the whole show). The front of the tree (where the
-   flat patterns face) is the side where bulb 0 is; `-DFRONT_DEG=N` overrides it (read angles with `-DCOMPASS`).
+   flat patterns face) is the side where bulb 0 is, turned by `FRONT_DEG` degrees (a constant in
+   `patterns_layered.ino`, default 0, or `-DFRONT_DEG=N`).
 
 The board's serial port is always the first argument of `just pio` and `just flash`; there is no
 default. Find it with `ls /dev/ttyUSB* /dev/ttyACM*` or `pio device list` (often `/dev/ttyUSB0`).

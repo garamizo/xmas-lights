@@ -26,13 +26,11 @@ of every bulb, so the firmware can draw space-dependent patterns.
     App at ~97.5 % of the 1.25 MB partition; if a future pattern does not fit, set
     `board_build.partitions = min_spiffs.csv` in its `platformio.ini` (1.875 MB app slots; SPIFFS shrinks to 128 KB).
     Files: `geometry.h`, `show.h`, `patterns.h`, `host/` (PC driver, FastLED stub). `just lights-layered <port>`.
-    Front (where windmill/splash/rays face): bulb 0's side, its azimuth computed from `coordinates.h` at boot
-    (follows recalibration); `-DFRONT_DEG=N` overrides it (degrees CCW from +x seen from above; an override
-    must be re-measured after recalibrating). `-DCOMPASS` shows the eight azimuth sectors (this intentionally replaces the
-    glow with the eight sector colours, hues read better; the sector table is reprinted on serial with each
-    10 s stats line). `just preview
-    [pattern|playlist] [seconds] [--front-deg D]` renders the firmware on the PC to `build/preview_<name>.mp4`
-    (matplotlib + ffmpeg; default: playlist, 40 s, the firmware's front).
+    Front (where windmill/splash/rays face): bulb 0's side (its azimuth, computed from `coordinates.h` at boot,
+    so it follows recalibration) plus `FRONT_DEG`, an offset in degrees CCW seen from above (`#define` in the
+    `.ino`, default 0, or `-DFRONT_DEG=N`). `just preview
+    [pattern|playlist] [seconds] [--front-deg OFFSET]` renders the firmware on the PC to `build/preview_<name>.mp4`
+    (matplotlib + ffmpeg; default: playlist, 40 s, the `.ino`'s FRONT_DEG).
     Host tests (`tests/test_patterns_layered.py`) need the FastLED source: `pio pkg install -d Arduino/patterns_layered` once.
   - `common/` — shared by `patterns_3d`, `patterns_layered` and `patterns_1d`: `alexa.h` (Alexa on/off + brightness,
     background WiFi, Sinric Pro in its own core-0 task; patterns run without WiFi) and

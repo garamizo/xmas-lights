@@ -72,8 +72,7 @@ pio *args:
       echo "  -DLED_PIN=N         data GPIO (default 13)"
       echo "  -DLED_COUNT=N       bulb count (default 450); calibrate_blinker: 1-512, must match coordinates.h"
       echo "  -DLED_BRIGHTNESS=N  1-255, calibrate_blinker and strip_test (default 255), patterns_1d (default 128)"
-      echo "  -DFRONT_DEG=N       patterns_layered: front, degrees CCW from +x seen from above (default: bulb 0's side)"
-      echo "  -DCOMPASS           patterns_layered: show the eight azimuth sectors (to pick a FRONT_DEG)"
+      echo "  -DFRONT_DEG=N       patterns_layered: front offset from bulb 0's side, degrees CCW seen from above (default 0)"
       echo "  -DLED_GREEN=N, -DLED_RED=N  1-255, calibrate_blinker code colours (default 255)"
     }
     if [[ $# -eq 0 ]]; then usage; exit 0; fi

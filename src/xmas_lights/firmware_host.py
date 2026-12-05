@@ -53,7 +53,7 @@ def render(exe: Path, layer: str, *, pattern: str | None = None, seconds: float,
            start_ms: int = 0, seed: int = 1, front_deg: float | None = None, jitter: bool = False):
     """Run the host renderer: (frames uint8 (n, NUM_LEDS, 3), [(pattern name, start now), ...]).
 
-    front_deg None: the firmware's default front (bulb 0's azimuth)."""
+    front_deg: absolute azimuth (deg CCW from +x); None: bulb 0's side (FRONT_DEG offset 0)."""
     with tempfile.TemporaryDirectory() as d:
         out = Path(d) / "frames.bin"
         args = ["render", "--layer", layer, "--seconds", repr(float(seconds)), "--fps", repr(float(fps)),

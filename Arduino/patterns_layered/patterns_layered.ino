@@ -1,6 +1,5 @@
 // Layered 3D patterns: warm glow background plus rotating patterns, from the calibrated bulb positions.
 // Alexa (Sinric Pro) turns it on/off and sets the brightness (alexa.h); it runs without WiFi too.
-// Build with -DCOMPASS to show the eight azimuth sectors instead (to measure FRONT_DEG).
 #include <FastLED.h>
 // coordinates.h (NUM_LEDS, cartesian) comes in through geometry.h; it has no include guard, so include it once only.
 #include "geometry.h"
@@ -13,11 +12,13 @@
 #endif
 #define BRIGHTNESS  255  // Alexa's 100 %
 
-// Front of the tree (the direction it is viewed from): by default the side where bulb 0 is, computed from
-// coordinates.h at boot, so it follows recalibrations. Flat patterns (windmill, splash, rays) use the
-// vertical plane facing it. To override, pass -DFRONT_DEG=N or uncomment the line below (degrees
-// counter-clockwise from +x seen from above; -DCOMPASS shows the eight sectors to read the angle).
-// #define FRONT_DEG 0
+// Front of the tree (the direction it is viewed from), as an offset in degrees from the side where bulb 0
+// is (counter-clockwise seen from above; 0 = bulb 0 faces the viewer). Flat patterns (windmill, splash,
+// rays) use the vertical plane facing it. Bulb 0's side is computed from coordinates.h at boot, so it
+// follows recalibrations. Change it here or pass -DFRONT_DEG=N.
+#ifndef FRONT_DEG
+#define FRONT_DEG 0
+#endif
 
 CRGB leds[NUM_LEDS];
 static Show show(PATTERNS, NUM_PATTERNS);
@@ -27,39 +28,18 @@ static uint32_t stats_last = 0;
 static uint32_t stats_frames = 0;
 static uint32_t stats_worst_us = 0;
 
-#ifdef COMPASS
-static void print_sectors() {
-  static const char *const names[8] = {"red", "orange", "yellow", "green", "aqua", "blue", "purple", "pink"};
-  for (int s = 0; s < 8; s++)
-    Serial.printf("sector %d: centre %d deg, hue %d (%s)\n", s, s * 45, s * 32, names[s]);
-}
-#endif
-
 void setup() {
   FastLED.addLeds<WS2811, LED_PIN, RGB>(leds, NUM_LEDS).setCorrection(TypicalLEDStrip);
   random16_add_entropy(esp_random());
-#ifdef FRONT_DEG
-  const float front = FRONT_DEG;
-  const char *front_src = "FRONT_DEG";
-#else
-  const float front = bulb0_front_deg();
-  const char *front_src = "bulb 0";
-#endif
+  const float front = bulb0_front_deg() + (float)(FRONT_DEG);
   geometry_init(front);
   alexa_begin(BRIGHTNESS);  // also Serial.begin(115200)
-  Serial.printf("front %.1f deg (%s)\n", front, front_src);
-#ifdef COMPASS
-  print_sectors();
-#endif
+  Serial.printf("front %.1f deg (bulb 0 at %.1f, FRONT_DEG %.1f)\n", front, bulb0_front_deg(), (float)(FRONT_DEG));
   stats_start = stats_last = micros();
 }
 
 void loop() {
-#ifdef COMPASS
-  draw_compass(leds);
-#else
   compose(show, millis(), leds);
-#endif
   FastLED.show();
 
   const uint32_t t = micros();
@@ -73,9 +53,6 @@ void loop() {
     stats_start = t;
     stats_frames = 0;
     stats_worst_us = 0;
-#ifdef COMPASS
-    print_sectors();  // so the monitor can be opened after boot
-#endif
   }
   yield();
 }

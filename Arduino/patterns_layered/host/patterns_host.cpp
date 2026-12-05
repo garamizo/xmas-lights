@@ -146,9 +146,9 @@ static int render(int argc, char **argv) {
   const uint32_t start_ms = (uint32_t)strtoull(num("--start-ms", "0"), nullptr, 10);
   const uint32_t seed = (uint32_t)strtoul(num("--seed", "1"), nullptr, 10);
   const char *front_arg = arg_of(argc, argv, "--front-deg");
-  const float front = front_arg ? (float)atof(front_arg) : bulb0_front_deg();  // firmware default: bulb 0
+  const float front = front_arg ? (float)atof(front_arg) : bulb0_front_deg();  // absolute; default: bulb 0's side (FRONT_DEG 0)
   const bool jitter = has_flag(argc, argv, "--jitter");
-  if (strcmp(layer, "composite") && strcmp(layer, "overlay") && strcmp(layer, "star") && strcmp(layer, "compass")) {
+  if (strcmp(layer, "composite") && strcmp(layer, "overlay") && strcmp(layer, "star")) {
     fprintf(stderr, "render: unknown layer %s\n", layer); return 2;
   }
   if (!std::isfinite(fps) || !std::isfinite(seconds) || !(fps > 0) || !(seconds >= 0)) { fprintf(stderr, "render: bad --seconds/--fps\n"); return 2; }
@@ -189,8 +189,6 @@ static int render(int argc, char **argv) {
     fill_solid(a, NUM_LEDS, CRGB::Black);
     if (!strcmp(layer, "star")) {
       draw_star(now, a);
-    } else if (!strcmp(layer, "compass")) {
-      draw_compass(a);
     } else if (!strcmp(layer, "composite") && !alone) {
       compose(show, now, a);
     } else {
