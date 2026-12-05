@@ -67,7 +67,7 @@ pio *args:
       if (( ${#ports[@]} )); then printf '  %s\n' "${ports[@]}"; else echo "  none found (board plugged in?)"; fi
       echo "sketches:"
       for f in Arduino/*/platformio.ini; do f=${f%/platformio.ini}; echo "  ${f#Arduino/}"; done
-      echo "  (patterns_3d and patterns_1d need Arduino/common/credentials.h)"
+      echo "  (patterns_3d, patterns_layered and patterns_1d need Arduino/common/credentials.h)"
       echo "flags:"
       echo "  -DLED_PIN=N         data GPIO (default 13)"
       echo "  -DLED_COUNT=N       bulb count (default 450); calibrate_blinker: 1-512, must match coordinates.h"
@@ -101,7 +101,7 @@ lights-layered *args:
     port="$1"; shift
     exec {{just_executable()}} pio "$port" patterns_layered "$@"
 
-# Render a pattern (default: whole playlist, 40 s) on the PC into build/preview_<name>.mp4: `just preview [pattern] [seconds] [--out P] [--fps N] [--orbit]`
+# Render a pattern or the whole playlist (default, 40 s) on the PC into build/preview_<name>.mp4: `just preview [pattern|playlist] [seconds] [--out P] [--fps N] [--front-deg D] [--orbit]`
 preview *args:
     .env/bin/python -m xmas_lights.firmware_preview "$@"
 

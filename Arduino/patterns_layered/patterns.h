@@ -1,10 +1,21 @@
-// Pattern list. No Arduino/ESP32 API: compiles on the host too. Randomness: FastLED random8/random16 only.
+// Pattern list. No Arduino/ESP32 API: compiles on the host too. Randomness: FastLED random8/random16 in start()
+// only; particle patterns spawn from their own Rng (seeded in start()), so the playlist's other patterns and the
+// frame rate cannot change which numbers a spawn gets.
 // Time: patterns get ms since their own start (<= ~31.5 s); never multiply raw millis().
 #pragma once
 #include "show.h"
 
 // Uniform in [lo, hi] (inclusive), from FastLED's generator.
 static inline uint16_t rand_range(uint16_t lo, uint16_t hi) { return lo + random16(hi - lo + 1); }
+
+// Per-pattern xorshift32 generator for particle spawns.
+struct Rng {
+  uint32_t s = 1;
+  void seed(uint16_t v) { s = 0x9E3779B9u ^ ((uint32_t)v << 16) ^ v; if (!s) s = 1; }
+  uint32_t next() { s ^= s << 13; s ^= s >> 17; s ^= s << 5; return s; }
+  uint16_t below(uint16_t n) { return (uint16_t)(((next() >> 16) * (uint32_t)n) >> 16); }   // [0, n)
+  uint16_t range(uint16_t lo, uint16_t hi) { return lo + below(hi - lo + 1); }               // [lo, hi]
+};
 
 // Triangle profile: 1 at the centre of a stripe, 0 at its edges (|d| >= half).
 static inline float tri(float d, float half) {
@@ -76,15 +87,17 @@ struct Fireworks : Pattern {
   struct Burst { bool alive; uint32_t spawn_ms; uint16_t bulb; uint8_t hue; };
   Burst b[MAX_ALIVE];
   uint32_t next_ms;
+  Rng rng;
   Fireworks() { name = "fireworks"; }
   void start() override {
     for (auto &p : b) p.alive = false;
-    next_ms = rand_range(500, 1500);
+    rng.seed(random16());
+    next_ms = rng.range(500, 1500);
   }
   void spawn_due_(uint32_t ms) {
     while ((uint32_t)(ms - next_ms) < 0x80000000u) {   // next_ms <= ms
-      Burst nb{true, next_ms, (uint16_t)random16(NUM_LEDS), random8()};
-      next_ms += rand_range(800, 1600);
+      Burst nb{true, next_ms, rng.below(NUM_LEDS), (uint8_t)rng.below(256)};
+      next_ms += rng.range(800, 1600);
       if (ms - nb.spawn_ms >= LIFE_MS) continue;       // already over by this frame: never visible
       uint8_t slot = 0;
       for (uint8_t k = 0; k < MAX_ALIVE; k++) {
@@ -119,66 +132,90 @@ static inline float wave(uint32_t ms, float field) { return sinf((float)ms * (fl
 static inline uint8_t pos_val(float b, uint8_t val) { return b > 0 ? (uint8_t)(b * (float)val) : 0; }
 
 // Rainbow spiral: hue follows the azimuth (drifting with time), bright bands wind around the tree.
+// Random per run: hue offset and turning direction.
 struct Spiral : Pattern {
   static constexpr uint8_t VAL = 255;
+  uint8_t hue0;
+  float dir;
   Spiral() { name = "spiral"; }
-  void start() override {}
+  void start() override {
+    hue0 = random8();
+    dir = random8(2) ? 1.0f : -1.0f;
+  }
   void draw(uint32_t ms, CRGB *out) override {
     const uint8_t drift = (uint8_t)(ms / 40);
     for (int i = 0; i < NUM_LEDS; i++) {
-      const uint8_t hue = (uint8_t)(int)(geo.angle[i] * (128.0f / (float)M_PI)) + drift;
-      out[i] = CHSV(hue, 255, pos_val(wave(ms, 3.0f * geo.angle[i]), VAL));
+      const uint8_t hue = (uint8_t)(hue0 + (uint8_t)(int)(geo.angle[i] * (128.0f / (float)M_PI)) + drift);
+      out[i] = CHSV(hue, 255, pos_val(wave(ms, dir * 3.0f * geo.angle[i]), VAL));
     }
   }
 };
 
+// Random per run (gold rings, Splash): a gold hue and the wave's phase.
+static inline uint8_t gold_hue() { return (uint8_t)rand_range(42, 56); }
+static inline float rand_phase() { return (float)random16() * (2.0f * (float)M_PI / 65536.0f); }
+
 // Gold rings (about 2.5 over the height) sliding down the tree.
 struct FallingRings : Pattern {
   static constexpr uint8_t VAL = 255;
+  uint8_t hue;
+  float phase;
   FallingRings() { name = "rings"; }
-  void start() override {}
+  void start() override { hue = gold_hue(); phase = rand_phase(); }
   void draw(uint32_t ms, CRGB *out) override {
-    for (int i = 0; i < NUM_LEDS; i++) out[i] = CHSV(50, 255, pos_val(wave(ms, 2.5f * 2.0f * (float)M_PI * geo.h[i]), VAL));
+    for (int i = 0; i < NUM_LEDS; i++)
+      out[i] = CHSV(hue, 255, pos_val(wave(ms, phase + 2.5f * 2.0f * (float)M_PI * geo.h[i]), VAL));
   }
 };
 
 // Gold rings expanding outward from a point at 80 % height, in the vertical plane facing FRONT.
 struct Splash : Pattern {
   static constexpr uint8_t VAL = 255;
-  float r[NUM_LEDS];
+  float r[NUM_LEDS], phase;
+  uint8_t hue;
   Splash() { name = "splash"; }
   void start() override {
     const float zc = geo.zmin + 0.8f * (geo.zmax - geo.zmin);
     for (int i = 0; i < NUM_LEDS; i++) r[i] = sqrtf(geo.u[i] * geo.u[i] + (geo.z[i] - zc) * (geo.z[i] - zc));
+    hue = gold_hue(); phase = rand_phase();
   }
   void draw(uint32_t ms, CRGB *out) override {
-    for (int i = 0; i < NUM_LEDS; i++) out[i] = CHSV(50, 255, pos_val(wave(ms, -0.2f * r[i]), VAL));
+    for (int i = 0; i < NUM_LEDS; i++) out[i] = CHSV(hue, 255, pos_val(wave(ms, phase - 0.2f * r[i]), VAL));
   }
 };
 
 // Four rays turning around a point at 80 % height, in the vertical plane facing FRONT; hue by ray angle.
+// Random per run: hue offset and turning direction.
 struct Rays : Pattern {
   static constexpr uint8_t VAL = 255;
-  float ang[NUM_LEDS];
+  float ang[NUM_LEDS], dir;
+  uint8_t hue0;
   Rays() { name = "rays"; }
   void start() override {
     const float zc = geo.zmin + 0.8f * (geo.zmax - geo.zmin);
     for (int i = 0; i < NUM_LEDS; i++) ang[i] = atan2f(geo.u[i], geo.z[i] - zc);
+    hue0 = random8();
+    dir = random8(2) ? 1.0f : -1.0f;
   }
   void draw(uint32_t ms, CRGB *out) override {
     for (int i = 0; i < NUM_LEDS; i++)
-      out[i] = CHSV((uint8_t)(int)(ang[i] * (128.0f / (float)M_PI)), 255, pos_val(wave(ms, 4.0f * ang[i]), VAL));
+      out[i] = CHSV((uint8_t)(hue0 + (uint8_t)(int)(ang[i] * (128.0f / (float)M_PI))), 255, pos_val(wave(ms, dir * 4.0f * ang[i]), VAL));
   }
 };
 
 // Red and white candy-cane stripes winding up the tree (angle + k * h), turning slowly. White is dimmed for the budget.
+// Random per run: starting phase and turning direction.
 struct CandyCane : Pattern {
   static constexpr float PAIRS = 4.0f, TWIST = 2.0f, SPEED = 0.3f;   // stripe pairs around, pair shifts over the height, pairs per second
   static constexpr uint8_t RED = 200, WHITE = 55;
+  float phase0, dir;
   CandyCane() { name = "candycane"; }
-  void start() override {}
+  void start() override {
+    phase0 = (float)random16() / 65536.0f;
+    dir = random8(2) ? 1.0f : -1.0f;
+  }
   void draw(uint32_t ms, CRGB *out) override {
-    const float shift = (float)ms * 0.001f * SPEED;   // ms <= ~31.5 s
+    const float shift = phase0 + dir * (float)ms * 0.001f * SPEED;   // ms <= ~31.5 s
     for (int i = 0; i < NUM_LEDS; i++) {
       float p = geo.angle[i] * (PAIRS * 0.5f / (float)M_PI) + TWIST * geo.h[i] - shift;
       p -= floorf(p);
@@ -188,16 +225,18 @@ struct CandyCane : Pattern {
   }
 };
 
-// Flames: noise rising through HeatColors_p, strongest at the bottom (scaled by 1 - h).
+// Flames: noise rising through HeatColors_p, strongest at the bottom (scaled by 1 - h). Random per run: noise offset.
 struct Fire : Pattern {
   static constexpr uint8_t VAL = 150;
+  uint16_t ox, oy, oz;
   Fire() { name = "fire"; }
-  void start() override {}
+  void start() override { ox = random16(); oy = random16(); oz = random16(); }
   void draw(uint32_t ms, CRGB *out) override {
     const int32_t rise = (int32_t)(ms * 3u / 2u);   // noise units per ms * 1.5; the 16-bit noise coordinate wraps seamlessly
     for (int i = 0; i < NUM_LEDS; i++) {
-      const uint16_t nx = (uint16_t)(int)((geo.x[i] + 64.0f) * 40.0f), ny = (uint16_t)(int)((geo.y[i] + 64.0f) * 40.0f);
-      const uint16_t nz = (uint16_t)(int32_t)((int32_t)(geo.z[i] * 40.0f) - rise);
+      const uint16_t nx = (uint16_t)(ox + (uint16_t)(int)((geo.x[i] + 64.0f) * 40.0f));
+      const uint16_t ny = (uint16_t)(oy + (uint16_t)(int)((geo.y[i] + 64.0f) * 40.0f));
+      const uint16_t nz = (uint16_t)(oz + (uint16_t)(int32_t)((int32_t)(geo.z[i] * 40.0f) - rise));
       const uint8_t n = inoise8(nx, ny, nz);
       const uint8_t heat = (uint8_t)(int)(fminf(220.0f, (float)qsub8(n, 60) * 4.0f) * (1.0f - geo.h[i]));   // noise sits near 128: stretch it
       out[i] = ColorFromPalette(HeatColors_p, heat, scale8(heat, VAL));
@@ -205,10 +244,11 @@ struct Fire : Pattern {
   }
 };
 
-// Slow coloured clouds drifting through the tree; one palette per run.
+// Slow coloured clouds drifting through the tree; one palette and noise offset per run.
 struct Clouds : Pattern {
   static constexpr uint8_t VAL = 150;
   CRGBPalette16 pal;
+  uint16_t ox, oy, oz;
   Clouds() { name = "clouds"; }
   void start() override {
     switch (random8(3)) {
@@ -216,12 +256,15 @@ struct Clouds : Pattern {
       case 1: pal = ForestColors_p; break;
       default: pal = PartyColors_p; break;
     }
+    ox = random16(); oy = random16(); oz = random16();
   }
   void draw(uint32_t ms, CRGB *out) override {
     const uint16_t drift = (uint16_t)(ms / 8u);
     for (int i = 0; i < NUM_LEDS; i++) {
-      const uint16_t nx = (uint16_t)(int)((geo.x[i] + 64.0f) * 12.0f), ny = (uint16_t)(int)((geo.y[i] + 64.0f) * 12.0f);
-      const uint8_t n = inoise8(nx + drift, ny, (uint16_t)(int)(geo.z[i] * 12.0f));
+      const uint16_t nx = (uint16_t)(ox + (uint16_t)(int)((geo.x[i] + 64.0f) * 12.0f));
+      const uint16_t ny = (uint16_t)(oy + (uint16_t)(int)((geo.y[i] + 64.0f) * 12.0f));
+      const uint16_t nz = (uint16_t)(oz + (uint16_t)(int)(geo.z[i] * 12.0f));
+      const uint8_t n = inoise8((uint16_t)(nx + drift), ny, nz);
       out[i] = ColorFromPalette(pal, n, scale8(n, VAL));
     }
   }
@@ -237,14 +280,16 @@ struct Snowfall : Pattern {
   Flake f[N];
   uint32_t next_ms;
   uint8_t slot;
+  Rng rng;
   Snowfall() { name = "snow"; }
   void start() override {
-    for (uint8_t k = 0; k < N; k++) f[k] = Flake{(uint32_t)(0u - (uint32_t)(N - 1 - k) * GAP_MS), (uint16_t)random16(NUM_LEDS)};
+    rng.seed(random16());
+    for (uint8_t k = 0; k < N; k++) f[k] = Flake{(uint32_t)(0u - (uint32_t)(N - 1 - k) * GAP_MS), rng.below(NUM_LEDS)};
     next_ms = GAP_MS; slot = 0;
   }
   void draw(uint32_t ms, CRGB *out) override {
     while ((uint32_t)(ms - next_ms) < 0x80000000u) {   // next_ms <= ms
-      f[slot] = Flake{next_ms, (uint16_t)random16(NUM_LEDS)};
+      f[slot] = Flake{next_ms, rng.below(NUM_LEDS)};
       slot = (slot + 1) % N;
       next_ms += GAP_MS;
     }
@@ -304,3 +349,4 @@ static Pattern *const PATTERNS[] = {&stripes_pattern, &windmill_pattern, &firewo
                                     &rings_pattern, &splash_pattern, &rays_pattern, &candycane_pattern, &fire_pattern,
                                     &clouds_pattern, &snow_pattern, &fill_pattern};
 constexpr uint8_t NUM_PATTERNS = sizeof(PATTERNS) / sizeof(PATTERNS[0]);
+static_assert(NUM_PATTERNS <= 16, "Show's shuffle order holds at most 16 patterns");

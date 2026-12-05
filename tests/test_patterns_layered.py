@@ -34,8 +34,11 @@ def test_pattern_overlay_lights_and_moves(exe, name):
     assert f.max() > 0 and (np.diff(f.astype(int), axis=0) != 0).any()
 
 
-@pytest.mark.parametrize("seed", [1, 2, 3])
-@pytest.mark.parametrize("name", PATTERN_NAMES)
+CLOUDS_PALETTE_SEEDS = [1, 8, 20]   # one per Clouds palette (checked in test_clouds_seeds_cover_palettes)
+
+
+@pytest.mark.parametrize("name, seed", [(n, s) for n in PATTERN_NAMES
+                                        for s in (CLOUDS_PALETTE_SEEDS if n == "clouds" else [1, 2, 3])])
 def test_pattern_power(exe, name, seed):   # 31.5 s: the outgoing pattern keeps drawing through the fade
     o = output(render(exe, "composite", pattern=name, seconds=31.5, seed=seed)[0])
     assert o.mean() <= 0.30 and o.max() <= 0.40
@@ -57,6 +60,31 @@ def test_particles_speed_independent_of_frame_rate(exe, fps, name):
     n = min(len(coarse), len(fine))
     assert coarse[:n].max() >= 64 and fine[:n].max() >= 64   # compared frames really are lit
     assert np.abs(coarse[:n] - fine[:n]).max() <= 2   # same seed, same timestamps -> same picture
+
+
+def test_clouds_seeds_cover_palettes(exe):   # ocean is blue-led, forest green-led, party red-led
+    lead = {int(render(exe, "overlay", pattern="clouds", seconds=10, seed=s)[0].reshape(-1, 3).mean(axis=0).argmax())
+            for s in CLOUDS_PALETTE_SEEDS}
+    assert lead == {0, 1, 2}
+
+
+@pytest.mark.parametrize("name", PATTERN_NAMES)
+def test_pattern_repeats_differ(exe, name):   # parameters are randomised in start(): another seed, another look
+    a = render(exe, "overlay", pattern=name, seconds=3, seed=1)[0]
+    b = render(exe, "overlay", pattern=name, seconds=3, seed=2)[0]
+    assert (a != b).any()
+
+
+def test_playlist_particles_independent_of_frame_rate(exe):
+    # seed 4 runs fireworks then snow (fade at 150 s): during the fade both draw spawns, and the frame rate
+    # must not change which random numbers each spawn gets
+    fine, ev = render(exe, "overlay", seconds=156, fps=40, seed=4)
+    names = [n for n, _ in ev]
+    assert names[4:6] == ["fireworks", "snow"] and ev[5][1] == 150_000
+    coarse = render(exe, "overlay", seconds=156, fps=2, seed=4)[0].astype(int)
+    fine = fine[::20].astype(int)
+    assert len(coarse) == len(fine) and fine[240:].max() >= 64   # fireworks and snow frames really are lit
+    assert np.abs(coarse - fine).max() <= 2
 
 
 @pytest.mark.parametrize("seed", [1, 2, 3])
@@ -130,11 +158,42 @@ def test_star_continuous_across_wrap(exe):
     assert jump(f) <= jump(g) + 2   # no bigger step at the wrap than anywhere else
 
 
-def test_front_deg_default_parses():
-    assert front_deg_default() == 0.0
+def test_front_deg_default_parses():   # the shipped .ino, whatever FRONT_DEG it is calibrated to
+    assert np.isfinite(front_deg_default())
+
+
+@pytest.mark.parametrize("text, deg", [("#define FRONT_DEG -45\n", -45.0),
+                                       ("// x\n  #define FRONT_DEG 135  // measured\n", 135.0),
+                                       ("#define FRONT_DEG 12.5\n", 12.5)])
+def test_front_deg_parser(text, deg):
+    assert front_deg_default(text) == deg
+
+
+def test_front_deg_parser_missing():
+    with pytest.raises(ValueError):
+        front_deg_default("#define OTHER 3\n")
 
 
 @pytest.mark.skipif(not shutil.which("ffmpeg"), reason="needs ffmpeg")
-def test_preview_writes_video(exe, tmp_path):
-    out = main(["stripes", "2", "--out", str(tmp_path / "p.mp4")])
+@pytest.mark.parametrize("name", ["stripes", "playlist"])
+def test_preview_writes_video(exe, tmp_path, name):
+    out = main([name, "2", "--out", str(tmp_path / "p.mp4")])
     assert out.exists() and out.stat().st_size > 1000
+
+
+@pytest.mark.parametrize("args", [["400"], ["nope", "2"]])
+def test_preview_rejects_unknown_pattern(exe, args, capsys):   # a clean argparse error, not a RuntimeError
+    with pytest.raises(SystemExit) as e:
+        main(args)
+    assert e.value.code == 2 and "playlist" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("args, deg", [([], None), (["--front-deg", "90"], 90.0)])
+def test_preview_front_deg(exe, monkeypatch, tmp_path, args, deg):
+    import xmas_lights.firmware_preview as fp
+    seen = {}
+    monkeypatch.setattr(fp, "render", lambda *a, **k: (seen.update(k), (np.zeros((1, 1, 3), np.uint8), []))[1])
+    monkeypatch.setattr(fp, "write_video", lambda frames, out, fps, front, orbit: seen.setdefault("video_front", front))
+    fp.main(["playlist", "1", "--out", str(tmp_path / "p.mp4"), *args])
+    want = front_deg_default() if deg is None else deg
+    assert seen["front_deg"] == want and seen["video_front"] == want and seen["pattern"] is None

@@ -1,6 +1,6 @@
 """Render Arduino/patterns_layered on the host and write an mp4 of the tree.
 
-python -m xmas_lights.firmware_preview [PATTERN] [SECONDS=40] [--out PATH] [--fps 20] [--orbit]
+python -m xmas_lights.firmware_preview [PATTERN=playlist] [SECONDS=40] [--out PATH] [--fps 20] [--front-deg D] [--orbit]
 """
 import argparse
 import re
@@ -8,11 +8,14 @@ from pathlib import Path
 
 import numpy as np
 
-from .firmware_host import ROOT, SKETCH, _coordinates, build_host, render
+from .firmware_host import ROOT, SKETCH, _coordinates, build_host, list_patterns, render
 
 
-def front_deg_default() -> float:
-    m = re.search(r"^\s*#define\s+FRONT_DEG\s+(-?[\d.]+)", (SKETCH / "patterns_layered.ino").read_text(), re.M)
+def front_deg_default(text: str | None = None) -> float:
+    """FRONT_DEG from the sketch's `#define FRONT_DEG <n>` (or from the given .ino text)."""
+    if text is None:
+        text = (SKETCH / "patterns_layered.ino").read_text()
+    m = re.search(r"^\s*#define\s+FRONT_DEG\s+(-?\d+(?:\.\d*)?)", text, re.M)
     if not m:
         raise ValueError("no '#define FRONT_DEG <n>' in patterns_layered.ino")
     return float(m.group(1))
@@ -48,15 +51,22 @@ def write_video(frames: np.ndarray, out: Path, fps: int, front_deg: float, orbit
 
 def main(argv: list[str] | None = None) -> Path:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("pattern", nargs="?", default=None, help="pattern name (default: whole playlist)")
+    ap.add_argument("pattern", nargs="?", default="playlist", help="pattern name, or playlist (default) for the whole show")
     ap.add_argument("seconds", nargs="?", type=float, default=40.0)
     ap.add_argument("--out", type=Path)
     ap.add_argument("--fps", type=int, default=20)
+    ap.add_argument("--front-deg", type=float, default=None,
+                    help="viewing direction, as -DFRONT_DEG=N (default: FRONT_DEG in patterns_layered.ino)")
     ap.add_argument("--orbit", action="store_true", help="slowly orbit the camera")
     a = ap.parse_args(argv)
-    front = front_deg_default()
-    frames, _ = render(build_host(), "composite", pattern=a.pattern, seconds=a.seconds, fps=a.fps, front_deg=front)
-    out = a.out or ROOT / f"build/preview_{a.pattern or 'playlist'}.mp4"
+    exe = build_host()
+    names = ["playlist", *list_patterns(exe)]
+    if a.pattern not in names:
+        ap.error(f"unknown pattern {a.pattern!r}; choose from: {', '.join(names)}")
+    front = front_deg_default() if a.front_deg is None else a.front_deg
+    pattern = None if a.pattern == "playlist" else a.pattern
+    frames, _ = render(exe, "composite", pattern=pattern, seconds=a.seconds, fps=a.fps, front_deg=front)
+    out = a.out or ROOT / f"build/preview_{a.pattern}.mp4"
     return write_video(frames, out, a.fps, front, a.orbit)
 
 

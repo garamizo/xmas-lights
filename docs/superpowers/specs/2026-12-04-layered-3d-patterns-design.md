@@ -118,7 +118,9 @@ per pattern; no heap):
   subtraction, see Time); writes the pattern's colours into `overlay`, cleared to black
   beforehand. Patterns with moving particles (fireworks, snowfall) keep their particles in
   the instance and advance them by the elapsed time since their previous `draw`, so uneven
-  frame intervals do not change their speed.
+  frame intervals do not change their speed. Each draws its spawns from its own small random
+  generator, seeded in `start`, so neither the frame rate nor the other pattern of a crossfade
+  changes which numbers a spawn gets.
 
 The playlist owns two slots, current and incoming. At the start of a crossfade the incoming
 pattern's `start` is called once; during the fade both are drawn each frame (the outgoing one
@@ -241,7 +243,8 @@ face a configured front.
   frame's 450 colours to a file.
 - A Python script (in the project venv) draws the bulbs at their calibrated 3D positions,
   coloured per frame, and writes a video (ffmpeg is installed).
-- `just preview [pattern] [seconds]`: one pattern, or the whole playlist with crossfades.
+- `just preview [pattern|playlist] [seconds] [--front-deg D]`: one pattern, or the whole playlist
+  (`playlist`, the default) with crossfades; an unknown name is a usage error.
 
 ### Tests
 

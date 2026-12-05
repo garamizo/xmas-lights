@@ -15,6 +15,7 @@ constexpr uint32_t RUN_MS = 30000, FADE_MS = 1500;
 
 class Show {
  public:
+  // At most 16 patterns (order_); patterns.h static_asserts its list, this clamp guards other callers.
   Show(Pattern *const *patterns, uint8_t n) : pats_(patterns), n_(n > 16 ? 16 : n) {}
 
   // Overlay only: out is cleared inside.
