@@ -113,8 +113,71 @@ struct Fireworks : Pattern {
   }
 };
 
+// Four 2020-firmware patterns: B = sin(w t + k field), shown as max(B, 0) (the old (1 - clip(B)) * 255 was
+// an intentional change). w = pi rad/s as the original; t from ms since the run start (<= ~31.5 s: float is exact enough).
+static inline float wave(uint32_t ms, float field) { return sinf((float)ms * (float)M_PI / 1000.0f + field); }
+static inline uint8_t pos_val(float b, uint8_t val) { return b > 0 ? (uint8_t)(b * (float)val) : 0; }
+
+// Rainbow spiral: hue follows the azimuth (drifting with time), bright bands wind around the tree.
+struct Spiral : Pattern {
+  static constexpr uint8_t VAL = 255;
+  Spiral() { name = "spiral"; }
+  void start() override {}
+  void draw(uint32_t ms, CRGB *out) override {
+    const uint8_t drift = (uint8_t)(ms / 40);
+    for (int i = 0; i < NUM_LEDS; i++) {
+      const uint8_t hue = (uint8_t)(geo.angle[i] * (128.0f / (float)M_PI)) + drift;
+      out[i] = CHSV(hue, 255, pos_val(wave(ms, 3.0f * geo.angle[i]), VAL));
+    }
+  }
+};
+
+// Gold rings (about 2.5 over the height) sliding down the tree.
+struct FallingRings : Pattern {
+  static constexpr uint8_t VAL = 255;
+  FallingRings() { name = "rings"; }
+  void start() override {}
+  void draw(uint32_t ms, CRGB *out) override {
+    for (int i = 0; i < NUM_LEDS; i++) out[i] = CHSV(50, 255, pos_val(wave(ms, 2.5f * 2.0f * (float)M_PI * geo.h[i]), VAL));
+  }
+};
+
+// Gold rings expanding outward from a point at 80 % height, in the vertical plane facing FRONT.
+struct Splash : Pattern {
+  static constexpr uint8_t VAL = 255;
+  float r[NUM_LEDS];
+  Splash() { name = "splash"; }
+  void start() override {
+    const float zc = geo.zmin + 0.8f * (geo.zmax - geo.zmin);
+    for (int i = 0; i < NUM_LEDS; i++) r[i] = sqrtf(geo.u[i] * geo.u[i] + (geo.z[i] - zc) * (geo.z[i] - zc));
+  }
+  void draw(uint32_t ms, CRGB *out) override {
+    for (int i = 0; i < NUM_LEDS; i++) out[i] = CHSV(50, 255, pos_val(wave(ms, -0.2f * r[i]), VAL));
+  }
+};
+
+// Four rays turning around a point at 80 % height, in the vertical plane facing FRONT; hue by ray angle.
+struct Rays : Pattern {
+  static constexpr uint8_t VAL = 255;
+  float ang[NUM_LEDS];
+  Rays() { name = "rays"; }
+  void start() override {
+    const float zc = geo.zmin + 0.8f * (geo.zmax - geo.zmin);
+    for (int i = 0; i < NUM_LEDS; i++) ang[i] = atan2f(geo.u[i], geo.z[i] - zc);
+  }
+  void draw(uint32_t ms, CRGB *out) override {
+    for (int i = 0; i < NUM_LEDS; i++)
+      out[i] = CHSV((uint8_t)(ang[i] * (128.0f / (float)M_PI)), 255, pos_val(wave(ms, 4.0f * ang[i]), VAL));
+  }
+};
+
 static Stripes stripes_pattern;
 static Windmill windmill_pattern;
 static Fireworks fireworks_pattern;
-static Pattern *const PATTERNS[] = {&stripes_pattern, &windmill_pattern, &fireworks_pattern};
+static Spiral spiral_pattern;
+static FallingRings rings_pattern;
+static Splash splash_pattern;
+static Rays rays_pattern;
+static Pattern *const PATTERNS[] = {&stripes_pattern, &windmill_pattern, &fireworks_pattern, &spiral_pattern,
+                                    &rings_pattern, &splash_pattern, &rays_pattern};
 constexpr uint8_t NUM_PATTERNS = sizeof(PATTERNS) / sizeof(PATTERNS[0]);

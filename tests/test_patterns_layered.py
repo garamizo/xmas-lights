@@ -19,7 +19,7 @@ def test_show_selftest(exe):
     assert run(exe, "selftest").strip().endswith("selftest ok")
 
 
-PATTERN_NAMES = ["stripes", "windmill", "fireworks"]
+PATTERN_NAMES = ["stripes", "windmill", "fireworks", "spiral", "rings", "splash", "rays"]
 
 
 def test_listed_patterns_match(exe):
@@ -39,9 +39,10 @@ def test_pattern_power(exe, name, seed):   # 31.5 s: the outgoing pattern keeps 
     assert o.mean() <= 0.30 and o.max() <= 0.40
 
 
-def test_flat_patterns_follow_front(exe):   # windmill: rotating FRONT by 90 degrees changes the picture
-    a = render(exe, "overlay", pattern="windmill", seconds=1, front_deg=0)[0]
-    b = render(exe, "overlay", pattern="windmill", seconds=1, front_deg=90)[0]
+@pytest.mark.parametrize("name", ["windmill", "splash", "rays"])
+def test_flat_patterns_follow_front(exe, name):   # rotating FRONT by 90 degrees changes the picture
+    a = render(exe, "overlay", pattern=name, seconds=1, front_deg=0)[0]
+    b = render(exe, "overlay", pattern=name, seconds=1, front_deg=90)[0]
     assert (a != b).any()
 
 
