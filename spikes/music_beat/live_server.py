@@ -119,6 +119,10 @@ class Session:
         self.act = 0.0
         self.acts = []              # activations of the current chunk, for the page's trace
         self.chunks = self.samples = self.nbeats = 0
+        self.hist = deque(maxlen=400)  # (frame, activation): 4 s for the beat confidence
+        self.contrast = self.periodicity = 0.0  # EMAs over beats (alpha 0.25)
+        self.conf_beats = 0         # consecutive confident beats (leaving calm needs 2)
+        self.calm = True            # low beat confidence: the page shows the calm pattern
         self.down = Downbeat()
         self.lock = threading.Lock()
         self.seen = time.time()
@@ -155,6 +159,7 @@ class Session:
         act = float(np.asarray(self.net.process(feat[None, :], reset=False)).ravel()[0])
         self.act = act
         self.acts.append(round(act, 3))
+        self.hist.append((self.frame, act))
         f = self.frame
         self.frame += 1
         ch = self.down.on_frame(f, feat, mag)
@@ -162,6 +167,7 @@ class Session:
         self.first = False
         out = None
         if beat:
+            self._confidence(f)
             down = self.down.on_beat(f)
             t_beat = f / 100
             period = t_beat - self.prev_beat_s if self.prev_beat_s is not None else 0.5
@@ -170,7 +176,37 @@ class Session:
             if self.gate:  # silence gate: only suppresses emitting the event
                 out = dict(t=(f + 1) * HOP / SR, down=bool(down), period=round(period, 4))
         self.down.add_chroma(ch)
+        if self.prev_beat_s is not None and f / 100 - self.prev_beat_s > 2.5:  # beats stopped
+            self.calm, self.conf_beats = True, 0
         return out
+
+    def _confidence(self, f):
+        """Beat confidence at a reported beat: contrast = activation peak at the beat minus the median between
+        the last two beats; periodicity = normalised autocorrelation of the last 3 s of activation at the beat
+        period. Both as EMAs over beats. Calm while both are low (speech: contrast ~0.2, periodicity < 0.3;
+        music with drums: contrast >= 0.35 or periodicity >= 0.5)."""
+        a = np.array([v for _, v in self.hist])
+        fr = np.array([k for k, _ in self.hist])
+        if self.prev_beat_s is None or len(a) < 20:
+            return
+        f0 = int(round(self.prev_beat_s * 100))
+        pk = a[fr >= f - 3].max()
+        mid_m = (fr > f0 + 3) & (fr < f - 3)
+        mid = float(np.median(a[mid_m])) if mid_m.any() else pk
+        lag = f - f0
+        w = a[fr > f - 300]
+        r = 0.0
+        if 10 < lag and len(w) > lag + 50:
+            w = w - w.mean()
+            r = float(w[lag:] @ w[:-lag] / (np.sqrt((w[lag:] ** 2).sum() * (w[:-lag] ** 2).sum()) + 1e-9))
+        self.contrast = 0.75 * self.contrast + 0.25 * (pk - mid)
+        self.periodicity = 0.75 * self.periodicity + 0.25 * r
+        low = self.contrast < 0.3 and self.periodicity < 0.35
+        self.conf_beats = 0 if low else self.conf_beats + 1
+        if low:
+            self.calm = True
+        elif self.conf_beats >= 2:
+            self.calm = False
 
 
 SESSIONS = {}
@@ -239,10 +275,12 @@ class Handler(BaseHTTPRequestHandler):
                 if s.chunks % 100 == 1:  # every ~5 s: what this session is receiving
                     print(f"[{q.get('sid', '')[:6]}] chunk {s.chunks} ({len(x)} samples, {s.samples / s.rate:.0f} s) "
                           f"peak {20 * math.log10(max(peak, 1e-9)):.0f} dBFS level {s.level:.0f} gain {s.gain_db:+.0f} "
-                          f"gate {s.gate} beats {s.nbeats} act max {max(s.acts, default=0):.2f}", flush=True)
+                          f"gate {s.gate} beats {s.nbeats} calm {s.calm} contrast {s.contrast:.2f} periodicity {s.periodicity:.2f}",
+                          flush=True)
                 return self._send(200, dict(events=ev, level=round(s.level, 1), gain=round(s.gain_db, 1),
                                             gate=s.gate, acts=s.acts, proc_ms=round(ms, 1), meter=s.down.meter,
-                                            peak=round(20 * math.log10(max(peak, 1e-9)), 1)))
+                                            peak=round(20 * math.log10(max(peak, 1e-9)), 1), calm=s.calm,
+                                            contrast=round(s.contrast, 2), periodicity=round(s.periodicity, 2)))
         self._send(404, {"error": "not found"})
 
 

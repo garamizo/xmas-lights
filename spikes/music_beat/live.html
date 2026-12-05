@@ -28,7 +28,9 @@ small{color:#888;max-width:720px;text-align:center;padding:4px 10px 14px}
 <canvas id="trace" width="600" height="90"></canvas>
 <small>The audio goes to the server, which runs the firmware's beat tracker (madmom lite: one int8 network +
 madmom's online beat tracker + the causal downbeat vote); the tree draws the firmware's wave show: a band in
-the bar's colour rises on each downbeat, a burst at a random bulb on every beat; warm white after 3 s of quiet.
+the bar's colour rises on each downbeat, a burst at a random bulb on every beat. Calm pattern (warm white, a slow
+colour band drifting up, breathing with the loudness) after 3 s of quiet or while the beats are unsure: conf =
+contrast / periodicity; calm while both are low (below 0.30 / 0.35), back to the show after 2 sure beats.
 Strip: fired beats (white; red = downbeat), yellow line = now. Meter: input level (green = above the -60 dBFS gate).</small>
 <script>
 const $ = id => document.getElementById(id)
@@ -45,12 +47,22 @@ function addEvent(t, down, period) {
 }
 
 // idle ramp (plan-level decisions): fade to warm white after 3 s of quiet, back on the first beat after the gate reopens
-const idle = { v: 1, gate: false, closedAt: 0, openedAt: 0, last: 0 }
+const idle = { v: 1, gate: false, closedAt: 0, openedAt: 0, breath: 0 }
+// calm: fade to the calm pattern after 3 s of quiet, or while the beat confidence is low (server's `calm`)
 function idleStep(now, dt) {
   const lastBeat = ev.t.length ? ev.t[ev.t.length - 1] : -1e9
   const quiet = !idle.gate && now - Math.max(idle.closedAt, lastBeat) >= 3
-  if (quiet) idle.v = Math.min(1, idle.v + dt / 1.5)
+  if (quiet || info.calm) idle.v = Math.min(1, idle.v + dt / 1.5)
   else if (lastBeat >= idle.openedAt) idle.v = Math.max(0, idle.v - dt / 0.3)
+  const loud = info.gate ? Math.max(0, Math.min(1, (info.level + 50) / 30)) : 0
+  idle.breath += (loud - idle.breath) * Math.min(1, dt / 1.0)  // loudness, smoothed over ~1 s
+}
+// the calm pattern: warm white glow, a broad band of the bar's colour drifting slowly up the tree (8 s),
+// brightness breathing gently with the loudness; no flashes
+function calmColor(i, t, col) {
+  const band = Math.max(0, Math.sin(2 * Math.PI * (0.8 * zn[i] - t / 8))) ** 3
+  const k = 0.75 + 0.2 * idle.breath
+  return [0, 1, 2].map(c => Math.min(1, k * WARM[c] + 0.35 * band * col[c] * (0.6 + 0.4 * idle.breath)))
 }
 function setGate(g, now) {
   if (g !== idle.gate) { if (g) idle.openedAt = now; else idle.closedAt = now }
@@ -80,7 +92,10 @@ function colors(t) {  // the wave show (beatlab.colors "wave", spec "Light show:
       add(i, 1.5 * (Math.exp(-(((d - r) / 6) ** 2)) * fade2 + Math.exp(-((d / 8) ** 2)) * core), tint)
     }
   }
-  for (let i = 0; i < 3 * N; i++) out[i] = (1 - idle.v) * Math.min(1, out[i]) + idle.v * WARM[i % 3]
+  for (let i = 0; i < N; i++) {
+    const cc = idle.v > 0 ? calmColor(i, t, col) : null
+    for (let c = 0; c < 3; c++) out[3 * i + c] = (1 - idle.v) * Math.min(1, out[3 * i + c]) + (cc ? idle.v * cc[c] : 0)
+  }
   return out
 }
 
@@ -169,7 +184,7 @@ const WORKLET = `class Tap extends AudioWorkletProcessor {
 registerProcessor('tap', Tap)`
 let analyser, specBuf, hops = 0
 const acts = []  // [context time, beat probability] of the last frames
-let ac, stream, node, sid, t0 = null, queue = [], queued = 0, busy = false, rtt = 0, info = {}
+let ac, stream, node, sid, t0 = null, queue = [], queued = 0, busy = false, rtt = 0, info = { calm: true }
 async function start() {
   try { ac = new AudioContext({ sampleRate: 44100 }) } catch { ac = new AudioContext() }
   const dev = $('dev').value
@@ -237,7 +252,8 @@ function loop() {
   if (ac && info.level !== undefined) {
     const n = ev.t.length, bpm = n > 1 ? 60 / ev.period[n - 1] : 0
     $('stats').textContent = `level ${info.level.toFixed(0)} dBFS · gain ${info.gain >= 0 ? '+' : ''}${info.gain.toFixed(0)} dB · ` +
-      `${info.gate ? 'listening' : 'quiet (gate closed)'} · ${bpm ? bpm.toFixed(0) + ' bpm' : '-'} · ${info.meter}/4 · beats ${n} · ` +
+      `${!info.gate ? 'quiet (gate closed)' : info.calm ? 'calm (low beat confidence)' : 'beats'} · ` +
+      `conf ${info.contrast.toFixed(2)}/${info.periodicity.toFixed(2)} · ${bpm ? bpm.toFixed(0) + ' bpm' : '-'} · ${info.meter}/4 · beats ${n} · ` +
       `server ${info.proc_ms.toFixed(1)} ms, round trip ${rtt.toFixed(0)} ms · peak ${info.peak.toFixed(0)} dBFS`
     $('lvl').style.width = Math.max(0, Math.min(100, (info.level + 90) / 90 * 100)) + '%'
     $('lvl').style.background = info.gate ? '#3c9' : '#555'
