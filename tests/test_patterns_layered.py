@@ -58,11 +58,19 @@ def test_particles_speed_independent_of_frame_rate(exe, fps, name):
     assert np.abs(coarse[:n] - fine[:n]).max() <= 2   # same seed, same timestamps -> same picture
 
 
-def test_snow_falls(exe):   # lit centroid height decreases over the first second
-    f, _ = render(exe, "overlay", pattern="snow", seconds=1, fps=20)
-    h = bulb_fields()["h"]; w = f.sum(axis=2).astype(float)
-    c = (w * h).sum(1) / np.maximum(w.sum(1), 1)
-    assert c[-1] < c[0]
+@pytest.mark.parametrize("seed", [1, 2, 3])
+def test_snow_falls(exe, seed):   # flakes move down: brightness at a bulb reaches the bulb just below it later, not earlier
+    f, _ = render(exe, "overlay", pattern="snow", seconds=6, fps=20, seed=seed)
+    from xmas_lights.firmware_host import _coordinates
+    c = _coordinates().astype(float)
+    w = f.astype(float).sum(axis=2)
+    dxy = np.hypot(c[:, 0][:, None] - c[:, 0][None], c[:, 1][:, None] - c[:, 1][None])
+    dz = c[:, 2][:, None] - c[:, 2][None]
+    i, j = np.nonzero((dxy < 4) & (dz >= 3) & (dz <= 8))   # j lies below i
+    lag = 5
+    fwd = (w[:-lag, i] * w[lag:, j]).mean()
+    back = (w[:-lag, j] * w[lag:, i]).mean()
+    assert len(i) > 100 and fwd >= 2 * back
 
 
 def test_blank_stdout_line_ignored(exe, monkeypatch):

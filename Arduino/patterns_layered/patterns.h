@@ -71,7 +71,7 @@ struct Windmill : Pattern {
 // Expanding spherical shells. Randomness only at spawn; spawns sit at their scheduled time and a shell's
 // look depends only on its age, so any frame rate gives the same picture at the same timestamp.
 struct Fireworks : Pattern {
-  static constexpr uint8_t MAX_ALIVE = 6, VAL = 150;
+  static constexpr uint8_t MAX_ALIVE = 6, VAL = 255;
   static constexpr uint32_t LIFE_MS = 3000;
   struct Burst { bool alive; uint32_t spawn_ms; uint16_t bulb; uint8_t hue; };
   Burst b[MAX_ALIVE];
@@ -199,7 +199,7 @@ struct Fire : Pattern {
       const uint16_t nx = (uint16_t)(int)((geo.x[i] + 64.0f) * 40.0f), ny = (uint16_t)(int)((geo.y[i] + 64.0f) * 40.0f);
       const uint16_t nz = (uint16_t)(int32_t)((int32_t)(geo.z[i] * 40.0f) - rise);
       const uint8_t n = inoise8(nx, ny, nz);
-      const uint8_t heat = (uint8_t)(int)(fminf(255.0f, (float)qsub8(n, 60) * 4.0f) * (1.0f - geo.h[i]));   // noise sits near 128: stretch it
+      const uint8_t heat = (uint8_t)(int)(fminf(220.0f, (float)qsub8(n, 60) * 4.0f) * (1.0f - geo.h[i]));   // noise sits near 128: stretch it
       out[i] = ColorFromPalette(HeatColors_p, heat, scale8(heat, VAL));
     }
   }
@@ -255,7 +255,9 @@ struct Snowfall : Pattern {
       const float fz = geo.zmax + 4.0f - (span + 8.0f) * (float)age / (float)FALL_MS;
       const float fx = geo.x[fl.bulb], fy = geo.y[fl.bulb];
       for (int i = 0; i < NUM_LEDS; i++) {
-        const float dx = geo.x[i] - fx, dy = geo.y[i] - fy, dz = geo.z[i] - fz;
+        const float dz = geo.z[i] - fz;
+        if (fabsf(dz) >= RADIUS) continue;
+        const float dx = geo.x[i] - fx, dy = geo.y[i] - fy;
         const float v = tri(sqrtf(dx * dx + dy * dy + dz * dz), RADIUS);
         if (v > 0) { const uint8_t b = (uint8_t)(v * VAL); out[i] += CRGB(b, b, b); }
       }
@@ -266,10 +268,13 @@ struct Snowfall : Pattern {
 // The tree fills with one colour from the bottom, then drains; a new random hue each cycle.
 struct FillDrain : Pattern {
   static constexpr uint32_t HALF_MS = 5000;   // one rise or one drain
-  static constexpr uint8_t CYCLES = 4, VAL = 85;
+  static constexpr uint8_t CYCLES = 4, VAL = 110;
   uint8_t hue[CYCLES];
   FillDrain() { name = "fill"; }
-  void start() override { for (auto &h : hue) h = random8(); }
+  void start() override {
+    hue[0] = random8();
+    for (uint8_t k = 1; k < CYCLES; k++) hue[k] = hue[k - 1] + 40 + random8(176);   // always a visibly new colour
+  }
   void draw(uint32_t ms, CRGB *out) override {
     const uint32_t cyc = ms / (2 * HALF_MS), t = ms % (2 * HALF_MS);
     const float up = t < HALF_MS ? (float)t / HALF_MS : (float)(2 * HALF_MS - t) / HALF_MS;
