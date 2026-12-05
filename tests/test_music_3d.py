@@ -185,3 +185,10 @@ def test_numpy_frontend_matches_madmom(fix, parsed):
     assert feats.shape == fix["features"].shape
     assert mag.shape == (len(feats), music.NBINS)
     assert np.abs(feats - fix["features"]).max() < 1e-4
+
+
+@needs_cxx
+def test_net_matches_madmom(host, fix):
+    got = music.run_host(host, "net", fix["features"])
+    assert got.shape == fix["activations"].shape
+    assert np.abs(got - fix["activations"]).max() < 1e-4

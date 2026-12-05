@@ -38,4 +38,23 @@ class FrontEnd {
   bool have_prev_ = false;
 };
 
+constexpr int kUnits = 25;
+constexpr int kLayers = 3;
+
+// madmom's beat network (3 x LSTM 25 + sigmoid output), exact in float32. Weights stay int8 in flash and
+// are dequantised per use (int8 * scale, bit-identical to a stored float table), so the object holds
+// only the 150 cell/output values (~1.2 kB) and step() allocates nothing.
+class BeatNet {
+ public:
+  BeatNet() { reset(); }
+  void reset();                          // h, c := the trained initial state; is_initial() = true
+  float step(const float* feat162);      // one frame -> beat activation in (0, 1)
+  bool is_initial() const { return initial_; }
+
+ private:
+  float h_[kLayers][kUnits];
+  float c_[kLayers][kUnits];
+  bool initial_ = true;
+};
+
 }  // namespace music

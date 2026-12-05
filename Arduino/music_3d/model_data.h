@@ -16,7 +16,8 @@
 //   chroma_pc[bin]: pitch class 0..11 (C = 0, A4 = 440 Hz) of FFT bins 60 Hz..5 kHz, -1 elsewhere.
 //   lstmL_w[g][i][j], lstmL_r[g][k][j], lstmL_b[g][j]: gate g in (input, forget, cell, output), input i,
 //     previous output k, unit j; weight = int8 * lstmL_w_scale[g] (resp. lstmL_r_scale[g]); pre-activation
-//     x.W + h_prev.R + b (+ peephole * c). lstmL_p[g][j], g in (input, forget, output): peephole =
+//     x.W + h_prev.R + b (+ peephole * c_prev for the input and forget gates, * the NEW c for the
+//     output gate; the cell gate has none). lstmL_p[g][j], g in (input, forget, output): peephole =
 //     int8 * lstmL_p_scale[g]. lstmL_h0/c0: initial output and cell state.
 //   ff_w[j] * ff_scale, ff_b: output = sigmoid(h.w + b).
 //   dbn_states/dbn_probs[k] for k in dbn_pointers[s] .. dbn_pointers[s+1]-1: transitions into state s

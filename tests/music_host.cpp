@@ -4,6 +4,7 @@
 // Modes:
 //   fft       in: n x 2048 samples        out: n x 1024 magnitudes
 //   features  in: audio, whole hops only  out: T x 162 features (one row per 441-sample hop)
+//   net       in: T x 162 features         out: T activations (BeatNet from its initial state)
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -53,6 +54,11 @@ int main(int argc, char** argv) {
       fe.push_hop(&in[i * music::kHop]);
       memcpy(&out[i * music::kFeatures], fe.features(), music::kFeatures * sizeof(float));
     }
+  } else if (!strcmp(mode, "net")) {
+    static music::BeatNet net;
+    const size_t t = in.size() / music::kFeatures;
+    out.resize(t);
+    for (size_t i = 0; i < t; i++) out[i] = net.step(&in[i * music::kFeatures]);
   } else {
     fprintf(stderr, "unknown mode %s\n", mode);
     return 2;
