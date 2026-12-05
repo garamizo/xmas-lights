@@ -156,7 +156,7 @@ function loop() {
 }
 
 (async () => {
-  D = await (await fetch('player/data.json')).json()
+  D = await (await fetch('player/data.json', { cache: 'no-store' })).json()
   P = D.bulbs; N = P.length
   const zmax = Math.max(...P.map(p => p[2])); zn = P.map(p => p[2] / zmax)
   layout()
