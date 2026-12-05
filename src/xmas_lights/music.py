@@ -263,6 +263,195 @@ class IdleRamp:
         return self.idle
 
 
+# --- beat confidence and stop gate (twin of BeatTracker's confidence code) --------------------------
+
+class Confidence:
+    """Python twin of the spec's "Beat confidence, stop gate and calm show" (portal `Session._hop` and
+    `_confidence`; C++ `BeatTracker`). Call `step(act, reported, hop_ms)` once per hop with the network's
+    activation, whether the DBN reported a beat and the hop's mean square (high-passed, pre-gain); times
+    are in frames. float64 throughout."""
+    CONTRAST_MIN, PERIODICITY_MIN = 0.30, 0.35
+    CALM_AFTER, CALM_LEAVE = 8, 2
+    BEATS_STOP_FRAMES = 400
+    STOP_DROP_DB, STOP_RELEASE_DB, STOP_HOLD, STOP_END_FRAMES = 18.0, 6.0, 100, 200
+    STOP_DECAY = 3.0 * HOP / SR  # dB per hop (3 dB/s)
+    PERIODICITY_FRAMES, LOOK_AHEAD, HISTORY = 500, 3, 600
+
+    def __init__(self, silence_dbfs=-60.0, stop_gate=True):
+        self.silence_dbfs, self.stop_gate = float(silence_dbfs), bool(stop_gate)
+        self.frame = 0
+        self.ms = []  # the last 25 hop mean squares (level meter)
+        self.fast_n = 0  # hops in the 100 ms window since a short gap
+        self.ref, self.below, self.stop_frame = -120.0, 0, 0
+        self.stopped = self.ended = False
+        self.hist = []  # the last 600 activations; the newest is frame `frame - 1` after a step
+        self.pending = None  # (beat frame, previous beat frame)
+        self.last_beat = None
+        self.contrast = self.periodicity = self.strength = 0.0
+        self.sure = self.unsure = 0
+        self.calm = True
+        self.level = -120.0
+
+    def on_gap(self, short, skip=0):
+        """A discontinuity. short: the frame counter advances by `skip`; full: it returns to 0."""
+        self.hist, self.pending = [], None
+        if short:
+            self.frame += int(skip)
+            self.fast_n, self.below = 0, 0
+        else:
+            self.frame = 0
+            self.last_beat = None
+            self.stopped = self.ended = False
+            self.below, self.ref = 0, -120.0
+            self.calm, self.sure, self.unsure = True, 0, 0
+
+    def step(self, act, reported, hop_ms):
+        f = self.frame
+        self.ms = (self.ms + [float(hop_ms)])[-25:]
+        self.fast_n = min(self.fast_n + 1, 10)
+        mean = sum(self.ms) / len(self.ms)
+        self.level = 10 * np.log10(mean) if mean > 1e-12 else -120.0
+        self.level = max(self.level, -120.0)
+        gate = bool(self.level >= self.silence_dbfs)
+        if self.stop_gate:
+            n = min(self.fast_n, 10)
+            fm = sum(self.ms[-n:]) / n
+            fast = 10 * np.log10(max(fm, 1e-12))
+            if not self.stopped or (self.stopped and f - self.stop_frame > self.STOP_END_FRAMES):
+                self.ref = max(fast, self.ref - self.STOP_DECAY)
+            self.below = self.below + 1 if fast < self.ref - self.STOP_DROP_DB else 0
+            if not self.stopped and self.below > self.STOP_HOLD and self.ref > -60:
+                self.stopped, self.stop_frame = True, f
+            elif self.stopped and fast > self.ref - self.STOP_RELEASE_DB:
+                self.stopped = False
+            self.ended = self.stopped and f - self.stop_frame > self.STOP_END_FRAMES
+            if self.ended:
+                self.calm, self.sure = True, 0
+        self.hist = (self.hist + [float(act)])[-self.HISTORY:]
+        self.frame += 1
+        emitted = False
+        if reported:
+            if self.last_beat is not None:
+                self.pending = (f, self.last_beat)
+            self.last_beat = f
+            emitted = gate and not self.stopped
+        strength_at_emit = self.strength
+        if self.pending and f >= self.pending[0] + self.LOOK_AHEAD:
+            if not self.stopped or self.ended:
+                self._score(f, *self.pending)
+            self.pending = None
+        if self.last_beat is not None and f - self.last_beat > self.BEATS_STOP_FRAMES:
+            self.calm, self.sure = True, 0
+        return dict(calm=self.calm, stopped=self.stopped, ended=self.ended, gate=gate,
+                    emit_ok=gate and not self.stopped, emitted=emitted, contrast=self.contrast,
+                    periodicity=self.periodicity, strength=self.strength, strength_at_emit=strength_at_emit,
+                    level=self.level)
+
+    @staticmethod
+    def strength_of(contrast, periodicity) -> float:
+        """Beat strength s: 0 for speech (C ~0.19, R ~0.1), ~0.4-0.5 at the thresholds, 1 for clear beats."""
+        return float(np.clip(max((contrast - 0.15) / 0.40, (periodicity - 0.10) / 0.50), 0, 1))
+
+    def _score(self, c, f, f0):
+        """Score the beat at frame f (previous beat f0) with frame c = f + 3 the newest."""
+        a = np.asarray(self.hist, np.float64)
+        if len(a) < 20:
+            return
+        fr = c - len(a) + 1 + np.arange(len(a))
+        la = self.LOOK_AHEAD
+        pk = a[(fr >= f - la) & (fr <= f + la)].max()
+        m = (fr > f0 + la) & (fr < f - la)
+        mid = float(np.median(a[m])) if m.any() else pk
+        lag = f - f0
+        w = a[-self.PERIODICITY_FRAMES:]
+        r = 0.0
+        if lag > 10 and len(w) > lag + 50:
+            w = w - w.mean()
+            r = float(w[lag:] @ w[:-lag] / (np.sqrt((w[lag:] ** 2).sum() * (w[:-lag] ** 2).sum()) + 1e-9))
+        self.contrast = 0.75 * self.contrast + 0.25 * (pk - mid)
+        self.periodicity = 0.75 * self.periodicity + 0.25 * r
+        self.strength = self.strength_of(self.contrast, self.periodicity)
+        low = self.contrast < self.CONTRAST_MIN and self.periodicity < self.PERIODICITY_MIN
+        self.sure = 0 if low else self.sure + 1
+        self.unsure = self.unsure + 1 if low else 0
+        if self.unsure >= self.CALM_AFTER:
+            self.calm = True
+        elif self.sure >= self.CALM_LEAVE:
+            self.calm = False
+
+
+def noise_clip(seconds, dbfs, seed=1) -> np.ndarray:
+    """White noise N(0, 1) x 10^(dbfs / 20), float32 (the tests' room noise and breaks)."""
+    n = int(round(seconds * SR))
+    return (np.random.default_rng(seed).normal(0.0, 1.0, n) * 10 ** (dbfs / 20)).astype(np.float32)
+
+
+def stop_inputs(clip) -> dict:
+    """Audio of the stop-gate tests built from the golden clip: `cut` = clip, 4 s of -50 dBFS noise, clip[:3 s];
+    `break` = the clip with 1.5 s of -70 dBFS noise written over it at 5 s."""
+    brk = clip.copy()
+    brk[5 * SR:int(6.5 * SR)] = noise_clip(1.5, -70)
+    return {"cut": np.concatenate([clip, noise_clip(4, -50), clip[:3 * SR]]), "break": brk}
+
+
+def join_us(hi, lo):
+    """The driver's (hi, lo) float pair -> int64 microseconds (hi * 2^24 + lo)."""
+    return np.asarray(hi, np.float64).astype(np.int64) * 16777216 + np.asarray(lo, np.float64).astype(np.int64)
+
+
+CONF_COLS = ("t_hi", "t_lo", "act", "reported", "hop_ms", "level_dbfs", "gate_open", "opened_hi", "opened_lo",
+             "closed_hi", "closed_lo", "emitted", "downbeat", "period_s", "strength", "calm", "stopped",
+             "ended", "contrast", "periodicity")
+
+
+def run_conf(exe, x, **kw) -> dict:
+    """C++ `conf` mode on whole hops of `x`: a dict of columns (CONF_COLS; times as `t_us`, `opened_us`,
+    `closed_us` int64)."""
+    x = np.asarray(x, np.float32)
+    r = run_host(exe, "conf", x[: len(x) // HOP * HOP], cols=len(CONF_COLS), **kw)
+    d = {k: r[:, i].copy() for i, k in enumerate(CONF_COLS)}
+    d["t_us"] = join_us(d["t_hi"], d["t_lo"])
+    d["opened_us"] = join_us(d["opened_hi"], d["opened_lo"])
+    d["closed_us"] = join_us(d["closed_hi"], d["closed_lo"])
+    return d
+
+
+def twin_conf(act, reported, hop_ms, **kw) -> dict:
+    """Run `Confidence` over per-hop inputs; returns arrays per output key."""
+    c = Confidence(**kw)
+    rows = [c.step(a, bool(r), m) for a, r, m in zip(act, reported, hop_ms)]
+    return {k: np.array([r[k] for r in rows]) for k in rows[0]} if rows else {}
+
+
+def portal_traces(clip) -> dict:
+    """The reference portal's per-hop trace (`spikes/music_beat/live_server.py` `Session`, madmom needed) on
+    the stop-gate inputs (`stop_inputs`), one 441-sample hop per push: `portal_<input>_<column>` with columns
+    act, reported (the portal's beat count rose), ms (the newest hop mean square), and the outputs calm,
+    stopped, ended, emitted, contrast, periodicity, strength. float64 values, bool flags."""
+    import sys
+    sys.path.insert(0, str(ROOT / "spikes" / "music_beat"))
+    try:
+        import live_server
+    finally:
+        sys.path.pop(0)
+    out = {}
+    for name, x in stop_inputs(clip).items():
+        s = live_server.Session(SR)
+        cols = {k: [] for k in ("act", "reported", "ms", "calm", "stopped", "ended", "emitted", "contrast",
+                                 "periodicity", "strength")}
+        for i in range(len(x) // HOP):
+            n0 = s.nbeats
+            ev = s.push(x[i * HOP:(i + 1) * HOP])
+            s.acts = []
+            for k, v in (("act", s.act), ("reported", s.nbeats > n0), ("ms", s.ms[-1]), ("calm", s.calm),
+                         ("stopped", s.stopped), ("ended", s.ended), ("emitted", bool(ev)),
+                         ("contrast", s.contrast), ("periodicity", s.periodicity), ("strength", s.strength)):
+                cols[k].append(v)
+        for k, v in cols.items():
+            out[f"portal_{name}_{k}"] = np.asarray(v, bool if k in ("reported", "calm", "stopped", "ended", "emitted") else np.float64)
+    return out
+
+
 # --- host build of the C++ core --------------------------------------------------------------------
 
 def build_host(out_dir) -> Path:
@@ -593,7 +782,7 @@ def spike_wave(fx):
     return t, np.stack([beatlab.colors(P, ev, float(x), "wave") for x in t])
 
 
-def golden(path, spike=None, bulbs=None):
+def golden(path, spike=None, bulbs=None, portal=None):
     """Write the test fixture (npz) for `synth_clip(SEED)`: madmom's 162 features per frame, the int8
     network's activations, the online DBN's reported beats as frame indices, a frozen copy of the bulb
     positions, every `export_tables()` entry as `tab_<key>`, the model hash and madmom commit.
@@ -601,6 +790,9 @@ def golden(path, spike=None, bulbs=None):
     `bulbs` (N, 3) int8: the frozen positions to store. Pass the existing fixture's `bulbs` when
     regenerating, so a recalibrated `coordinates.h` does not re-base the fixture; None reads
     `coordinates.h` (first generation, or a deliberate re-base).
+
+    `portal`, if given, is called with the clip and returns the portal trace dict (`portal_traces`), stored
+    key for key.
 
     `spike`, if given, is called with the fixture dict (tables included, as `tab_<key>`) and returns `(spike_t (40,), spike_rgb (40, 450, 3))`,
     the spike's own wave colours at 40 instants; stored as `spike_t`/`spike_rgb`."""
@@ -629,6 +821,8 @@ def golden(path, spike=None, bulbs=None):
         st, srgb = np.asarray(st, np.float64), np.asarray(srgb, np.float32)
         assert st.shape == (40,) and srgb.shape == (40, len(fx["bulbs"]), 3)
         fx["spike_t"], fx["spike_rgb"] = st, srgb
+    if portal is not None:
+        fx.update(portal(clip))
     fx.update({f"tab_{k}": v for k, v in tables.items()})
     np.savez_compressed(path, **fx)
 
@@ -658,7 +852,7 @@ def main(argv=None):
         if a.golden.exists() and not a.fresh_bulbs:
             with np.load(a.golden, allow_pickle=False) as z:
                 bulbs = z["bulbs"]
-        golden(a.golden, spike=spike_wave, bulbs=bulbs)
+        golden(a.golden, spike=spike_wave, bulbs=bulbs, portal=portal_traces)
         src = "coordinates.h" if bulbs is None else "the existing fixture"
         print(f"wrote {a.golden} (bulbs from {src})")
     return 0

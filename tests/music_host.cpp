@@ -23,6 +23,19 @@
 //             gap_count=<n>]: before pushing hop gap_at (and every gap_every hops, gap_count times in all)
 //             discontinuity(lost, hop * 10 ms) is called and one extra row is written (state right after it,
 //             diff_sum 0); then every hop writes its row after the push (frame = DBN frames done).
+//             Columns 8..18 (confidence state): calm, stopped, ended, contrast, periodicity, stop_ref_db,
+//             history_len, score_pending, sure, unsure, has_beat (so 18 columns in all).
+//   conf      in: audio, whole hops only  out: one row of 20 per hop: t_end_hi, t_end_lo (int64 us as
+//             hi * 2^24 + lo, exact in float32), act, reported (the DBN reported a beat), hop_ms (mean square
+//             of the hop, high-passed, pre-gain), level_dbfs, gate_open, gate_opened_hi, gate_opened_lo,
+//             gate_closed_hi, gate_closed_lo (hi = -2^39, lo = 0 = INT64_MIN: no edge yet), emitted,
+//             downbeat, period_s (0 unless emitted), strength (the tracker's s after the hop), calm,
+//             stopped, ended, contrast, periodicity. Time of hop i ends at (i + 1) * 10 ms.
+//   confact   in: rows of 4 floats (act, reported, hop_ms, gap) -> BeatConfidence alone, no audio (gap: 0 none,
+//             > 0 a short gap of that many frames before the hop, < 0 a full reset); out: one row of 12 per
+//             hop: calm, stopped, ended, contrast, periodicity, strength, stop_ref_db, history_len,
+//             score_pending, sure, unsure, has_beat.
+//   All modes also accept stop=0|1 (TrackerConfig::stop_gate, default 1).
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -45,6 +58,11 @@ static std::vector<float> read_f32(const char* path) {
 }
 
 static int64_t t64(float hi, float lo) { return (int64_t)hi * 16777216 + (int64_t)lo; }
+
+static void put_t(std::vector<float>& out, int64_t t) {  // t = hi * 2^24 + lo, hi arithmetic shift
+  out.push_back((float)(t >> 24));
+  out.push_back((float)(t & 0xFFFFFF));
+}
 
 static void write_f32(const char* path, const std::vector<float>& v) {
   FILE* f = fopen(path, "wb");
@@ -69,6 +87,7 @@ int main(int argc, char** argv) {
     else if (n == 4 && !strncmp(argv[i], "gain", n)) cfg.fixed_gain_db = (float)atof(v);
     else if (n == 2 && !strncmp(argv[i], "dc", n)) cfg.dc_filter = atof(v) != 0;
     else if (n == 7 && !strncmp(argv[i], "silence", n)) cfg.silence_dbfs = (float)atof(v);
+    else if (n == 4 && !strncmp(argv[i], "stop", n)) cfg.stop_gate = atof(v) != 0;
     else if (n == 6 && !strncmp(argv[i], "gap_at", n)) gap_at = atol(v);
     else if (n == 4 && !strncmp(argv[i], "lost", n)) lost = atol(v);
     else if (n == 9 && !strncmp(argv[i], "gap_every", n)) gap_every = atol(v);
@@ -149,6 +168,46 @@ int main(int argc, char** argv) {
       ramp.update(t64(in[i], in[i + 1]), in[i + 2] != 0, last);
       out.push_back(ramp.idle);
     }
+  } else if (!strcmp(mode, "conf")) {
+    static music::BeatTracker trk(cfg);
+    const size_t t = in.size() / music::kHop;
+    for (size_t i = 0; i < t; i++) {
+      music::BeatEvent ev;
+      const int64_t te = (int64_t)(i + 1) * 10000;
+      const bool e = trk.push_hop(&in[i * music::kHop], te, &ev);
+      put_t(out, te);
+      out.push_back(trk.activation());
+      out.push_back(trk.reported() ? 1.f : 0.f);
+      out.push_back(trk.hop_ms());
+      out.push_back(trk.level_dbfs());
+      out.push_back(trk.gate_open() ? 1.f : 0.f);
+      put_t(out, trk.gate_opened_us());
+      put_t(out, trk.gate_closed_us());
+      out.push_back(e ? 1.f : 0.f);
+      out.push_back(e && ev.downbeat ? 1.f : 0.f);
+      out.push_back(e ? ev.period_s : 0.f);
+      out.push_back(trk.strength());
+      out.push_back(trk.calm() ? 1.f : 0.f);
+      out.push_back(trk.stopped() ? 1.f : 0.f);
+      out.push_back(trk.ended() ? 1.f : 0.f);
+      out.push_back(trk.contrast());
+      out.push_back(trk.periodicity());
+    }
+  } else if (!strcmp(mode, "confact")) {
+    static music::BeatConfidence bc(cfg.stop_gate);
+    uint32_t f = 0;
+    for (size_t i = 0; i + 4 <= in.size(); i += 4) {
+      if (in[i + 3] > 0) { f += (uint32_t)in[i + 3]; bc.on_short_gap(); }
+      else if (in[i + 3] < 0) { f = 0; bc.full_reset(); }
+      bc.stop_step(f, in[i + 2]);
+      bc.update(f, in[i], in[i + 1] != 0);
+      f++;
+      const float row[12] = {bc.calm() ? 1.f : 0.f, bc.stopped() ? 1.f : 0.f, bc.ended() ? 1.f : 0.f,
+                             bc.contrast(), bc.periodicity(), bc.strength(), bc.stop_ref_db(),
+                             (float)bc.history_len(), bc.score_pending() ? 1.f : 0.f, (float)bc.sure_beats(),
+                             (float)bc.unsure_beats(), bc.has_beat() ? 1.f : 0.f};
+      out.insert(out.end(), row, row + 12);
+    }
   } else if (!strcmp(mode, "gap")) {
     static music::BeatTracker trk(cfg);
     const size_t t = in.size() / music::kHop;
@@ -160,6 +219,17 @@ int main(int argc, char** argv) {
       out.push_back(diff_sum);
       out.push_back((float)trk.stats().count);
       out.push_back((float)trk.stats().full_resets);
+      out.push_back(trk.calm() ? 1.f : 0.f);
+      out.push_back(trk.stopped() ? 1.f : 0.f);
+      out.push_back(trk.ended() ? 1.f : 0.f);
+      out.push_back(trk.contrast());
+      out.push_back(trk.periodicity());
+      out.push_back(trk.confidence().stop_ref_db());
+      out.push_back((float)trk.confidence().history_len());
+      out.push_back(trk.confidence().score_pending() ? 1.f : 0.f);
+      out.push_back((float)trk.confidence().sure_beats());
+      out.push_back((float)trk.confidence().unsure_beats());
+      out.push_back(trk.confidence().has_beat() ? 1.f : 0.f);
     };
     for (size_t i = 0; i < t; i++) {
       if (gap_at >= 0 && (long)i >= gap_at && ((long)i - gap_at) % gap_every == 0 &&

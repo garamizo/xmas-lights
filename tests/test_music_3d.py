@@ -132,7 +132,7 @@ def test_regenerates_byte_for_byte(tmp_path, fix):
     assert h.read_bytes() == HEADER.read_bytes()
     g = tmp_path / "golden.npz"
     spike = _spike_hook()
-    music.golden(g, spike=spike, bulbs=fix["bulbs"])  # the frozen bulbs, never today's coordinates.h
+    music.golden(g, spike=spike, bulbs=fix["bulbs"], portal=music.portal_traces)  # the frozen bulbs, never today's coordinates.h
     with np.load(g, allow_pickle=False) as z:
         new = {k: z[k] for k in z.files}
     keys = set(fix) if spike else {k for k in fix if not k.startswith("spike_")}
@@ -243,7 +243,7 @@ def test_dbn_survives_saturation(host, fix):
 
 # --- Task 5: downbeat vote and the end-to-end tracker -------------------------------------------------
 
-CONFORMANCE = dict(agc=0, gain=0, dc=0, silence=-999)
+CONFORMANCE = dict(agc=0, gain=0, dc=0, silence=-999, stop=0)
 
 
 def _track(host, fix):
@@ -389,7 +389,13 @@ def test_dc_filter_removes_offset(host):
 
 
 def _gap(host, x, **kw):
-    return music.run_host(host, "gap", _whole_hops(x), cols=7, **kw)
+    return music.run_host(host, "gap", _whole_hops(x), cols=18, **kw)[:, :7]
+
+
+def _gap_conf(host, x, **kw):
+    """All 18 gap columns: the 7 above, then calm, stopped, ended, contrast, periodicity, stop_ref_db,
+    history_len, score_pending, sure, unsure, has_beat."""
+    return music.run_host(host, "gap", _whole_hops(x), cols=18, **kw)
 
 
 GAP_AUDIO = lambda: _kick_tone(12, -20)  # noqa: E731
@@ -565,3 +571,237 @@ def test_band_uses_event_period(host, fix):
     top = s[far & (z > 0.67) & (z < 0.73)].mean()
     mid = s[far & (z > 0.45) & (z < 0.6)].mean()
     assert top - mid > 0.05, (top, mid)
+
+
+# --- Task 11: beat confidence and the stop gate -----------------------------------------------------------
+
+PORTAL_INPUTS = ("cut", "break")
+PORTAL_COLS = ("act", "reported", "ms", "calm", "stopped", "ended", "emitted", "contrast", "periodicity",
+               "strength")
+
+
+def test_fixture_has_portal_trace(fix):
+    n = {"cut": 1900, "break": 1200}
+    for name in PORTAL_INPUTS:
+        for c in PORTAL_COLS:
+            assert fix[f"portal_{name}_{c}"].shape == (n[name],), (name, c)
+    assert fix["portal_cut_stopped"].any() and fix["portal_break_stopped"].any()
+    assert fix["portal_cut_emitted"].any() and not fix["portal_cut_calm"].all()
+
+
+def test_twin_matches_portal(fix):
+    """Spec test 11, portal pinning: the twin fed the portal's inputs reproduces its flags and values."""
+    for name in PORTAL_INPUTS:
+        p = {c: fix[f"portal_{name}_{c}"] for c in PORTAL_COLS}
+        t = music.twin_conf(p["act"], p["reported"], p["ms"])
+        for c in ("calm", "stopped", "ended", "emitted"):
+            assert np.array_equal(t[c], p[c]), (name, c, np.flatnonzero(t[c] != p[c])[:5])
+        for c in ("contrast", "periodicity", "strength"):
+            assert np.abs(t[c] - p[c]).max() < 1e-6, (name, c)
+
+
+@pytest.fixture(scope="module")
+def clip(fix):
+    return music.synth_clip(int(fix["seed"]))
+
+
+@pytest.fixture(scope="module")
+def conf_runs(host, clip):
+    """C++ `conf` traces (TrackerConfig defaults) on the golden clip and the stop-gate inputs."""
+    sr = music.SR
+    ins = music.stop_inputs(clip)
+    b300 = clip.copy()
+    b300[5 * sr:int(5.3 * sr)] = music.noise_clip(0.3, -70)
+    return {
+        "clip": music.run_conf(host, clip),
+        "cut": music.run_conf(host, ins["cut"]),
+        "break": music.run_conf(host, ins["break"]),
+        "break300": music.run_conf(host, b300),
+        "cut8": music.run_conf(host, np.concatenate([clip[:8 * sr], music.noise_clip(6, -50)])),
+        "c45": music.run_conf(host, np.concatenate([clip, music.noise_clip(14, -45)])),
+    }
+
+
+@needs_cxx
+def test_confidence_matches_twin(conf_runs):
+    for name, d in conf_runs.items():
+        t = music.twin_conf(d["act"], d["reported"], d["hop_ms"])
+        for c in ("calm", "stopped", "ended", "emitted"):
+            assert np.array_equal(t[c], d[c].astype(bool)), (name, c, np.flatnonzero(t[c] != d[c])[:5])
+        for c in ("contrast", "periodicity", "strength"):
+            assert np.abs(t[c] - d[c]).max() < 1e-4, (name, c)
+    c = conf_runs["clip"]
+    assert c["reported"].sum() > 15 and not c["calm"].all() and c["emitted"].any()
+    assert conf_runs["cut"]["stopped"].any() and conf_runs["break"]["stopped"].any()
+
+
+@needs_cxx
+def test_conf_columns_and_edges(conf_runs):
+    d = conf_runs["clip"]
+    assert np.array_equal(d["t_us"], (np.arange(len(d["act"])) + 1) * 10000)
+    # the silence gate opens on the first hop with level >= -60 and closes in the clip's -70 dBFS tail
+    g = d["gate_open"].astype(bool)
+    first = int(np.argmax(g))
+    assert d["opened_us"][first] == d["t_us"][first] and d["opened_us"][first - 1 if first else 0] in (
+        music.join_us(-(2 ** 39), 0), d["t_us"][first])
+    assert d["closed_us"][0] == -(2 ** 63)
+    last_open = int(np.flatnonzero(g)[-1])
+    assert d["closed_us"][-1] == d["t_us"][last_open + 1] and not g[-1]
+    # event period and strength at emit
+    e = d["emitted"].astype(bool)
+    assert np.all(d["period_s"][~e] == 0) and np.all(d["period_s"][e] > 0)
+
+
+@needs_cxx
+def test_stop_gate_cut(conf_runs):
+    d = conf_runs["cut8"]
+    cut = 800
+    st = np.flatnonzero(d["stopped"])
+    assert len(st) and not d["stopped"][:cut].any() and not d["calm"][cut - 1]
+    assert st[0] < cut + 110, st[0] - cut
+    assert not d["emitted"][st[0]:].any()
+
+
+@needs_cxx
+def test_stop_gate_break(conf_runs):
+    b3 = conf_runs["break300"]
+    assert not b3["stopped"][:1000].any(), "a 300 ms break must not stop"
+    d = conf_runs["break"]
+    start, back = 500, 650
+    assert d["stopped"][start:back].any() and not d["stopped"][:start + 100].any()
+    rel = back + int(np.argmin(d["stopped"][back:]))
+    assert d["stopped"][rel - 1] and not d["stopped"][rel]
+    assert rel - back <= 25, rel - back
+    assert d["calm"][rel] == d["calm"][start - 1] and not d["calm"][start - 1]
+
+
+@needs_cxx
+def test_stop_end_sets_calm(conf_runs):
+    d = conf_runs["cut8"]
+    s = int(np.argmax(d["stopped"]))
+    assert not d["calm"][s - 1]
+    assert d["ended"][s + 210] and d["calm"][s + 210] and not d["ended"][s + 199]
+    # Review Focus 6: the clip, then -45 dBFS noise: released within 10 s of the stop, calm stays
+    c = conf_runs["c45"]
+    s = int(np.argmax(c["stopped"]))
+    rel = s + int(np.argmin(c["stopped"][s:]))
+    assert c["stopped"][rel - 1] and not c["stopped"][rel] and rel - s <= 1000, rel - s
+    assert c["calm"][s + 201:].all()
+
+
+def _pulses(n, every=50, last=None):
+    act = np.full(n, 0.05)
+    rep = np.zeros(n, bool)
+    for f in range(50, (n if last is None else last + 1), every):
+        act[f:f + 2] = 0.9
+        rep[f] = True
+    return act, rep
+
+
+@needs_cxx
+@pytest.mark.parametrize("stop", [0, 1])
+def test_no_beat_4s_calm(host, stop):
+    act, rep = _pulses(1300, last=600)
+    ms = np.full(len(act), 1e-2)
+    rows = music.run_host(host, "confact", np.stack([act, rep, ms, np.zeros_like(act)], 1), cols=12, stop=stop)
+    t = music.twin_conf(act, rep, ms, stop_gate=bool(stop))
+    assert np.array_equal(rows[:, 0].astype(bool), t["calm"])
+    calm = rows[:, 0].astype(bool)
+    assert not calm[600 + 399 - 1] and calm[600 + 401] and not calm[600 + 400]
+    assert not calm[600], "the beats were confident, so calm was off"
+
+
+@needs_cxx
+@pytest.mark.parametrize("gap_frames", [250, 700])
+def test_long_beat_gap(host, gap_frames):
+    """Reported beats further apart than the DBN's 109-frame tempo limit: the median covers the whole
+    range up to the history's 600 frames, twin and C++ agree, nothing overflows."""
+    n = 3 * 700
+    act = np.tile(np.r_[np.full(200, 0.05), np.full(150, 0.9)], n // 350 + 1)[:n]
+    rep = np.zeros(n, bool)
+    rep[70::gap_frames] = True
+    ms = np.full(n, 1e-2)
+    rows = music.run_host(host, "confact", np.stack([act, rep, ms, np.zeros(n)], 1), cols=12)
+    t = music.twin_conf(act, rep, ms)
+    assert np.isfinite(rows).all()
+    for k, c in enumerate(("calm", "stopped", "ended")):
+        assert np.array_equal(rows[:, k].astype(bool), t[c]), c
+    for k, c in ((3, "contrast"), (4, "periodicity"), (5, "strength")):
+        assert np.abs(rows[:, k] - t[c]).max() < 1e-4, c
+    if gap_frames == 250:  # first scored beat at 320: median of 243 frames, 126 low + 117 high -> 0.05
+        assert rows[323, 3] == pytest.approx(0.25 * (0.9 - 0.05), abs=1e-4)
+        assert rows[322, 3] == 0
+
+
+def test_strength_formula():
+    s = music.Confidence.strength_of
+    assert s(0.15, 0.0) == 0 and s(0.0, 0.10) == 0 and s(0.55, 0) == 1 and s(0, 0.60) == 1
+    assert s(0.35, 0.0) == pytest.approx(0.5) and s(0.0, 0.35) == pytest.approx(0.5)
+    assert s(0.35, 0.60) == 1 and s(0.55, 0.35) == 1  # the max of the two
+    assert s(0.25, 0.20) == pytest.approx(max(0.25, 0.2))
+    assert s(5, 5) == 1 and s(-1, -1) == 0  # clipped
+
+
+@needs_cxx
+def test_conf_gaps(host, conf_runs, clip):
+    d = conf_runs["clip"]
+    b = int(np.flatnonzero(d["reported"][400:])[0]) + 400  # a beat well inside the music
+    # short gap 2 frames after the beat: it would have been scored at hop b + 3
+    base = _gap_conf(host, clip)
+    r = _gap_conf(host, clip, gap_at=b + 3, lost=441)
+    before, after = r[b + 2], r[b + 3]  # hop b + 2's row, then the row written right after the gap
+    assert before[14] == 1 and before[13] > 100  # pending, history full
+    assert after[14] == 0 and after[13] == 0 and after[17] == 1
+    for k in (7, 8, 9, 10, 11, 15, 16):  # calm, stopped, ended, C, R, sure, unsure kept
+        assert after[k] == before[k], k
+    assert after[12] == before[12] or abs(after[12] - before[12]) < 1e-6  # ref kept
+    assert base[b + 3, 10] != base[b + 2, 10], "without the gap the beat is scored at b + 3"
+    assert r[b + 4, 10] == before[10] and r[b + 4, 13] == 1, "no score spans the gap"
+    # full reset while stopped
+    x = np.concatenate([clip[:8 * 44100], music.noise_clip(6, -50)])
+    r = _gap_conf(host, x, gap_at=1000, lost=88200)
+    before, after = r[999], r[1000]
+    assert before[8] == 1 and before[9] == 0 and before[7] == 0 and before[10] > 0.3
+    assert after[8] == 0 and after[9] == 0 and after[12] == -120 and after[7] == 1
+    assert after[15] == after[16] == after[17] == after[13] == after[14] == 0
+    assert after[10] == before[10] and after[11] == before[11]  # C and R kept
+    assert after[0] == 0  # the frame counter returned to 0
+
+
+@needs_cxx
+def test_confact_gaps_match_twin(host):
+    """BeatConfidence fed the same sequence with short gaps and a full reset while stopped as the twin."""
+    n = 1500
+    act, rep = _pulses(n)
+    ms = np.full(n, 1e-2)
+    ms[700:] = 1e-8 * 1.0  # a 60 dB drop at 700: stopped from ~801
+    gap = np.zeros(n)
+    gap[352] = 2   # 2 frames after the beat at frame 350... (pulses every 50)
+    gap[1000] = -1  # full reset while stopped
+    gap[1200] = 7
+    rows = music.run_host(host, "confact", np.stack([act, rep, ms, gap], 1), cols=12)
+    t = music.Confidence()
+    exp = []
+    for i in range(n):
+        if gap[i] > 0:
+            t.on_gap(True, int(gap[i]))
+        elif gap[i] < 0:
+            t.on_gap(False)
+        o = t.step(act[i], rep[i], ms[i])
+        exp.append((o["calm"], o["stopped"], o["ended"], o["contrast"], o["periodicity"], o["strength"],
+                    t.ref, len(t.hist), t.pending is not None, t.sure, t.unsure, t.last_beat is not None))
+    exp = np.array(exp, float)
+    assert rows[:1000, 1].any() and rows[999, 1] == 1 and rows[1000, 1] == 0
+    assert np.abs(rows - exp).max() < 1e-4, np.abs(rows - exp).max(axis=0)
+
+
+@needs_cxx
+def test_conf_digital_silence(host, clip):
+    x = np.concatenate([np.zeros(3 * 44100, np.float32), clip])
+    d = music.run_conf(host, x)
+    assert all(np.isfinite(v).all() for v in d.values())
+    r = _gap_conf(host, x)
+    ref = r[:, 12]
+    assert np.isfinite(r).all()
+    assert not (r[:, 8].astype(bool) & ~r[:, 9].astype(bool) & (ref <= -60)).any()
+    assert not r[:300, 8].any() and not d["emitted"][:300].any()

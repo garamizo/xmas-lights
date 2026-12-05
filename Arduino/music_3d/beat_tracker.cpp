@@ -4,6 +4,8 @@
 #include <math.h>
 #include <string.h>
 
+#include <algorithm>
+
 #include "model_data.h"  // static const tables: include from this one .cpp only
 
 namespace music {
@@ -299,6 +301,7 @@ void BeatTracker::full_reset() {
   have_beat_ = false;
   last_beat_frame_ = 0;
   act_ = 0;
+  conf_.full_reset();
   gap_n_ = 0;
   gap_pos_ = 0;
   stats_.full_resets++;
@@ -318,6 +321,128 @@ void BeatTracker::discontinuity(uint32_t lost, int64_t t_us) {
   fe_.reset_diff();
   dbn_.skip_frames((lost + kHop / 2) / kHop);
   vote_.on_gap();
+  // No score may span the missing frames; the stop gate's 100 ms window restarts. C, R, s, calm, the
+  // counts, ref, stopped and the stop's start frame stay (the frame counter advanced).
+  conf_.on_short_gap();
+}
+
+void BeatConfidence::full_reset() {
+  // Spec "Gaps and resets": history and the waiting beat go, the last beat is forgotten, the stop gate
+  // restarts, calm with both counts 0; C, R and s are kept.
+  clear_history();
+  have_beat_ = false;
+  stopped_ = ended_ = false;
+  below_ = 0;
+  ref_ = -120.0;
+  calm_ = true;
+  sure_ = unsure_ = 0;
+}
+
+void BeatConfidence::on_short_gap() {
+  // No score may span the missing frames; the stop gate's 100 ms window restarts. C, R, s, calm, the
+  // counts, ref, stopped and the stop's start frame stay (the frame counter advanced).
+  clear_history();
+  fast_n_ = 0;
+  below_ = 0;
+}
+
+void BeatConfidence::update(uint32_t f, float act, bool reported) {
+  hist_[hist_head_] = act;
+  hist_head_ = (hist_head_ + 1) % kHist;
+  if (hist_n_ < kHist) hist_n_++;
+  if (reported) {
+    if (have_beat_) {  // scored 3 frames from now, against the previous reported beat
+      pending_ = true;
+      score_f_ = f;
+      score_f0_ = last_beat_;
+    }
+    last_beat_ = f;
+    have_beat_ = true;
+  }
+  if (pending_ && f >= score_f_ + 3) {
+    if (!stopped_ || ended_) score_beat(f, score_f_, score_f0_);  // a break must not lower the confidence
+    pending_ = false;
+  }
+  if (have_beat_ && f - last_beat_ > 400) {  // no beat for more than 4 s
+    calm_ = true;
+    sure_ = 0;
+  }
+}
+
+void BeatConfidence::stop_step(uint32_t f, float hop_ms) {
+  fast_ms_[fast_pos_] = hop_ms;
+  fast_pos_ = (fast_pos_ + 1) % kFastHops;
+  if (fast_n_ < kFastHops) fast_n_++;
+  if (!stop_gate_) return;
+  // 100 ms energy: the mean of the last fast_n_ (at most 10) hop mean squares
+  const int n = fast_n_;
+  double sum = 0;
+  for (int i = 0; i < n; i++) sum += fast_ms_[(fast_pos_ - 1 - i + 2 * kFastHops) % kFastHops];
+  const double mean = sum / n;
+  const double fast = 10.0 * log10(mean > 1e-12 ? mean : 1e-12);
+  const bool ended_pre = stopped_ && f - stop_frame_ > 200;
+  if (!stopped_ || ended_pre) {  // frozen during a stop until it has lasted 2 s
+    const double decayed = ref_ - 3.0 * kHop / 44100.0;
+    ref_ = fast > decayed ? fast : decayed;
+  }
+  below_ = fast < ref_ - 18.0 ? below_ + 1 : 0;
+  if (!stopped_ && below_ > 100 && ref_ > -60.0) {
+    stopped_ = true;
+    stop_frame_ = f;
+  } else if (stopped_ && fast > ref_ - 6.0) {
+    stopped_ = false;  // the music is back: the show returns without waiting for confidence
+  }
+  ended_ = stopped_ && f - stop_frame_ > 200;
+  if (ended_) {
+    calm_ = true;
+    sure_ = 0;
+  }
+}
+
+// Beat confidence of the beat at frame f (previous reported beat f0), scored when frame c = f + 3 is the
+// newest. All sums in double; the history is bounded by kHist frames.
+void BeatConfidence::score_beat(uint32_t c, uint32_t f, uint32_t f0) {
+  if (hist_n_ < 20) return;
+  const int64_t oldest = (int64_t)c - hist_n_ + 1;
+  auto A = [&](int64_t g) { return hist_at((int32_t)((int64_t)c - g)); };
+  int64_t lo = std::max<int64_t>((int64_t)f - 3, oldest), hi = std::min<int64_t>((int64_t)f + 3, c);
+  double pk = A(lo);
+  for (int64_t g = lo + 1; g <= hi; g++) pk = std::max<double>(pk, A(g));
+  int n = 0;
+  for (int64_t g = std::max<int64_t>((int64_t)f0 + 4, oldest); g <= (int64_t)f - 4; g++) scratch_[n++] = A(g);
+  double mid = pk;
+  if (n > 0) {
+    float* mid_it = scratch_ + n / 2;
+    std::nth_element(scratch_, mid_it, scratch_ + n);
+    mid = *mid_it;
+    if (n % 2 == 0) mid = (mid + *std::max_element(scratch_, mid_it)) / 2.0;
+  }
+  const int lag = (int)(f - f0);
+  const int w = hist_n_ < 500 ? hist_n_ : 500;
+  double r = 0;
+  if (lag > 10 && w > lag + 50) {
+    auto X = [&](int i) { return (double)A((int64_t)c - w + 1 + i); };
+    double m = 0;
+    for (int i = 0; i < w; i++) m += X(i);
+    m /= w;
+    double num = 0, s1 = 0, s2 = 0;
+    for (int i = lag; i < w; i++) {
+      const double a = X(i) - m, b = X(i - lag) - m;
+      num += a * b;
+      s1 += a * a;
+      s2 += b * b;
+    }
+    r = num / (sqrt(s1 * s2) + 1e-9);
+  }
+  contrast_ = (float)(0.75 * contrast_ + 0.25 * (pk - mid));
+  periodicity_ = (float)(0.75 * periodicity_ + 0.25 * r);
+  const double sc = (contrast_ - 0.15) / 0.40, sr = (periodicity_ - 0.10) / 0.50;
+  strength_ = (float)std::min(1.0, std::max(0.0, std::max(sc, sr)));
+  const bool low = contrast_ < 0.30f && periodicity_ < 0.35f;
+  sure_ = low ? 0 : sure_ + 1;
+  unsure_ = low ? unsure_ + 1 : 0;
+  if (unsure_ >= 8) calm_ = true;       // slow to lose confidence
+  else if (sure_ >= 2) calm_ = false;   // quick to regain it
 }
 
 bool BeatTracker::push_hop(const float* x441, int64_t t_end_us, BeatEvent* out) {
@@ -334,14 +459,19 @@ bool BeatTracker::push_hop(const float* x441, int64_t t_end_us, BeatEvent* out) 
     hp[i] = v;
     ss += (double)v * v;
   }
-  hop_ms_[level_pos_] = (float)(ss / kHop);
+  reported_ = false;
+  hop_ms_last_ = hop_ms_[level_pos_] = (float)(ss / kHop);
   level_pos_ = (level_pos_ + 1) % kLevelHops;
   if (level_n_ < kLevelHops) level_n_++;
   double ms = 0;
   for (int i = 0; i < level_n_; i++) ms += hop_ms_[i];
   ms /= level_n_;
   level_db_ = ms > 1e-12 ? (float)fmax(-120.0, 10.0 * log10(ms)) : -120.0f;
-  gate_open_ = level_db_ >= cfg_.silence_dbfs;
+  const bool gate = level_db_ >= cfg_.silence_dbfs;
+  if (gate && !gate_open_) gate_opened_us_ = t_end_us;
+  else if (!gate && gate_open_) gate_closed_us_ = t_end_us;
+  gate_open_ = gate;
+  conf_.stop_step(dbn_.frame(), hop_ms_last_);
 
   if (cfg_.agc && gate_open_) {  // frozen while the gate is closed
     float want = -20.0f - level_db_;
@@ -355,20 +485,25 @@ bool BeatTracker::push_hop(const float* x441, int64_t t_end_us, BeatEvent* out) 
   act_ = net_.step(fe_.features());
   const uint32_t f = dbn_.frame();
   const bool beat = dbn_.step(act_);
-  bool down = false;
-  if (beat) down = vote_.on_beat(f);
+  bool emit = false;
+  if (beat) {
+    const bool down = vote_.on_beat(f);
+    const float period = have_beat_ ? (float)(f - last_beat_frame_) / 100.0f : 0.5f;
+    last_beat_frame_ = f;
+    have_beat_ = true;
+    reported_ = true;
+    emit = gate_open_ && !conf_.stopped();  // the vote above already counted this beat
+    if (emit) {
+      out->t_us = t_end_us;
+      out->frame = f;
+      out->downbeat = down;
+      out->strength = conf_.strength();
+      out->period_s = period;
+    }
+  }
   vote_.on_frame(fe_.features(), fe_.mag());
-  if (!beat) return false;
-  const float period = have_beat_ ? (float)(f - last_beat_frame_) / 100.0f : 0.5f;
-  last_beat_frame_ = f;
-  have_beat_ = true;
-  if (!gate_open_) return false;  // the vote above already counted this beat
-  out->t_us = t_end_us;
-  out->frame = f;
-  out->downbeat = down;
-  out->strength = 1.0f;
-  out->period_s = period;
-  return true;
+  conf_.update(f, act_, beat);
+  return emit;
 }
 
 }  // namespace music

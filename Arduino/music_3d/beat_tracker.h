@@ -3,6 +3,8 @@
 #pragma once
 #include <stdint.h>
 
+#include <limits>
+
 #include "fft.h"
 
 namespace music {
@@ -123,6 +125,7 @@ struct TrackerConfig {
   float fixed_gain_db = 0;  // the gain when agc is off
   bool dc_filter = true;
   float silence_dbfs = -60;
+  bool stop_gate = true;    // the sudden-stop gate (spec "Stop gate"); off in conformance tests 1-5
 };
 
 struct DiscontinuityStats {
@@ -134,8 +137,61 @@ struct BeatEvent {
   int64_t t_us;      // end time of the hop that carried the beat
   uint32_t frame;    // DBN frame index
   bool downbeat;
-  float strength;    // 1 for now
+  float strength;    // the beat strength s (0..1) current when the event is emitted
   float period_s;    // this reported beat minus the previous one (0.5 before the second beat)
+};
+
+// Beat confidence and the sudden-stop gate (spec "Beat confidence, stop gate and calm show"), the C++ twin
+// of music.Confidence. Per hop, in the spec's order: stop_step() (hop energy -> stop gate), then after the
+// DBN step update() (history, scoring, the 4 s rule). Fed activations and beats, it needs no audio, so
+// host tests can drive it directly. Frames are the DBN's frame counter.
+class BeatConfidence {
+ public:
+  explicit BeatConfidence(bool stop_gate = true) : stop_gate_(stop_gate) {}
+  void stop_step(uint32_t f, float hop_ms);          // steps 1-5 of the stop gate for frame f
+  void update(uint32_t f, float act, bool reported); // activation history, scoring, 4 s rule
+  void on_short_gap();   // history, waiting beat and the 100 ms window cleared; the rest kept
+  void full_reset();     // the spec's full reset
+  bool calm() const { return calm_; }
+  bool stopped() const { return stopped_; }
+  bool ended() const { return ended_; }
+  float contrast() const { return contrast_; }
+  float periodicity() const { return periodicity_; }
+  float strength() const { return strength_; }
+  float stop_ref_db() const { return (float)ref_; }
+  int history_len() const { return hist_n_; }
+  bool score_pending() const { return pending_; }
+  int sure_beats() const { return sure_; }
+  int unsure_beats() const { return unsure_; }
+  bool has_beat() const { return have_beat_; }
+
+ private:
+  static constexpr int kFastHops = 10;
+  static constexpr int kHist = 600;  // 6 s of activations (2.4 kB)
+  bool stop_gate_;
+  // Stop gate. ref_ and the 100 ms energy are double: the thresholds are compared with the Python twin.
+  float fast_ms_[kFastHops] = {0};
+  int fast_pos_ = 0, fast_n_ = 0;
+  double ref_ = -120.0;
+  int below_ = 0;
+  bool stopped_ = false, ended_ = false;
+  uint32_t stop_frame_ = 0;
+  // Confidence. hist_: the last 600 activations (newest at hist_head_ - 1); scratch_: the median's copy
+  // (2.4 kB). Reported beats can be further apart than the DBN's tempo limit, so the median range is
+  // bounded by the history alone.
+  float hist_[kHist] = {0};
+  float scratch_[kHist];
+  int hist_head_ = 0, hist_n_ = 0;
+  bool pending_ = false;  // a reported beat waits to be scored 3 frames later
+  uint32_t score_f_ = 0, score_f0_ = 0;
+  bool have_beat_ = false;
+  uint32_t last_beat_ = 0;
+  float contrast_ = 0, periodicity_ = 0, strength_ = 0;
+  int sure_ = 0, unsure_ = 0;
+  bool calm_ = true;
+  void clear_history() { hist_head_ = 0; hist_n_ = 0; pending_ = false; }
+  float hist_at(int32_t from_newest) const { return hist_[(hist_head_ - 1 - from_newest + 2 * kHist) % kHist]; }
+  void score_beat(uint32_t c, uint32_t f, uint32_t f0);
 };
 
 // Audio hops -> beat events: FrontEnd -> BeatNet -> BeatDBN -> DownbeatVote.
@@ -143,7 +199,7 @@ struct BeatEvent {
 // (never on a task stack).
 class BeatTracker {
  public:
-  explicit BeatTracker(const TrackerConfig& cfg) : cfg_(cfg) {}
+  explicit BeatTracker(const TrackerConfig& cfg) : cfg_(cfg), conf_(cfg.stop_gate) {}
   // One 441-sample hop ending at t_end_us. Returns true when *out holds an event.
   bool push_hop(const float* x441, int64_t t_end_us, BeatEvent* out);
   // Audio was lost before the next hop (t_us = capture time of the loss). lost <= 44100 samples: short
@@ -162,6 +218,22 @@ class BeatTracker {
   const BeatNet& net() const { return net_; }
   const BeatDBN& dbn() const { return dbn_; }
   const DownbeatVote& vote() const { return vote_; }
+
+  // Beat confidence, stop gate and gate edges (spec "Beat confidence, stop gate and calm show").
+  bool calm() const { return conf_.calm(); }        // low beat confidence: the calm show (starts true)
+  bool stopped() const { return conf_.stopped(); }  // the music suddenly stopped (no events while true)
+  bool ended() const { return conf_.ended(); }      // stopped for more than 2 s
+  float contrast() const { return conf_.contrast(); }
+  float periodicity() const { return conf_.periodicity(); }
+  float strength() const { return conf_.strength(); }
+  const BeatConfidence& confidence() const { return conf_; }
+  // Capture times (t_end_us of the hop) of the silence gate's last reopen and close; kNoEdge before the first.
+  static constexpr int64_t kNoEdge = std::numeric_limits<int64_t>::min();
+  int64_t gate_opened_us() const { return gate_opened_us_; }
+  int64_t gate_closed_us() const { return gate_closed_us_; }
+  // Observation (host tests, status): the last hop's state.
+  bool reported() const { return reported_; }   // the DBN reported a beat for the last hop (emitted or not)
+  float hop_ms() const { return hop_ms_last_; } // mean square of the last hop (high-passed, pre-gain)
 
  private:
   TrackerConfig cfg_;
@@ -184,6 +256,12 @@ class BeatTracker {
   DiscontinuityStats stats_;
   uint32_t last_beat_frame_ = 0;
   bool have_beat_ = false;
+
+  // Silence-gate edges and last-hop observations.
+  int64_t gate_opened_us_ = kNoEdge, gate_closed_us_ = kNoEdge;
+  float hop_ms_last_ = 0;
+  bool reported_ = false;
+  BeatConfidence conf_;
 };
 
 }  // namespace music
