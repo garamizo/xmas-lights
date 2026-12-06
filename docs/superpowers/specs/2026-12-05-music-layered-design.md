@@ -337,7 +337,7 @@ before the polish, and measures it.
   change from the playlist alone. If it fails, set `MIN_BURST_STRENGTH` from the logged beat strengths and
   repeat. Then music: explosions on the beats within a few seconds.
 - If the heap fails: `-DNO_ALEXA` build to confirm, then shrink `SINRIC_STACK`.
-- Song changes: a playlist of 5 songs from the phone's speaker, at least one pair crossfaded with no gap and at
+- Song changes: a playlist of 5 songs played from another device near the phone, at least one pair crossfaded with no gap and at
   different tempi (the serial lines give each change's reason). Pass: every boundary with a gap of 2 s or more switches the pattern, the crossfaded pair switches within
   10 s of the new song, and no more than one switch happens inside a song over the whole run.
 
