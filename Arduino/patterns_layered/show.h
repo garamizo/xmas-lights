@@ -101,12 +101,9 @@ static void draw_star(uint32_t now, CRGB *out) {
 
 // glow, then an overlay, then the star, with saturating adds. The one compositing path (firmware and host tests).
 static void compose_over(uint32_t now, const CRGB *overlay, CRGB *leds) {
-  static CRGB star[NUM_LEDS];
   fill_solid(leds, NUM_LEDS, GLOW);
   for (int i = 0; i < NUM_LEDS; i++) leds[i] += overlay[i];
-  fill_solid(star, NUM_LEDS, CRGB::Black);
-  draw_star(now, star);
-  for (int i = 0; i < NUM_LEDS; i++) leds[i] += star[i];
+  draw_star(now, leds);
 }
 
 static void compose(Show &show, uint32_t now, CRGB *leds) {
