@@ -41,7 +41,9 @@ WebSocket protocol, unchanged). Alexa (Sinric Pro) turns the tree on and off and
 ## Non-goals
 
 - `music_portal` and its files are not modified (tracked files byte-identical). It stays the known-good
-  fallback during board tests. `music_3d` and `patterns_layered` behave exactly as today.
+  fallback during board tests. `music_3d` and `patterns_layered` behave exactly as today: their shared
+  headers (`wave.h`, `geometry.h`, `show.h`, `patterns.h`, `alexa.h`) may change only where the output stays
+  the same, proven by host tests (see Heap levers and Explosions).
 - No downbeat band, no calm show, no breath: only the bursts. (The band is a horizontal sweep of the whole tree
   and would fight the patterns.)
 - Patterns do not follow tempo or loudness.
@@ -64,9 +66,14 @@ WebSocket protocol, unchanged). Alexa (Sinric Pro) turns the tree on and off and
   additions:
   - Sinric Pro: its task stack (16 KB today in `alexa.h`), the WebSockets client and ArduinoJson documents,
     plus TLS: an mbedTLS handshake takes roughly 40-50 KB at its peak, which this firmware cannot afford.
-  - The layered show's static buffers (DRAM `.bss` comes out of the same heap): per-bulb `float` tables in
-    Stripes, Windmill, Splash, Rays (4 x 1.8 KB) and `CRGB` buffers in `show.h` (4 x 1.35 KB), ~12.6 KB.
+  - The layered show's static buffers (DRAM `.bss` comes out of the same heap): `geo` in `geometry.h`
+    (seven 450-float tables, 12.6 KB), per-bulb `float` tables in Stripes, Windmill, Splash, Rays
+    (4 x 1.8 KB) and `CRGB` buffers in `show.h` (4 x 1.35 KB), ~25 KB.
   - Removed: the portal's `float rgb[450][3]` (5.4 KB); bursts are drawn straight into `CRGB`.
+  - Net: ~20 KB more `.bss`, plus the Sinric task stack and its client buffers. From 93.6 KB that is ~57 KB
+    free after server start with today's 16 KB Sinric stack, ~66 KB with 8 KB, before Sinric's own
+    allocations: at or near the old failure point. The heap is therefore a feasibility gate, measured first
+    (see Testing), and the savings under "Heap levers" are part of the design, not an afterthought.
 - Core 1 is shared: the tracker's back half (priority 3, ~5.1 ms per 10 ms hop) runs above the LED loop.
   The wave show drew at 46-48 fps while streaming; the layered patterns cost more per frame (two patterns
   plus a blend during crossfades, `sinf`/`fmodf`/noise per bulb), not yet measured next to the tracker.
@@ -123,8 +130,10 @@ void add_bursts(int64_t now_us, const int8_t (*pos)[3], int n, float gain, float
 ```
 
 `render()` is refactored to build its burst list and per-bulb term through the same private helper, so the two
-cannot drift. `render()`'s output stays bit-identical (the existing golden and conformance tests in
-`tests/test_music_3d.py` guard it). The burst colour is `0.6 * col + 0.4` with `col` the bar's hue at
+cannot drift. The helper returns each burst's gain separately and `render()` keeps accumulating per burst and
+per channel in today's order, so its arithmetic is unchanged; the requirement is equivalence within the
+existing tests' tolerance (`tests/test_music_3d.py`, RGB error < 1e-3), plus a new host test that compares the
+refactored `render()` with a frozen copy of today's on overlapping bursts, a band, clipping and partial mixes. The burst colour is `0.6 * col + 0.4` with `col` the bar's hue at
 saturation 0.9, as today.
 
 Integer variant: the firmware path needs `CRGB`, not 450 x 3 floats (heap). The helper is written per bulb
@@ -166,10 +175,15 @@ Backward-compatible additions only; `patterns_3d`, `patterns_1d`, `patterns_laye
 - A way to start Sinric Pro without touching WiFi or Serial (the portal sketch owns both), e.g.
   `alexa_begin_sinric(uint8_t max, uint32_t stack_bytes)`; `alexa_begin(max)` becomes WiFi/Serial setup plus
   that call with today's 16 KB stack.
-- A way for the sketch to own the brightness: the callbacks keep the state (power, level) and the sketch reads
-  it (e.g. `alexa_brightness()` -> 0..max). In the existing firmwares the callbacks still call
-  `FastLED.setBrightness` as today; in this firmware the loop's per-frame `setBrightness` makes that harmless
-  (at most one frame).
+- A state-only mode for this firmware: the callbacks (Sinric task, core 0) only store power and level, in one
+  atomic value, and never call FastLED; the draw loop alone sets the brightness, right before
+  `FastLED.show()`. A restored or commanded state can then never bypass the boot ramp, not even for one frame.
+  The existing firmwares keep callback-set brightness as today.
+- Start-up reports success: the Sinric start returns whether the task was created and keeps its handle (for
+  the stack high-water mark in the stats line). If it fails (late, after WiFi has started): a serial line,
+  Alexa stays off for this boot, the playlist, portal and WiFi run on, the tree stays at the ramp's brightness.
+  The boot log is unchanged by it. Host test or `-DFAKE_SINRIC_FAIL` build to exercise the path.
+- Alexa is required in the shipped default. `-DNO_ALEXA` is a diagnostic build only.
 - `SINRICPRO_NOSSL` is set in this firmware's `platformio.ini` only: Sinric Pro connects with a plain
   WebSocket on port 80. Messages stay HMAC-signed with `APP_SECRET` (a forged command is rejected); an observer
   on the path can see on/off and the level. The other firmwares keep TLS.
@@ -192,11 +206,29 @@ Starts from `music_portal.ino` and changes only what this design needs:
   Draw stats, the once-per-second serial line and `portal_set_draw_stats` as in `music_portal`; the serial line
   adds the Sinric connection state and the Sinric task's stack high-water mark.
 - Boot log: as `music_portal`, in its own NVS namespace (`"mlayered"`) so a board that switches firmwares
-  does not mix the two logs. The `BootStage` list is reused; Sinric connected is not a stage.
+  does not mix the two logs. The `BootStage` list is reused; Sinric connected is not a stage. As in
+  `music_portal`, the first session's start writes the log once (stage `kStreaming`): one flash write at the
+  start of the first stream per boot, accepted (the portal lives with it; the tracker loses at most a hop or
+  two there, which it already handles as a discontinuity). No other write once streaming has started.
 - `FRONT_DEG` as in `patterns_layered` (`#define` in the `.ino`, default 0, `-DFRONT_DEG=N`).
 - Flags: `LED_PIN`, `LED_BRIGHTNESS` (64), `BOOT_BRIGHTNESS` (8), `WIFI_TX_POWER` (8.5 dBm), `SILENCE_DBFS`,
-  `FRONT_DEG`, `SINRIC_STACK`, `POWER_LIMIT_MA`, and `-DNO_ALEXA` (builds without Sinric, to tell a heap or
-  supply problem from an Alexa one on the board).
+  `FRONT_DEG`, `SINRIC_STACK`, `POWER_LIMIT_MA`, `BURST_GAIN` (1.0: the wave show's bursts as they are; a
+  lever if they white out over bright patterns or vanish over them, judged on the tree), `-DNO_ALEXA` (builds
+  without Sinric, to tell a heap or supply problem from an Alexa one on the board), and `-DDRAW_PROFILE`
+  (timing build, like the portal's `TRACKER_PROFILE`: at boot, times each pattern's draw, the slowest
+  crossfade pair, three overlapping bursts and `compose`, prints them, then runs normally).
+
+### Heap levers (output-preserving, in this order)
+
+1. Sinric task stack at the measured need (`SINRIC_STACK`, start 8 KB without TLS).
+2. `geo.x`, `geo.y`, `geo.z` read from `cartesian` instead of float copies (exactly the same values: int8 to
+   float), -5.4 KB. Proven by a byte-identical playlist render before/after on the host.
+3. `show.h`'s separate star buffer dropped (`draw_star` adds straight into `leds` after the overlay: the star
+   buffer starts black, so adding it is the same saturating add), -1.35 KB. Same proof.
+4. The per-pattern per-bulb tables (Stripes, Windmill, Splash, Rays) shared between the two live slots, -3.6 KB.
+   Only if 1-3 are not enough: it touches pattern lifetimes.
+Lever 1 is applied from the start; 2 and 3 are cheap and host-provable and are applied from the start too; 4
+only if the board measurement asks for it.
 
 ### Repo wiring
 
@@ -223,13 +255,20 @@ Host (pytest, `tests/test_music_layered.py`, plus additions to `tests/test_music
   Arduino/music_portal` empty).
 - Full suite `.env/bin/pytest -q` green.
 
-Board (the owner, on the tree's supply, brightness 64, Android Chrome; the builder writes the checklist):
+Board (the owner, on the tree's supply, brightness 64, Android Chrome; the builder writes the checklist).
+The heap gate comes first: the plan reaches a flashable firmware with the portal, the playlist and Sinric
+before the polish, and measures it.
 
 - Boot: every allocation ok; dim boot, then the ramp; the playlist runs with no phone connected.
-- Heap: free heap and largest block after server start and after Sinric connects, recorded. A 10-minute
-  streaming session with Sinric connected: minimum free heap >= 20 KB, no WiFi stalls (the page's stats keep
+- Heap (feasibility gate): free heap and largest free block after server start and after Sinric connects,
+  recorded. A 10-minute streaming session during which Sinric reconnects at least once (the home router's
+  WiFi off for 30 s, then on) and Alexa commands arrive: minimum free heap >= 20 KB, largest block >= 12 KB, no WiFi stalls (the page's stats keep
   arriving), no resets in `/log`.
-- Draw: fps while streaming, including during crossfades, recorded; target >= 30 fps. Event age p95 recorded.
+- Draw: the `DRAW_PROFILE` numbers recorded; while streaming, fps >= 30 and p99 frame <= 50 ms over the
+  10-minute run, and >= 30 fps over the slowest crossfade pair with bursts on screen (the profile build gives
+  the pair; a `-DFORCE_PAIR=a,b` flag, or the profile's own run of it, forces it on the tree). Event age p95 no
+  more than 10 ms above `music_portal`'s on the same phone and room; hop-queue overruns and discontinuities
+  not above `music_portal`'s.
 - Alexa: on, off, a level, "brighten" while streaming; the boot ramp is not overridden by a restored state
   above `LED_BRIGHTNESS`.
 - Flicker: a session with the phone in a quiet room for 2 minutes: no explosions and no visible change from the
@@ -238,9 +277,9 @@ Board (the owner, on the tree's supply, brightness 64, Android Chrome; the build
 
 ## Risks
 
-- Heap: the estimate lands near the old failure point (93.6 KB - ~16 KB Sinric stack - Sinric buffers -
-  ~7 KB net `.bss` ~ 65-70 KB). Levers: Sinric stack size, `NO_ALEXA`, sharing the patterns' per-bulb tables
-  (only two patterns are live at a time), dropping `show.h`'s separate star buffer.
+- Heap: the estimate lands near the old failure point (see Constraints). Levers: see Heap levers. If all four
+  are not enough, the owner decides between the remaining trades (a shorter hop queue, i.e. less network
+  jitter tolerance; or Alexa off); the builder does not pick one.
 - Frame rate on core 1 next to the tracker's back half. Lever: cheaper patterns or a lower burst cost; the
   measurement decides.
 - Power: explosions add light on top of bright patterns (fireworks, fill/drain) at 64.
@@ -250,4 +289,5 @@ Board (the owner, on the tree's supply, brightness 64, Android Chrome; the build
 - How `add_bursts` and `render()` share the burst helper, and the exact `alexa.h` function names.
 - The pre-script mechanics for the page header.
 - The default `SINRIC_STACK` (measured).
+- How the draw loop reads Alexa's state (one atomic is the constraint) and how `FORCE_PAIR` is wired.
 - Splitting `layered_music.h` from the sketch as needed for the host test.
