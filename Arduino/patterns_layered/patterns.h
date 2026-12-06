@@ -1,7 +1,10 @@
 // Pattern list. No Arduino/ESP32 API: compiles on the host too. Randomness: FastLED random8/random16 in start()
 // only; particle patterns spawn from their own Rng (seeded in start()), so the playlist's other patterns and the
 // frame rate cannot change which numbers a spawn gets.
-// Time: patterns get ms since their own start (<= ~31.5 s); never multiply raw millis().
+// Time: patterns get ms since their own start: <= ~31.5 s in the playlist, minutes while music_layered holds a
+// pattern for a song (its cap: 4 min + the 1.5 s fade out). The arithmetic stays fine there: (float)ms is exact,
+// phases stay small enough for float, schedules use wrap-safe uint32 differences, colour cycles repeat.
+// Never multiply raw millis().
 #pragma once
 #include "show.h"
 
@@ -46,7 +49,7 @@ struct Stripes : Pattern {
     span = dmax > dmin ? dmax - dmin : 1.0f;
   }
   void draw(uint32_t ms, CRGB *out) override {
-    const float phase = (float)ms * LEN / period_ms;  // ms <= ~31.5 s: no overflow
+    const float phase = (float)ms * LEN / period_ms;  // ~2.4e4 at 4 min: float keeps ~0.002 of a 25-unit stripe
     for (int i = 0; i < NUM_LEDS; i++) {
       float a = fmodf(dist[i] + phase, stripe_len);
       if (a < 0) a += stripe_len;
@@ -127,7 +130,8 @@ struct Fireworks : Pattern {
 };
 
 // Four 2020-firmware patterns: B = sin(w t + k field), shown as max(B, 0) (the old (1 - clip(B)) * 255 was
-// an intentional change). w = pi rad/s as the original; t from ms since the run start (<= ~31.5 s: float is exact enough).
+// an intentional change). w = pi rad/s as the original; t from ms since the run start (minutes at most: ~760 rad
+// at 4 min, float is exact enough).
 static inline float wave(uint32_t ms, float field) { return sinf((float)ms * (float)M_PI / 1000.0f + field); }
 static inline uint8_t pos_val(float b, uint8_t val) { return b > 0 ? (uint8_t)(b * (float)val) : 0; }
 
@@ -215,7 +219,7 @@ struct CandyCane : Pattern {
     dir = random8(2) ? 1.0f : -1.0f;
   }
   void draw(uint32_t ms, CRGB *out) override {
-    const float shift = phase0 + dir * (float)ms * 0.001f * SPEED;   // ms <= ~31.5 s
+    const float shift = phase0 + dir * (float)ms * 0.001f * SPEED;   // ~72 at 4 min: float is exact enough
     for (int i = 0; i < NUM_LEDS; i++) {
       float p = geo.angle[i] * (PAIRS * 0.5f / (float)M_PI) + TWIST * geo.h[i] - shift;
       p -= floorf(p);
@@ -310,7 +314,8 @@ struct Snowfall : Pattern {
   }
 };
 
-// The tree fills with one colour from the bottom, then drains; a new random hue each cycle.
+// The tree fills with one colour from the bottom, then drains; a new hue each cycle. Four random hues per run,
+// walked back and forth (0 1 2 3 2 1 0 1 ...): neighbours always differ, however long the run.
 struct FillDrain : Pattern {
   static constexpr uint32_t HALF_MS = 5000;   // one rise or one drain
   static constexpr uint8_t CYCLES = 4, VAL = 110;
@@ -324,7 +329,8 @@ struct FillDrain : Pattern {
     const uint32_t cyc = ms / (2 * HALF_MS), t = ms % (2 * HALF_MS);
     const float up = t < HALF_MS ? (float)t / HALF_MS : (float)(2 * HALF_MS - t) / HALF_MS;
     const float level = up * 1.1f;   // overshoot so the top bulbs fully light
-    const uint8_t hu = hue[cyc < CYCLES ? cyc : CYCLES - 1];
+    const uint32_t k = cyc % (2 * CYCLES - 2);
+    const uint8_t hu = hue[k < CYCLES ? k : 2 * CYCLES - 2 - k];
     for (int i = 0; i < NUM_LEDS; i++) {
       float v = (level - geo.h[i]) * 8.0f;   // soft edge
       v = v < 0 ? 0 : (v > 1 ? 1 : v);

@@ -35,6 +35,38 @@ def test_pattern_overlay_lights_and_moves(exe, name):
     assert f.max() > 0 and (np.diff(f.astype(int), axis=0) != 0).any()
 
 
+LONG_S, LONG_FPS = 280, 5   # music_layered holds a pattern for a whole song (up to its 4-minute cap)
+
+
+@pytest.fixture(scope="module")
+def long_runs(exe):
+    return {n: render(exe, "overlay", pattern=n, seconds=LONG_S, fps=LONG_FPS)[0] for n in PATTERN_NAMES}
+
+
+@pytest.mark.parametrize("name", PATTERN_NAMES)
+def test_pattern_long_run_lights_and_moves(long_runs, name):
+    # alone for 280 s: the last 30 s still light and move, about as bright as the first 30 s (no freeze, no
+    # drift to dark or white from the run length)
+    f = long_runs[name].astype(int)
+    k = 30 * LONG_FPS
+    first, last = f[:k], f[-k:]
+    assert last.max() > 0 and (np.diff(last, axis=0) != 0).any()
+    ratio = last.mean() / first.mean()
+    assert 0.5 <= ratio <= 2.0
+
+
+def test_fill_colour_keeps_changing(long_runs):
+    # one colour per 10 s fill-and-drain cycle: every cycle's colour differs from the one before, past the
+    # palette's 4 entries too (it used to stay on the 4th from 40 s on)
+    f = long_runs["fill"].astype(float)
+    peaks = [f[(10 * c + 5) * LONG_FPS] for c in range(LONG_S // 10)]   # mid-cycle: the tree is full
+    cols = [p.mean(axis=0) for p in peaks]
+    assert all(c.max() > 20 for c in cols)
+    for a, b in zip(cols, cols[1:]):
+        assert np.abs(a - b).max() > 5
+    assert len({tuple(np.round(c).astype(int)) for c in cols[4:]}) >= 3
+
+
 CLOUDS_PALETTE_SEEDS = [1, 8, 20]   # one per Clouds palette (checked in test_clouds_seeds_cover_palettes)
 
 
