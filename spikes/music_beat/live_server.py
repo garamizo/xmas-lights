@@ -7,6 +7,9 @@ browser rates are resampled) -> numpy front end
 (madmom filterbank tables from model_data.h) -> madmom's int8 beat network, stepped frame by frame ->
 madmom's online DBN -> causal downbeat vote. The reply carries the beats found in that chunk (time since the
 session's first sample, downbeat flag, beat period) and the level/gain/gate; the page draws the wave show.
+Recordings: POST /record?sid=..&on=1 saves the session's audio as it arrives (16-bit WAV at the browser's rate) in
+RECORDINGS until on=0; GET /recordings lists them, GET /recordings/<name> serves one; the page plays one back
+through the same pipeline (a session fed from the file instead of the mic), for repeatable tests.
 The page's "layered" show instead draws music_layered's firmware: GET /frame runs its draw loop (live_frames, the
 sketch's own C++ on the PC: playlist at a speed, explosions, song changes) on this session's beats and status.
 
@@ -16,7 +19,7 @@ Browsers only open the mic on https (or localhost), so it serves TLS with a tail
 Needs madmom and soxr (the project's .env). `just live-portal up|down` does all of the above. Not the firmware; the
 firmware's C++ is tested against this `Session` (spec test 11, `music.portal_traces`).
 """
-import argparse, json, math, os, ssl, subprocess, sys, threading, time, traceback, uuid
+import argparse, json, math, os, ssl, subprocess, sys, threading, time, traceback, uuid, wave
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -139,6 +142,7 @@ class Session:
         self.seen = time.time()
         # music_layered's draw loop (live_frames), started by the first /frame; its clock is this session's audio
         # time (beats are dated on it), carried on by the wall clock between chunks
+        self.rec = None             # (wave writer, file name) while recording
         self.layered = None
         self.wall0 = time.monotonic()
         self.audio_wall = None      # wall time of the last chunk
@@ -180,7 +184,24 @@ class Session:
             raise RuntimeError(f"live_frames exited (code {code})")
         return rgb, info
 
+    def record(self, on):
+        """Start (on) or end the recording of this session's audio; returns the file name, or None."""
+        if on and self.rec is None:
+            os.makedirs(RECORDINGS, exist_ok=True)
+            name = time.strftime("%Y-%m-%d_%H-%M-%S") + ".wav"
+            w = wave.open(os.path.join(RECORDINGS, name), "wb")
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(int(round(self.rate)))
+            self.rec = (w, name)
+        elif not on and self.rec is not None:
+            self.rec[0].close()
+            self.rec = None
+            return None
+        return self.rec[1] if self.rec else None
+
     def close(self):
+        self.record(False)
         if self.layered is not None:
             self.layered.kill()
             self.layered.wait()
@@ -304,6 +325,8 @@ LOOK_AHEAD = 3                     # contrast window +-30 ms around the fired be
 SESSIONS = {}
 SLOCK = threading.Lock()
 LIVE_FRAMES = None  # built in main()
+RECORDINGS = os.path.join(os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share"), "xmas-lights",
+                          "recordings")  # outside the repo: shared by every checkout, kept when a worktree goes
 N_BULBS = len(music.coordinates())
 
 
@@ -360,6 +383,22 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/data":
             P = music.coordinates()
             self._send(200, dict(bulbs=P.astype(int).tolist(), xmas_hues=[0.0, 0.33, 0.12, 0.58]))
+        elif path == "/recordings":
+            names = sorted((n for n in os.listdir(RECORDINGS) if n.endswith(".wav")), reverse=True) \
+                if os.path.isdir(RECORDINGS) else []
+            out = []
+            for n in names:
+                try:
+                    with wave.open(os.path.join(RECORDINGS, n)) as w:
+                        out.append(dict(name=n, seconds=round(w.getnframes() / w.getframerate(), 1)))
+                except (wave.Error, EOFError):
+                    pass  # one being written (header not final) or broken
+            self._send(200, out)
+        elif path.startswith("/recordings/"):
+            name = path[len("/recordings/"):]
+            if name not in (os.listdir(RECORDINGS) if os.path.isdir(RECORDINGS) else []):  # never a path
+                return self._send(404, {"error": "no such recording"})
+            self._send(200, open(os.path.join(RECORDINGS, name), "rb").read(), "audio/wav")
         elif path == "/frame":
             from urllib.parse import parse_qs, urlparse
             q = {k: v[0] for k, v in parse_qs(urlparse(self.path).query).items()}
@@ -385,6 +424,14 @@ class Handler(BaseHTTPRequestHandler):
             print(f"[{sid[:6]}] new session, browser rate {q.get('rate')} Hz, agent {self.headers.get('User-Agent', '')[:60]}",
                   flush=True)
             return self._send(200, dict(sid=sid))
+        if self.path.startswith("/record"):
+            s = SESSIONS.get(q.get("sid", ""))
+            if s is None:
+                return self._send(410, {"error": "session expired"})
+            with s.lock:
+                name = s.record(q.get("on") == "1")
+            print(f"[{q.get('sid', '')[:6]}] recording {'to ' + name if name else 'ended'}", flush=True)
+            return self._send(200, dict(name=name))
         if self.path.startswith("/audio"):
             s = SESSIONS.get(q.get("sid", ""))
             if s is None:
@@ -399,6 +446,8 @@ class Handler(BaseHTTPRequestHandler):
                 s.acts = []
                 ev = s.push(x)
                 s.audio_wall = time.monotonic()
+                if s.rec:
+                    s.rec[0].writeframes((np.clip(x, -1, 1) * 32767).astype("<i2").tobytes())
                 s.layered_beats(ev)
                 ms = (time.perf_counter() - t0) * 1000
                 if s.chunks % 100 == 1:  # every ~5 s: what this session is receiving

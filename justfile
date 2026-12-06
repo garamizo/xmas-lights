@@ -155,6 +155,7 @@ lights-music-layered *args:
     exec {{just_executable()}} pio "$port" music_layered "$@"
 
 # Live portal: a phone or laptop mic drives the simulated tree in the browser (music_layered's draw loop, its own C++ on the PC, or the music_3d wave show).
+# Record / Play on the page: recordings in ~/.local/share/xmas-lights/recordings, played back through the same pipeline for repeatable tests.
 # `just live-portal up [port]` starts it in the background (https on the tailnet, browsers open the mic only on https), `down` stops it. `up` runs `just setup` first if .env is missing or stale.
 live-portal action="up" port="8767":
     #!/usr/bin/env bash
