@@ -8,7 +8,8 @@
 struct Pattern {
   const char *name;
   virtual void start() = 0;                         // called once per run
-  virtual void draw(uint32_t ms, CRGB *out) = 0;    // ms since this run's start; out cleared to black by the caller
+  virtual void draw(uint32_t ms, CRGB *out) = 0;    // animation ms since this run's start (on-screen time scaled by
+                                                    // the show's speed); out cleared to black by the caller
 };
 
 constexpr uint32_t RUN_MS = 30000, FADE_MS = 1500;
@@ -27,28 +28,29 @@ class Show {
       pos_ = 0;
       pats_[cur_]->start();
       t_cur_ = t_rot_ = now;
+      a_cur_ = {now, 0};
     }
     if (inc_ < 0 && !held_ && now - t_rot_ >= RUN_MS) begin_fade_(now);
     static CRGB a[NUM_LEDS], b[NUM_LEDS];
     fill_solid(a, NUM_LEDS, CRGB::Black);
     if (inc_ < 0) {
-      pats_[cur_]->draw(now - t_cur_, a);
+      pats_[cur_]->draw(anim_(a_cur_, now), a);
       for (int i = 0; i < NUM_LEDS; i++) out[i] = a[i];
       return;
     }
     if (now - t_in_ >= FADE_MS) {  // promote: state survives, no restart
-      cur_ = inc_; inc_ = -1; t_cur_ = t_in_;
+      cur_ = inc_; inc_ = -1; t_cur_ = t_in_; a_cur_ = a_in_;
       t_rot_ = release_in_fade_ ? t_rel_ : t_in_;  // a release during the fade is the later of the two
       release_in_fade_ = false;
-      pats_[cur_]->draw(now - t_cur_, a);
+      pats_[cur_]->draw(anim_(a_cur_, now), a);
       for (int i = 0; i < NUM_LEDS; i++) out[i] = a[i];
       return;
     }
     fill_solid(b, NUM_LEDS, CRGB::Black);
     const uint32_t w32 = (now - t_in_) * 255u / FADE_MS;
     const fract8 w = w32 > 255 ? 255 : (fract8)w32;
-    pats_[cur_]->draw(now - t_cur_, a);
-    pats_[inc_]->draw(now - t_in_, b);
+    pats_[cur_]->draw(anim_(a_cur_, now), a);
+    pats_[inc_]->draw(anim_(a_in_, now), b);
     for (int i = 0; i < NUM_LEDS; i++) out[i] = blend(a[i], b[i], w);
   }
 
@@ -77,12 +79,25 @@ class Show {
     begin_fade_(now);
   }
 
+  // Animation speed in percent (100: real time, 50: half speed). Patterns get their on-screen time scaled by it;
+  // the rotation, crossfades, hold and run_start() stay in real time. A change carries on from where each
+  // running pattern's animation is (no jump). `now`: the frame clock, not earlier than the last frame().
+  void set_speed(uint16_t pct, uint32_t now) {
+    if (begun_) {
+      a_cur_ = {now, anim_(a_cur_, now)};
+      if (inc_ >= 0) a_in_ = {now, anim_(a_in_, now)};
+    }
+    speed_ = pct;
+  }
+  uint16_t speed() const { return speed_; }
+
  private:
   // The rotation step (timer and next()): with one pattern restart it, else start the crossfade to the next.
   void begin_fade_(uint32_t now) {
     if (n_ == 1) {
       pats_[cur_]->start();
       t_cur_ = t_rot_ = now;
+      a_cur_ = {now, 0};
       return;
     }
     if (++pos_ >= n_) {
@@ -93,6 +108,12 @@ class Show {
     inc_ = order_[pos_];
     pats_[inc_]->start();
     t_in_ = now;
+    a_in_ = {now, 0};
+  }
+  // A pattern's animation clock: `ms` at real time `t`, then advancing at speed_ percent of real time.
+  struct Anim { uint32_t t = 0, ms = 0; };
+  uint32_t anim_(const Anim &c, uint32_t now) const {
+    return c.ms + (uint32_t)((uint64_t)(uint32_t)(now - c.t) * speed_ / 100u);
   }
   void shuffle_() {
     for (uint8_t i = 0; i < n_; i++) order_[i] = i;
@@ -110,6 +131,9 @@ class Show {
   // t_cur_: animation clock (current run's start()); t_rot_: rotation clock (RUN_MS counts from it).
   // Without hold()/next(), t_rot_ == t_cur_ always.
   uint32_t t_cur_ = 0, t_rot_ = 0, t_in_ = 0, t_rel_ = 0;
+  // Animation clocks of the current and the incoming pattern; at speed 100 they read now - t_cur_ / now - t_in_.
+  Anim a_cur_, a_in_;
+  uint16_t speed_ = 100;
 };
 
 // ---- background, topper, compositing ----

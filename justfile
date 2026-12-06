@@ -154,7 +154,7 @@ lights-music-layered *args:
     port="$1"; shift
     exec {{just_executable()}} pio "$port" music_layered "$@"
 
-# Live portal: a phone or laptop mic drives the simulated tree in the browser (the music_3d show, run in Python).
+# Live portal: a phone or laptop mic drives the simulated tree in the browser (music_layered's draw loop, its own C++ on the PC, or the music_3d wave show).
 # `just live-portal up [port]` starts it in the background (https on the tailnet, browsers open the mic only on https), `down` stops it. `up` runs `just setup` first if .env is missing or stale.
 live-portal action="up" port="8767":
     #!/usr/bin/env bash

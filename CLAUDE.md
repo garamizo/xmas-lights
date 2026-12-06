@@ -82,13 +82,17 @@ of every bulb, so the firmware can draw space-dependent patterns.
     pattern's on-screen time; `-` for an unknown tempo, always the new one of a gap or cap). The stats line adds
     `sinric <0/1> stack_free <B>`, `music <0/1> live <0/1> tempo <bpm>` and `bursts <total> (+<n>, max str <s>)`.
     Flags `-DLED_PIN`, `-DLED_BRIGHTNESS` (64), `-DBOOT_BRIGHTNESS` (8), `-DWIFI_TX_POWER`, `-DSILENCE_DBFS`,
-    `-DFRONT_DEG` (0), `-DSINRIC_STACK` (8192), `-DPOWER_LIMIT_MA` (FastLED 5 V cap, unset), `-DBURST_GAIN` (1.0),
+    `-DPATTERN_SPEED` (50: the playlist's animation speed in percent, `Show::set_speed`; slow under the
+    explosions; rotation and crossfades stay real time), `-DLED_DITHER=0`, `-DFRONT_DEG` (0), `-DSINRIC_STACK` (8192), `-DPOWER_LIMIT_MA` (FastLED 5 V cap, unset), `-DBURST_GAIN` (1.0),
     `-DMIN_BURST_STRENGTH` (0: off; the quiet-room flicker lever), `-DSONG_GAP_MS` (2000), `-DSONG_END_MS` (8000),
     `-DSONG_TEMPO_MS` (4000), `-DSONG_MIN_MS` (20000), `-DSONG_MAX_MS` (240000), `-DSONG_TEMPO_PCT` (8),
     `-DDRAW_PROFILE` (timing build: patterns, ordered crossfade pairs, bursts, compose and the slowest pair at
     boot before WiFi, then runs), `-DFORCE_PAIR=i,j` (the playlist alternates PATTERNS i and j, crossfades every
     30 s even while music plays), `-DNO_ALEXA` (diagnostic: no Sinric), `-DFAKE_SINRIC_FAIL` (the Sinric start
-    reported failed). Host tests `tests/test_music_layered.py` (+ `tests/layered_host.cpp`); board checklist
+    reported failed). `platformio.ini` sets `-DLED_STRIP_RMT_DEFAULT_MEM_BLOCK_SYMBOLS=256` (FastLED's RMT
+    buffer, 4x the default: the default one flickered on the tree under WiFi load). `host/live_frames.cpp`: the
+    sketch's draw loop on the PC for the live portal's "layered" show (`just live-portal`, page selector and
+    pattern-speed slider; `firmware_host.build_layered_live`). Host tests `tests/test_music_layered.py` (+ `tests/layered_host.cpp`); board checklist
     `docs/music_layered_board_test.md`. `just lights-music-layered <port>`.
   - `common/` — shared by `patterns_3d`, `patterns_layered`, `patterns_1d`, `music_3d` and `music_layered` (`music_portal` uses only `credentials.h`): `alexa.h` (Alexa on/off + brightness,
     background WiFi, Sinric Pro in its own core-0 task; patterns run without WiFi; `music_layered` owns WiFi and

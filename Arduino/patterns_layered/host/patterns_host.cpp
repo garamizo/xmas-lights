@@ -317,6 +317,45 @@ static int selftest() {
     }
     CHECK(!f.bad_ms, "single fake ms decreased within a run");
   }
+  // set_speed: patterns get their on-screen time scaled; a change carries on without a jump, for the current
+  // and the incoming pattern; the rotation and the crossfade stay in real time
+  {
+    static Fake f[2];
+    std::vector<int> log;
+    Pattern *p[2];
+    setup_fakes(f, 2, &log, p);
+    Show show(p, 2);
+    show.set_speed(50, T0);  // before the first frame: only the speed
+    CHECK(show.speed() == 50, "set_speed(50) not kept");
+    const uint32_t t_fast = T0 + 10000, t_fade = T0 + RUN_MS, t_slow = t_fade + 500;
+    for (uint32_t k = 0; k * STEP <= RUN_MS + FADE_MS + 2000; k++) {
+      const uint32_t now = T0 + k * STEP;
+      if (now == t_fast) show.set_speed(100, now);
+      if (now == t_slow) show.set_speed(25, now);
+      show.frame(now, out);
+      // the current run started at T0 (its fade-in, at the first frame): half speed to +10 s, then real time
+      const uint32_t cur_ms = now < t_fast ? (now - T0) / 2
+                              : now < t_slow ? 5000 + (now - t_fast)
+                                             : 5000 + (t_slow - t_fast) + (now - t_slow) / 4;
+      // the incoming one (fade from RUN_MS): real time to +500 ms, then a quarter
+      const uint32_t in_ms = now < t_slow ? now - t_fade : 500 + (now - t_slow) / 4;
+      if (now < t_fade) {
+        CHECK(!show.incoming(), "speed: crossfade before RUN_MS of real time (at +%u ms)", now - T0);
+        const Fake *c = (const Fake *)show.current();
+        CHECK(c->last_ms == cur_ms, "speed: current ms %u at +%u ms, want %u", c->last_ms, now - T0, cur_ms);
+      } else if (now < t_fade + FADE_MS) {
+        const Fake *c = (const Fake *)show.current(), *i = (const Fake *)show.incoming();
+        CHECK(i, "speed: no crossfade at +%u ms", now - T0);
+        CHECK(c->last_ms == cur_ms, "speed: outgoing ms %u at +%u ms, want %u", c->last_ms, now - T0, cur_ms);
+        CHECK(i->last_ms == in_ms, "speed: incoming ms %u at +%u ms, want %u", i->last_ms, now - T0, in_ms);
+      } else {
+        const Fake *c = (const Fake *)show.current();
+        CHECK(!show.incoming(), "speed: the crossfade did not end after FADE_MS of real time");
+        CHECK(c->last_ms == in_ms, "speed: promoted ms %u at +%u ms, want %u", c->last_ms, now - T0, in_ms);
+      }
+    }
+    CHECK(!f[0].bad_ms && !f[1].bad_ms, "speed: a fake's ms decreased within a run");
+  }
   puts("selftest ok");
   return 0;
 }

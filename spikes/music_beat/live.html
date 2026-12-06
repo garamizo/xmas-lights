@@ -25,6 +25,8 @@ details{color:#888;max-width:720px;font-size:12px;padding:4px 10px 10px}summary{
 <div class="bar">
   <button id="go">Start microphone</button>
   <label>Mic <select id="dev"><option value="">default</option></select></label>
+  <label>Show <select id="show"><option value="layered">layered (music_layered)</option><option value="wave">wave (music_3d)</option></select></label>
+  <label id="speedbox">Pattern speed <input type="range" id="speed" min="10" max="100" step="5" value="50"> <span id="speedv">50 %</span></label>
 </div>
 <div id="stats">press Start and play music near the microphone</div>
 <div id="meter"><div id="lvl"></div></div>
@@ -40,7 +42,9 @@ details{color:#888;max-width:720px;font-size:12px;padding:4px 10px 10px}summary{
 <canvas id="spec" width="600" height="80"></canvas>
 <div class="lab">Server: beat probability of each 10 ms frame (cyan), fired beats (white; red = downbeat), last 5 s</div>
 <canvas id="trace" width="600" height="62"></canvas>
-<details><summary>how it works</summary>The audio goes to the server, which runs the firmware's beat tracker (madmom lite: one int8 network +
+<details><summary>how it works</summary>Show "layered": the tree is music_layered's firmware, run on the server
+(its own C++: the layered playlist, slowed to the pattern speed, one pattern held per song, explosions on sure
+beats) on this page's beats; colours as the firmware sends them, before the tree's brightness. Show "wave": the audio goes to the server, which runs the firmware's beat tracker (madmom lite: one int8 network +
 madmom's online beat tracker + the causal downbeat vote); the tree draws the firmware's wave show: a band in
 the bar's colour rises on each downbeat, a burst at a random bulb on every beat. Calm pattern (warm white, a slow
 colour band drifting up, breathing with the loudness) after 3 s of quiet or while the beats are unsure: conf =
@@ -291,7 +295,7 @@ async function send() {
 function stop() {
   if (stream) stream.getTracks().forEach(t => t.stop())
   if (ac) ac.close()
-  ac = null; stream = null; sid = null; analyser = null
+  ac = null; stream = null; sid = null; analyser = null; lay = null; layInfo = ''
   $('go').textContent = 'Start microphone'; $('go').classList.remove('on')
 }
 async function listDevices() {
@@ -302,18 +306,41 @@ async function listDevices() {
   sel.value = cur
 }
 
+// ---- layered show: frames of music_layered's draw loop from the server, one request in flight
+let lay = null, layInfo = '', layBusy = false
+const layered = () => $('show').value === 'layered'
+async function pullFrame() {
+  if (layBusy || !sid || !layered()) return
+  layBusy = true
+  try {
+    const r = await api(`frame?sid=${sid}&speed=${$('speed').value}`)
+    if (r.status !== 410) {
+      const b = new Uint8Array(await r.arrayBuffer()), f = new Float32Array(b.length)
+      for (let i = 0; i < b.length; i++) f[i] = b[i] / 255
+      lay = f; layInfo = r.headers.get('X-Show') || ''
+    }
+  } catch (err) { $('stats').textContent = err.message }
+  layBusy = false
+}
+function showInfo() {  // "<pattern> <incoming|-> <held> <music>"
+  const [p, inc, held, mus] = layInfo.split(' ')
+  return p ? ` · pattern ${p}${inc !== '-' ? ' -> ' + inc : ''}${held === '1' ? ' (held: song)' : ''}${mus === '1' ? ' · music' : ''}` : ''
+}
+
 let lastFrame = performance.now()
 function loop() {
   const t = ac ? ac.currentTime : 0, wall = performance.now(), dt = (wall - lastFrame) / 1000
   lastFrame = wall
   if (ac) idleStep(t, dt); else idle.v = Math.min(1, idle.v + dt / 1.5)
-  draw(colors(t)); strip(t); spectrum(); trace(t)
+  pullFrame()
+  draw(ac && layered() && lay ? lay : colors(t)); strip(t); spectrum(); trace(t)
   if (ac && info.level !== undefined) {
     const n = ev.t.length, bpm = n > 1 ? 60 / ev.period[n - 1] : 0
     $('stats').textContent = `level ${info.level.toFixed(0)} dBFS · gain ${info.gain >= 0 ? '+' : ''}${info.gain.toFixed(0)} dB · ` +
       `${!info.gate ? 'quiet (gate closed)' : info.calm ? 'calm (low beat confidence)' : 'beats'} · ` +
       `conf ${info.contrast.toFixed(2)}/${info.periodicity.toFixed(2)} · ${bpm ? bpm.toFixed(0) + ' bpm' : '-'} · ${info.meter}/4 · beats ${n} · ` +
-      `server ${info.proc_ms.toFixed(1)} ms, round trip ${rtt.toFixed(0)} ms · peak ${info.peak.toFixed(0)} dBFS`
+      `server ${info.proc_ms.toFixed(1)} ms, round trip ${rtt.toFixed(0)} ms · peak ${info.peak.toFixed(0)} dBFS` +
+      (layered() ? showInfo() : '')
     confMeter()
     $('lvl').style.width = Math.max(0, Math.min(100, (info.level + 90) / 90 * 100)) + '%'
     $('lvl').style.background = info.gate ? '#3c9' : '#555'
@@ -330,6 +357,8 @@ function loop() {
   layout()
   $('go').onclick = () => (ac ? stop() : start().catch(e => { stop(); $('stats').textContent = 'could not start: ' + e.message }))
   $('dev').onchange = () => { if (ac) { stop(); start() } }
+  const sp = () => { $('speedv').textContent = $('speed').value + ' %'; $('speedbox').style.display = layered() ? '' : 'none' }
+  $('speed').oninput = sp; $('show').onchange = sp; sp()
   requestAnimationFrame(loop)
 })()
 </script>

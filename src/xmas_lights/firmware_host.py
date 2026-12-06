@@ -41,14 +41,22 @@ def build_host(build_dir: Path = ROOT / "build/patterns_host") -> Path:
 def build_layered_host(build_dir: Path = ROOT / "build/layered_host") -> Path:
     """Compile `tests/layered_host.cpp` (the music_layered driver) with `build_host`'s FastLED stub flags plus
     `-I Arduino/music_3d -I Arduino/music_layered`; rebuilt only when a source or header is newer."""
+    return _build_layered(ROOT / "tests/layered_host.cpp", Path(build_dir) / "layered_host")
+
+
+def build_layered_live(build_dir: Path = ROOT / "build/layered_live") -> Path:
+    """Compile `Arduino/music_layered/host/live_frames.cpp` (music_layered's draw loop for the live portal), as
+    `build_layered_host`."""
+    return _build_layered(ROOT / "Arduino/music_layered/host/live_frames.cpp", Path(build_dir) / "live_frames")
+
+
+def _build_layered(main: Path, exe: Path) -> Path:
     fl = fastled_dir()
     if not (fl / "src").is_dir():
         raise FileNotFoundError(f"FastLED source not found at {fl}; run: pio pkg install -d Arduino/patterns_layered")
-    build_dir = Path(build_dir)
-    build_dir.mkdir(parents=True, exist_ok=True)
-    exe = build_dir / "layered_host"
+    exe.parent.mkdir(parents=True, exist_ok=True)
     m3, ml = ROOT / "Arduino/music_3d", ROOT / "Arduino/music_layered"
-    srcs = [ROOT / "tests/layered_host.cpp"]
+    srcs = [main]
     srcs += [fl / "src" / f"{n}.cpp" for n in _FASTLED_SRCS]
     srcs += sorted((fl / "src/fl").glob("*.cpp"))
     deps = [*srcs, *SKETCH.glob("*.h"), *(SKETCH / "host").glob("*.h"), *m3.glob("*.h"), *ml.glob("*.h"),
@@ -61,7 +69,7 @@ def build_layered_host(build_dir: Path = ROOT / "build/layered_host") -> Path:
            "-lpthread"]
     r = subprocess.run(cmd, capture_output=True, text=True)
     if r.returncode:
-        raise RuntimeError(f"layered host build failed:\n{r.stderr}")
+        raise RuntimeError(f"{exe.name} build failed:\n{r.stderr}")
     return exe
 
 

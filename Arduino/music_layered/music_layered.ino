@@ -66,6 +66,10 @@
 #ifndef LED_DITHER
 #define LED_DITHER 1  // FastLED temporal dithering (its default); -DLED_DITHER=0 turns it off (flicker test)
 #endif
+#ifndef PATTERN_SPEED
+#define PATTERN_SPEED 50  // the playlist's animation speed, percent of patterns_layered's (slow under the explosions)
+#endif
+static_assert(PATTERN_SPEED >= 1 && PATTERN_SPEED <= 400, "-DPATTERN_SPEED=1..400 (percent)");
 #ifndef MIN_BURST_STRENGTH
 #define MIN_BURST_STRENGTH 0.0f  // beats weaker than this draw no explosion (0: off; the quiet-room lever)
 #endif
@@ -343,6 +347,7 @@ void setup() {
 
   FastLED.addLeds<WS2811, LED_PIN, RGB>(leds, NUM_LEDS).setCorrection(TypicalLEDStrip);
   FastLED.setDither(LED_DITHER ? BINARY_DITHER : DISABLE_DITHER);
+  show.set_speed(PATTERN_SPEED, millis());
 #ifdef POWER_LIMIT_MA
   FastLED.setMaxPowerInVoltsAndMilliamps(5, POWER_LIMIT_MA);
 #endif

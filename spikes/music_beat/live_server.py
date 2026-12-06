@@ -7,6 +7,8 @@ browser rates are resampled) -> numpy front end
 (madmom filterbank tables from model_data.h) -> madmom's int8 beat network, stepped frame by frame ->
 madmom's online DBN -> causal downbeat vote. The reply carries the beats found in that chunk (time since the
 session's first sample, downbeat flag, beat period) and the level/gain/gate; the page draws the wave show.
+The page's "layered" show instead draws music_layered's firmware: GET /frame runs its draw loop (live_frames, the
+sketch's own C++ on the PC: playlist at a speed, explosions, song changes) on this session's beats and status.
 
 Browsers only open the mic on https (or localhost), so it serves TLS with a tailnet certificate:
   tailscale cert --cert-file C --key-file K <machine>.ts.net
@@ -14,14 +16,14 @@ Browsers only open the mic on https (or localhost), so it serves TLS with a tail
 Needs madmom and soxr (the project's .env). `just live-portal up|down` does all of the above. Not the firmware; the
 firmware's C++ is tested against this `Session` (spec test 11, `music.portal_traces`).
 """
-import argparse, json, math, os, ssl, sys, threading, time, traceback, uuid
+import argparse, json, math, os, ssl, subprocess, sys, threading, time, traceback, uuid
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import numpy as np
 from scipy.signal import lfilter
 
-from xmas_lights import music
+from xmas_lights import firmware_host, music
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 HEADER = os.path.join(music.ROOT, "Arduino", "music_3d", "model_data.h")
@@ -135,6 +137,53 @@ class Session:
         self.down = Downbeat()
         self.lock = threading.Lock()
         self.seen = time.time()
+        # music_layered's draw loop (live_frames), started by the first /frame; its clock is this session's audio
+        # time (beats are dated on it), carried on by the wall clock between chunks
+        self.layered = None
+        self.wall0 = time.monotonic()
+        self.audio_wall = None      # wall time of the last chunk
+        self.frame_us = 0           # the last frame's time: frames never go back
+
+    def layered_beats(self, events):
+        if self.layered is None:
+            return
+        try:
+            for e in events:
+                self.layered.stdin.write(f"b {int(e['t'] * 1e6)} {int(e['down'])} {e['period']} {e['s']}\n".encode())
+        except OSError:  # it died: the next /frame reports it and starts a new one
+            pass
+
+    def layered_frame(self, speed):
+        """One frame of music_layered at the session's now: (NUM_LEDS x 3 bytes, "<pattern> <incoming> <held> <music>")."""
+        if self.layered is None:
+            self.layered = subprocess.Popen([str(LIVE_FRAMES), f"seed={int.from_bytes(os.urandom(2), 'little')}"],
+                                            stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        now = time.monotonic()
+        if self.audio_wall is None:
+            t = now - self.wall0
+        else:
+            t = self.samples / self.rate + (now - self.audio_wall)
+        self.frame_us = max(self.frame_us, int(t * 1e6))
+        live = self.audio_wall is not None and now - self.audio_wall < 0.3
+        flags = self.gate | self.calm << 1 | self.stopped << 2 | live << 3
+        try:
+            self.layered.stdin.write(f"f {self.frame_us} {flags} {self.level:.1f} {speed}\n".encode())
+            self.layered.stdin.flush()
+        except OSError:
+            pass  # it died: the read below comes back short
+        rgb = self.layered.stdout.read(3 * N_BULBS)
+        info = self.layered.stdout.readline().decode().strip()
+        if len(rgb) != 3 * N_BULBS or not info:
+            code = self.layered.poll()
+            self.close()
+            self.layered = None  # the next frame starts a new one
+            raise RuntimeError(f"live_frames exited (code {code})")
+        return rgb, info
+
+    def close(self):
+        if self.layered is not None:
+            self.layered.kill()
+            self.layered.wait()
 
     def push(self, x):
         if self.rs is not None:
@@ -254,6 +303,8 @@ LOOK_AHEAD = 3                     # contrast window +-30 ms around the fired be
 
 SESSIONS = {}
 SLOCK = threading.Lock()
+LIVE_FRAMES = None  # built in main()
+N_BULBS = len(music.coordinates())
 
 
 def _reap():
@@ -261,7 +312,7 @@ def _reap():
         time.sleep(30)
         with SLOCK:
             for k in [k for k, s in SESSIONS.items() if time.time() - s.seen > 120]:
-                del SESSIONS[k]
+                SESSIONS.pop(k).close()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -270,11 +321,13 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
 
-    def _send(self, code, body, ctype="application/json"):
+    def _send(self, code, body, ctype="application/json", headers=()):
         if isinstance(body, (dict, list)):
             body = json.dumps(body).encode()
         self.send_response(code)
         self.send_header("Content-Type", ctype)
+        for k, v in headers:
+            self.send_header(k, v)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
@@ -307,6 +360,17 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/data":
             P = music.coordinates()
             self._send(200, dict(bulbs=P.astype(int).tolist(), xmas_hues=[0.0, 0.33, 0.12, 0.58]))
+        elif path == "/frame":
+            from urllib.parse import parse_qs, urlparse
+            q = {k: v[0] for k, v in parse_qs(urlparse(self.path).query).items()}
+            s = SESSIONS.get(q.get("sid", ""))
+            if s is None:
+                return self._send(410, {"error": "session expired"})
+            speed = min(400, max(1, int(q.get("speed", 100))))
+            with s.lock:
+                s.seen = time.time()
+                rgb, info = s.layered_frame(speed)
+            self._send(200, rgb, "application/octet-stream", [("X-Show", info)])
         else:
             self._send(404, {"error": "not found"})
 
@@ -334,6 +398,8 @@ class Handler(BaseHTTPRequestHandler):
                 t0 = time.perf_counter()
                 s.acts = []
                 ev = s.push(x)
+                s.audio_wall = time.monotonic()
+                s.layered_beats(ev)
                 ms = (time.perf_counter() - t0) * 1000
                 if s.chunks % 100 == 1:  # every ~5 s: what this session is receiving
                     print(f"[{q.get('sid', '')[:6]}] chunk {s.chunks} ({len(x)} samples, {s.samples / s.rate:.0f} s) "
@@ -365,6 +431,11 @@ def main():
     except Exception as e:
         traceback.print_exc()
         sys.exit(f"live portal: building a tracker session failed: {type(e).__name__}: {e}")
+    global LIVE_FRAMES
+    try:
+        LIVE_FRAMES = firmware_host.build_layered_live()
+    except Exception as e:
+        sys.exit(f"live portal: building music_layered's live_frames failed: {type(e).__name__}: {e}")
     srv = ThreadingHTTPServer((a.host, a.port), Handler)
     if a.cert:
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)

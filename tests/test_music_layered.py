@@ -9,7 +9,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from xmas_lights.firmware_host import _coordinates, build_layered_host, fastled_dir
+from xmas_lights.firmware_host import _coordinates, build_layered_host, build_layered_live, fastled_dir
 from xmas_lights.music import _split_us, run_host
 
 FRAME_US = 20_000
@@ -464,6 +464,46 @@ def test_frame_bursts_brighten(exe):
     near = np.linalg.norm(POS - POS[centre], axis=1) <= 8
     assert near.sum() > 1 and (d[near].sum(axis=1) > 0).all()
     assert np.array_equal(a[0], b[0])   # before the beat nothing is added
+
+
+def live_frames(seconds, beats=(), flags=F_GATE, speed=100):
+    """The live portal's program (Arduino/music_layered/host/live_frames.cpp), driven as `frames` does the
+    driver: every 20 ms the beats due, then a frame. Returns (uint8 (frames, N, 3), info lines)."""
+    exe = build_layered_live()
+    cmds, bi, bl = [], 0, sorted(beats)
+    for f in range(1, int(round(seconds * 1e6)) // FRAME_US + 1):
+        now = f * FRAME_US
+        while bi < len(bl) and _us(bl[bi][0]) <= now:
+            t, st, db = bl[bi]
+            cmds.append(f"b {_us(t)} {int(db)} 0.5 {st}")
+            bi += 1
+        cmds.append(f"f {now} {flags} -20 {speed}")
+    r = subprocess.run([str(exe)], input=("\n".join(cmds) + "\n").encode(), capture_output=True, check=True)
+    out, rgb, info, pos = r.stdout, [], [], 0
+    while pos < len(out):
+        rgb.append(np.frombuffer(out[pos:pos + 3 * N], np.uint8).reshape(N, 3))
+        end = out.index(b"\n", pos + 3 * N)
+        info.append(out[pos + 3 * N:end].decode())
+        pos = end + 1
+    return np.array(rgb), info
+
+
+def test_live_frames_is_the_sketch_loop(exe):
+    # no audio-live flag: the song detector never hears music, so the playlist runs as in the driver's frame mode
+    beats = [(0.5 * k, 1.0, k % 4 == 0) for k in range(1, 12)]
+    a, info = live_frames(6, beats)
+    assert np.array_equal(a, frames(exe, 6, beats))
+    assert len(info) == 300 and all(len(i.split()) == 4 for i in info)
+
+
+def test_live_frames_speed_and_hold(exe):
+    a, _ = live_frames(3)
+    b, _ = live_frames(3, speed=50)
+    assert np.array_equal(a[0], b[0])        # the first frame: no animation time yet either way
+    assert not np.array_equal(a[-1], b[-1])  # slowed
+    beats = [(0.5 * k, 1.0, k % 4 == 0) for k in range(1, 30)]
+    _, info = live_frames(14, beats, flags=F_GATE | F_LIVE, speed=50)
+    assert info[-1].split()[2:] == ["1", "1"]  # sure beats while live: music, the pattern held for the song
 
 
 def test_bursts_saturate(exe):
