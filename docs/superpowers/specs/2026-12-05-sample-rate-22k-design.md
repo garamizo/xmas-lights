@@ -33,13 +33,16 @@ rate.
   (`beat_tracker.*`, `fft.h`, `model_data.h`) is shared, and a second rate would mean two filterbanks, two
   golden fixtures and rate-parameterised tests. `music_3d` runs the whole tracker on one core next to WiFi,
   so it gains the most. It has never run on a board (no mic yet), so nothing measured is lost.
+- The PC live portal (`spikes/music_beat/live_server.py`, `just live-portal`) moves too. It builds its
+  pipeline from `music.SR/HOP/FRAME` and the shared header, so it cannot stay at 44.1 kHz by being left
+  alone, and the fixture's portal traces (`music.portal_traces`) come from it. Its page captures at
+  22,000 Hz, and any 44100 literal in it follows `music.SR`.
 - The freed heap restores the portal's hop queue to 16 hops (160 ms of network jitter, as designed). The
   queue's bytes are about the same as 8 hops at 44.1 kHz.
 
 ## Non-goals
 
 - No retraining. The network, its int8 weights and the DBN tables are unchanged.
-- The PC live portal (`spikes/music_beat/live_server.py`, madmom at 44.1 kHz) stays as it is.
 - No runtime rate choice: the rate is a compile-time constant.
 
 ## Anti-goals
@@ -100,10 +103,15 @@ That is the price of bins 0.23 % narrower. It measured better anyway.
 
 The front end weighs each frame by Hann x `kWindowGain` = 2048 / 1024 = 2. This keeps spectral magnitudes
 at the training level: for a tone, sum(w) doubles back to 1024; for noise, sum(w^2) x rate stays the same
-within 0.2 %. The exporter folds the gain into the filterbank weights `fb_w`, so the C++ costs nothing. The
-downbeat vote reads raw magnitudes: chroma is normalised, so it is unaffected; for the bass sum, the
-builder checks whether the gain must be applied too (it compares against its own running reference, so
-probably not).
+within 0.2 %. The exporter folds the gain into the filterbank weights `fb_w`, so the C++ costs nothing.
+
+Every consumer was checked:
+- The bass onset sums the positive differences of the features, so it already sees the gain through
+  `fb_w`. No further gain: a gain before `log10(1 + s)` is not a scale of the differences, and this is the
+  quantity the 44.1 kHz design saw.
+- Chroma reads raw magnitudes and normalises them (`e[c] / total`), so it is gain-free.
+- Level, AGC, the silence gate and the stop gate work on the time-domain hop before the front end: unscaled.
+- The page's spectrum is the browser's own analyser, unrelated to the firmware's gain.
 
 ### Exporter and Python twin (`music.py`)
 
@@ -126,6 +134,10 @@ probably not).
   - positive difference.
   They run on 2 x clip (the gain; linear before the STFT), then the 74 bands are padded to 81 (spectrum
   and difference, in madmom's [spec, diff] layout).
+- madmom's `RNNBeatProcessor` hard-codes 44.1 kHz and 2048-sample online frames, so the reference skips
+  its preprocessing and feeds the explicit chain's features to the network (`_madmom_lite`'s network,
+  which is unchanged). Checked against the pinned madmom: the chain gives 74 bands, 148 columns, before
+  padding.
 - Reference activations, beats and the rest of the chain: as today (the quantised network, the online DBN).
 - Regenerate `tests/data/music_golden.npz` and `model_data.h`. The portal traces are regenerated with it.
 - The conformance framing note in CLAUDE.md becomes `zeros(219) ++ x`.
@@ -134,7 +146,14 @@ probably not).
 
 - `kN` = `kFrame`: a 1024-point real FFT, i.e. 512 complex points, on both paths (portable, and ESP-DSP on
   the board). The static tables halve (ESP-DSP path: ~20 KB to ~10 KB of RAM).
-- The `TRACKER_PROFILE` bench reports the ESP-DSP vs portable difference, as now.
+- The portable path's bit reversal is written for 10 bits (literals `10` and `9`, `fft.h`). It must use
+  log2(kM) bits; with 512 points the literals would write out of bounds. A static_assert ties `fft::kN` to
+  `music::kFrame` and checks that kM is a power of two. The existing NumPy FFT comparison
+  (`test_music_3d.py`) stays and runs at the new size.
+- The `TRACKER_PROFILE` bench reports the ESP-DSP vs portable difference, as now. Its synthetic kicks are
+  written in 44.1 kHz samples (`% 22050` for a 0.5 s period, a 2205-sample envelope, `music_portal.ino`):
+  they derive from `kRate` (period `kRate / 2`, envelope `kRate / 20`), so the workload stays 120 BPM with
+  50 ms kicks.
 
 ### `music_3d` (I2S)
 
@@ -153,6 +172,22 @@ probably not).
 - `kHopQueueDepth` goes back to 16. Hop size 220 x 2 + metadata gives ~7.6 KB, about today's 8 x 912.
 - The stats JSON and the page show ms where they do today. Sample counts (`processed`, positions) are at
   22 kHz.
+- The page's spectrum (the browser's analyser, "30 Hz - 16 kHz") stops at the context's Nyquist, 11 kHz:
+  its top frequency becomes `min(16000, sampleRate / 2)`, and its label says so.
+- `tests/portal_smoke.py` (the board protocol check) sends `RATE = 44100` in 882-sample (20 ms) frames.
+  Those frames would still pass the new 1024-sample limit, so the mistake would be silent. It moves to
+  22,000 Hz and 440-sample frames.
+
+### Tests with their own clocks
+
+Regenerating the fixture does not reach the literals in the tests. Every 44100, 441, 882, 2048 or 1024-bin
+literal in `tests/test_music_3d.py`, `tests/test_music_portal.py`, `tests/test_portal_page.py`,
+`tests/music_host.cpp` and `tests/portal_host.cpp` is converted by intent, not by search and replace:
+- durations stay durations (1 s = `kRate` samples);
+- a partial hop stays partial;
+- loss counts stay whole hops or the same fraction of one;
+- frame-size boundaries move to the new `kMaxFrameSamples`.
+Where a test can import the constant (`music.SR`, `music.HOP`), it does.
 
 ### Docs
 
@@ -166,8 +201,9 @@ firmware.
 2. Accuracy: `real22k.py`'s table, rerun through the real C++ tracker (`music_host track` at 22 kHz)
    against the 44.1 kHz C++ tracker at master: mean F >= 0.98, each track >= 0.95, the same tempo within
    2 BPM. The result goes in the commit message.
-3. Board (portal, `TRACKER_PROFILE` bench, then streaming over USB):
-   - front half <= 2.0 ms;
+3. Board, portal firmware. The `TRACKER_PROFILE` build is the isolated timing (no WiFi, no LEDs, then it
+   halts); the streaming checks use the normal build over USB:
+   - front half <= 2.0 ms in the bench;
    - free heap after server start at least 10 KB above today's 65 KB;
    - no overruns or discontinuities over a 10 s stream;
    - draw >= 45 fps.
