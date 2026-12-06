@@ -15,9 +15,20 @@ static inline bool accept_beat(const music::ShowStatus &st, float strength, floa
   return st.gate_open && !st.calm && !st.stopped && strength >= min_strength;
 }
 
+// One beat event, in arrival order, after the status was peeked: every event updates `last_beat_us` (the mix
+// and the gates see all beats), only an accepted one reaches the bursts. Returns the verdict (the song
+// detector's `Beat::accepted`). The sketch's drain loop and the host driver both call this.
+static inline bool handle_beat(const music::ShowStatus &st, float min_strength, music::WaveShow &w,
+                               int64_t &last_beat_us, int64_t t_us, bool downbeat, float period_s, float strength) {
+  const bool accepted = accept_beat(st, strength, min_strength);
+  if (accepted) w.on_beat(t_us, downbeat, period_s, strength);
+  last_beat_us = t_us;
+  return accepted;
+}
+
 // Adds the live bursts of `w` over `leds` (saturating, per channel). v = burst_gain * gain * (0.6 col + 0.4) * 255,
 // rounded; no float frame buffer. Does nothing when gain <= 0 or no burst is live.
-static void add_bursts_crgb(const music::WaveShow &w, int64_t now_us, float gain, CRGB *leds) {
+static inline void add_bursts_crgb(const music::WaveShow &w, int64_t now_us, float gain, CRGB *leds) {
   if (!(gain > 0.f)) return;
   music::WaveShow::Burst b[3];
   const int nb = w.bursts(now_us, NUM_LEDS, b);
@@ -55,7 +66,7 @@ constexpr int64_t kLiveStallUs = 300000;
 // Live iff the live generation is unchanged since the previous call, the snapshot carries that generation (it
 // only updates after a processed hop, so after a takeover it lags: that frame is not live) and `processed`
 // changed within the last 300 ms. The first call is not live.
-static bool audio_live_step(LiveState &s, uint32_t live_gen, uint32_t snap_gen, uint32_t processed, int64_t now_us) {
+static inline bool audio_live_step(LiveState &s, uint32_t live_gen, uint32_t snap_gen, uint32_t processed, int64_t now_us) {
   const bool same_gen = s.advanced_us != music::kNever && live_gen == s.gen;
   if (!same_gen || processed != s.processed) s.advanced_us = now_us;
   s.gen = live_gen;
@@ -64,7 +75,7 @@ static bool audio_live_step(LiveState &s, uint32_t live_gen, uint32_t snap_gen, 
 }
 
 // The frame: the playlist composed as usual, then the bursts faded by (1 - mix.m) (gain_scale: BURST_GAIN).
-static void music_frame(Show &show, uint32_t now_ms, const music::WaveShow &w, const music::ShowMix &mix,
+static inline void music_frame(Show &show, uint32_t now_ms, const music::WaveShow &w, const music::ShowMix &mix,
                         float gain_scale, int64_t now_us, CRGB *leds) {
   compose(show, now_ms, leds);
   add_bursts_crgb(w, now_us, (1.f - mix.m) * gain_scale, leds);

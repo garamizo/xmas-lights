@@ -135,8 +135,7 @@ static int mode_frame(const std::vector<float>& in, std::vector<float>& out, int
       music::ShowStatus st = {-20.f, (f & 1) != 0, (f & 2) != 0, (f & 4) != 0, (f & 1) ? 0 : music::kNever,
                               music::kNever};
       for (const QueuedBeat& b : beats) {
-        if (accept_beat(st, b.strength, r[4])) w.on_beat(b.t, b.downbeat, b.period_s, b.strength);
-        last_beat_us = b.t;
+        handle_beat(st, r[4], w, last_beat_us, b.t, b.downbeat, b.period_s, b.strength);
       }
       beats.clear();
       mix.update(t, st, last_beat_us);
