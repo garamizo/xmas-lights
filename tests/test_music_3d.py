@@ -1195,3 +1195,52 @@ def test_split_pipeline_matches_sequential(host, fix, gaps):
     for lag in (0, 1, 3, 8):
         got = music.run_host(host, "pipe", x, cols=8, lag=lag, **gaps)
         assert np.array_equal(got, want), (lag, np.argwhere(got != want)[:3])
+
+
+# --- Task 4: burst helper shared by render and add_bursts --------------------------------------------
+
+def _random_beats(seed, secs=30):
+    rng = np.random.default_rng(seed)
+    t = 1_000_000 + np.cumsum(rng.integers(120, 700, 120)) * 1000  # ms steps: overlapping bursts (< 0.9 s)
+    t = t[t < secs * 1_000_000]
+    return [(int(x), bool(rng.random() < 0.2), float(rng.uniform(0.3, 0.8)), float(rng.random())) for x in t]
+
+
+@needs_cxx
+@pytest.mark.parametrize("m0", [0.0, 0.3, 1.0])
+def test_render_matches_frozen(host, m0):
+    pos = music.coordinates()
+    beats = _random_beats(int(m0 * 10) + 1)
+    inst = list(range(0, 30_000_000, 20_000))
+    stat = [_status(calm=10_000_000 <= t < 14_000_000) for t in inst]  # the mix passes through its range
+    new, old, m, fm = music.run_wave(host, pos, beats, inst, stat, mix0=(m0, 0.2), full=True, mode="wavecmp")
+    assert np.abs(m - fm).max() == 0
+    assert np.abs(new - old).max() < 1e-3
+    assert (new == old).mean() >= 0.99, (new == old).mean()
+    print("frozen: max diff", np.abs(new - old).max(), "equal share", (new == old).mean())
+
+
+@needs_cxx
+def test_add_bursts_is_render_wave_part(host):
+    pos = music.coordinates()
+    beats = [(b[0], False, b[2], b[3]) for b in _random_beats(7)]
+    inst = list(range(1_000_000, 30_000_000, 100_000))
+    wave = music.run_wave(host, pos, beats, inst, mix0=(0.0, 0.0))
+    bur = music.run_wave(host, pos, beats, inst, mix0=(0.0, 0.0), mode="bursts")
+    col = music._hsv(music.XMAS_HUES[0])
+    base = 0.02 + 0.05 * col
+    assert bur.max() > 0.5
+    assert np.abs(np.clip(base + bur, 0, 1) - wave).max() < 1e-6
+
+
+@needs_cxx
+def test_bursts_expire(host):
+    pos = music.coordinates()
+    t0 = 5_000_000
+    beats = [(t0, False, 0.5, 1.0)]
+    out = music.run_wave(host, pos, beats, [t0 - 1, t0 + 500_000, t0 + 899_000, t0 + 900_000, t0 + 900_001],
+                         mix0=(0.0, 0.0), mode="bursts")
+    first = music.run_wave(host, pos, [], [t0], mix0=(0.0, 0.0), mode="bursts")
+    assert (first == 0).all() and (out[0] == 0).all()
+    assert out[1].max() > 0.1 and out[2].max() > 0
+    assert (out[3] == 0).all() and (out[4] == 0).all()

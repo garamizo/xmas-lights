@@ -22,6 +22,11 @@
 //             beat's time or kNever), then WaveShow::render;
 //             kind 5 = force the mix (a = m, b = breath).
 //             out per render record: n x 3 RGB floats, then m, breath.
+//   wavecmp   `wave` records through frozen::ShowMix/WaveShow (wave_frozen.h, the pre-refactor wave.h) and
+//             music::ShowMix/WaveShow side by side; out per render record: music n x 3, frozen n x 3,
+//             music m, frozen m.
+//   bursts    `wave` records; out per render record: n x 3 floats of add_bursts(t, pos, n, 1, zeros) (the mix
+//             is not updated).
 //   gap       in: audio, whole hops only  out: rows (frame, dbn_uniform, net_initial, vote_beats, diff_sum,
 //             discontinuities, full_resets). Options gap_at=<hop> lost=<samples> [gap_every=<hops>
 //             gap_count=<n>]: before pushing hop gap_at (and every gap_every hops, gap_count times in all)
@@ -51,11 +56,13 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <algorithm>
 #include <vector>
 
 #include "beat_tracker.h"
 #include "sample_clock.h"
 #include "wave.h"
+#include "wave_frozen.h"
 
 static std::vector<float> read_f32(const char* path) {
   FILE* f = fopen(path, "rb");
@@ -186,6 +193,45 @@ int main(int argc, char** argv) {
         out.insert(out.end(), rgb.begin(), rgb.end());
         out.push_back(mix.m);
         out.push_back(mix.breath);
+      }
+    }
+  } else if (!strcmp(mode, "wavecmp") || !strcmp(mode, "bursts")) {
+    const bool cmp = !strcmp(mode, "wavecmp");
+    static music::WaveShow show;
+    static music::ShowMix mix;
+    static frozen::WaveShow fshow;
+    static frozen::ShowMix fmix;
+    const int n = (int)in[0];
+    std::vector<int8_t> pos(3 * (size_t)n);
+    for (size_t i = 0; i < pos.size(); i++) pos[i] = (int8_t)in[1 + i];
+    std::vector<float> rgb(3 * (size_t)n), frgb(3 * (size_t)n);
+    int64_t last_beat = music::kNever;
+    for (size_t i = 1 + pos.size(); i + 12 <= in.size(); i += 12) {
+      const int64_t t = t64(in[i + 1], in[i + 2]);
+      if (in[i] == 1) {
+        show.on_beat(t, in[i + 3] != 0, in[i + 4], in[i + 5]);
+        fshow.on_beat(t, in[i + 3] != 0, in[i + 4], in[i + 5]);
+        last_beat = t;
+      } else if (in[i] == 5) {
+        mix.m = fmix.m = in[i + 3];
+        mix.breath = fmix.breath = in[i + 4];
+      } else if (cmp) {
+        const int fl = (int)in[i + 4];
+        const int64_t op = t64(in[i + 6], in[i + 7]), cl = t64(in[i + 8], in[i + 9]);
+        const music::ShowStatus st = {in[i + 3], (fl & 1) != 0, (fl & 2) != 0, (fl & 4) != 0, op, cl};
+        const frozen::ShowStatus fst = {in[i + 3], (fl & 1) != 0, (fl & 2) != 0, (fl & 4) != 0, op, cl};
+        mix.update(t, st, last_beat);
+        fmix.update(t, fst, last_beat);
+        show.render(t, (const int8_t(*)[3])pos.data(), n, mix, (float(*)[3])rgb.data());
+        fshow.render(t, (const int8_t(*)[3])pos.data(), n, fmix, (float(*)[3])frgb.data());
+        out.insert(out.end(), rgb.begin(), rgb.end());
+        out.insert(out.end(), frgb.begin(), frgb.end());
+        out.push_back(mix.m);
+        out.push_back(fmix.m);
+      } else {
+        std::fill(rgb.begin(), rgb.end(), 0.f);
+        show.add_bursts(t, (const int8_t(*)[3])pos.data(), n, 1.0f, (float(*)[3])rgb.data());
+        out.insert(out.end(), rgb.begin(), rgb.end());
       }
     }
   } else if (!strcmp(mode, "conf")) {

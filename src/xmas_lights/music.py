@@ -513,13 +513,15 @@ def _split_us(t_us):
     return t_us >> 24, t_us & 0xFFFFFF
 
 
-def run_wave(exe, bulbs, beats, instants, statuses=None, mix0=(0.0, 0.0), full=False):
+def run_wave(exe, bulbs, beats, instants, statuses=None, mix0=(0.0, 0.0), full=False, mode="wave"):
     """C++ `WaveShow` and `ShowMix` through the driver. `beats`: (t_us, downbeat, period_s[, strength[,
     delivery_us]]) in capture-time order, strength default 1, delivered to the show at `delivery_us`
     (default the capture time); `instants`: render times in microseconds and `statuses` one `ShowStatus` per
     instant (default: gate open, loud, not calm); both update the mix, then render. A beat delivered at or
     before an instant is delivered first. `mix0` = (m, breath) forces the mix's start (default pure wave).
-    Returns (len(instants), n, 3) float32 colours, or with `full` also the arrays m and breath."""
+    Returns (len(instants), n, 3) float32 colours, or with `full` also the arrays m and breath. `mode` "bursts":
+    only `add_bursts` on zeros (n x 3 per instant, no m/breath); "wavecmp": the frozen pre-refactor show too, per
+    instant: music rgb, frozen rgb, music m, frozen m (full: returns the 4-tuple (rgb, frozen_rgb, m, frozen_m))."""
     bulbs = np.asarray(bulbs)
     if statuses is None:
         statuses = [ShowStatus(-20.0, True, False, False, NEVER, NEVER)] * len(instants)
@@ -537,6 +539,11 @@ def run_wave(exe, bulbs, beats, instants, statuses=None, mix0=(0.0, 0.0), full=F
             recs.append([2, hi, lo, v.level_dbfs, float(flags), 0, *sp(v.gate_opened_us), *sp(v.gate_closed_us), 0, 0])
     data = np.concatenate([[len(bulbs)], bulbs.astype(np.float32).ravel(), np.ravel(recs)])
     n = len(bulbs)
+    if mode == "bursts":
+        return run_host(exe, mode, data).reshape(len(instants), n, 3)
+    if mode == "wavecmp":
+        o = run_host(exe, mode, data).reshape(len(instants), 6 * n + 2)
+        return (o[:, :3 * n].reshape(-1, n, 3), o[:, 3 * n:6 * n].reshape(-1, n, 3), o[:, 6 * n], o[:, 6 * n + 1])
     out = run_host(exe, "wave", data).reshape(len(instants), 3 * n + 2)
     rgb = out[:, :3 * n].reshape(-1, n, 3)
     return (rgb, out[:, 3 * n], out[:, 3 * n + 1]) if full else rgb

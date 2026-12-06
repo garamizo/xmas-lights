@@ -76,12 +76,55 @@ class WaveShow {
     period_ = period_s;
   }
 
+  // A live burst: centre bulb, ring radius, ring and core brightness. Radius and brightness scale with the
+  // beat's strength.
+  struct Burst { int c; float r, life, core; };
+
+  // The live bursts (the last 3 beats younger than kBurstS), oldest first; returns their number.
+  int bursts(int64_t now_us, int n, Burst out[3]) const {
+    int nb = 0;
+    for (int k = 3 - nbeat_; k < 3; k++) {
+      const float a = (float)(now_us - beat_[k]) * 1e-6f;
+      if (a < 0 || a >= kBurstS) continue;
+      const float l = 1.f - a / kBurstS, sf = 0.12f + 0.88f * str_[k];
+      out[nb++] = {burst_centre(beat_[k], n), 32.f * (1.f - expf(-a / 0.18f)) * (0.6f + 0.4f * str_[k]),
+                   l * l * sf, expf(-a / 0.08f) * sf};
+    }
+    return nb;
+  }
+
+  // A burst's brightness at a bulb (p_bulb, p_centre: int8 x, y, z).
+  static float burst_gain(const Burst& b, const int8_t* p_bulb, const int8_t* p_centre) {
+    const float dx = (float)(p_bulb[0] - p_centre[0]), dy = (float)(p_bulb[1] - p_centre[1]),
+                dz = (float)(p_bulb[2] - p_centre[2]);
+    const float d = sqrtf(dx * dx + dy * dy + dz * dz);
+    const float s = (d - b.r) / 6.f, q = d / 8.f;
+    return 1.5f * (expf(-s * s) * b.life + expf(-q * q) * b.core);
+  }
+
+  // The current bar's colour (0..1).
+  void bar_colour(float col[3]) const { hsv(hues()[bars_ % 4], 0.9f, col); }
+
+  // Adds the bursts of render() to rgb (n bulbs; gain scales them), without clipping.
+  void add_bursts(int64_t now_us, const int8_t (*pos)[3], int n, float gain, float (*rgb)[3]) const {
+    Burst b[3];
+    const int nb = bursts(now_us, n, b);
+    if (nb == 0) return;
+    float col[3];
+    bar_colour(col);
+    for (int i = 0; i < n; i++)
+      for (int j = 0; j < nb; j++) {
+        const float g = gain * burst_gain(b[j], pos[i], pos[b[j].c]);
+        for (int c = 0; c < 3; c++) rgb[i][c] += g * (0.6f * col[c] + 0.4f);
+      }
+  }
+
   // Colours (0..1, clipped) of the n bulbs at now_us: (1 - m) wave + m calm. pos: int8 x, y, z (z up).
   void render(int64_t now_us, const int8_t (*pos)[3], int n, const ShowMix& mix, float (*rgb)[3]) const {
     int zmax = 1;
     for (int i = 0; i < n; i++) zmax = pos[i][2] > zmax ? pos[i][2] : zmax;
     float col[3];
-    hsv(hues()[bars_ % 4], 0.9f, col);
+    bar_colour(col);
     const float m = mix.m;
 
     // downbeat band, scaled by the last downbeat's strength
@@ -93,16 +136,8 @@ class WaveShow {
         band_gain = (0.15f + 0.85f * down_s_) * powf(1.f - a / (1.6f * period_), 1.5f);
       }
     }
-    // bursts: the last 3 beats younger than kBurstS; radius and brightness scale with the beat's strength
-    struct Burst { int c; float r, life, core; } b[3];
-    int nb = 0;
-    for (int k = 3 - nbeat_; k < 3; k++) {
-      const float a = (float)(now_us - beat_[k]) * 1e-6f;
-      if (a < 0 || a >= kBurstS) continue;
-      const float l = 1.f - a / kBurstS, sf = 0.12f + 0.88f * str_[k];
-      b[nb++] = {burst_centre(beat_[k], n), 32.f * (1.f - expf(-a / 0.18f)) * (0.6f + 0.4f * str_[k]),
-                 l * l * sf, expf(-a / 0.08f) * sf};
-    }
+    Burst b[3];
+    const int nb = bursts(now_us, n, b);
     // calm show: the band phase is (now mod 8 s) / 8 s from integer microseconds (long uptimes)
     const int64_t period_us = 8000000;
     const float phase = (float)(((now_us % period_us) + period_us) % period_us) / (float)period_us;
@@ -121,12 +156,7 @@ class WaveShow {
           for (int c = 0; c < 3; c++) o[c] += g * col[c];
         }
         for (int j = 0; j < nb; j++) {
-          const int8_t* p = pos[b[j].c];
-          const float dx = (float)(pos[i][0] - p[0]), dy = (float)(pos[i][1] - p[1]),
-                      dz = (float)(pos[i][2] - p[2]);
-          const float d = sqrtf(dx * dx + dy * dy + dz * dz);
-          const float s = (d - b[j].r) / 6.f, q = d / 8.f;
-          const float g = 1.5f * (expf(-s * s) * b[j].life + expf(-q * q) * b[j].core);
+          const float g = burst_gain(b[j], pos[i], pos[b[j].c]);
           for (int c = 0; c < 3; c++) o[c] += g * (0.6f * col[c] + 0.4f);
         }
         for (int c = 0; c < 3; c++) w[c] = fminf(1.f, fmaxf(0.f, o[c]));
