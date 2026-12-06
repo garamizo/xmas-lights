@@ -1,7 +1,7 @@
 // audio_task.h -- I2S microphone capture and the beat tracker on core 0 (board only).
-// INMP441 on the ESP-IDF standard-mode I2S driver (44.1 kHz, 32-bit slots, left channel, 8 x 441-frame DMA;
+// INMP441 on the ESP-IDF standard-mode I2S driver (22 kHz, 32-bit slots, left channel, 8 x 220-frame DMA;
 // -DMIC_SLOT_RIGHT reads the right slot instead, if the left-slot mapping is wrong on the board).
-// Every 441-sample hop goes through music::BeatTracker; beat events go to `events` (depth 16, the oldest is
+// Every 220-sample hop goes through music::BeatTracker; beat events go to `events` (depth 16, the oldest is
 // dropped when full) and every hop overwrites the one-slot `status` mailbox with a music::ShowStatus.
 #pragma once
 #include <freertos/FreeRTOS.h>

@@ -243,7 +243,7 @@ async function api(path, opts = {}) {
 const acts = []  // [context time, beat probability] of the last frames
 let ac, stream, node, sid, t0 = null, queue = [], queued = 0, busy = false, rtt = 0, info = { calm: true }
 async function start() {
-  try { ac = new AudioContext({ sampleRate: 44100 }) } catch { ac = new AudioContext() }
+  try { ac = new AudioContext({ sampleRate: 22000 }) } catch { ac = new AudioContext() }
   const dev = $('dev').value
   const audio = { echoCancellation: false, noiseSuppression: false, autoGainControl: false, channelCount: 1 }
   if (dev) audio.deviceId = { exact: dev }
@@ -282,7 +282,7 @@ async function send() {
     const now = ac.currentTime
     setGate(info.gate, now)
     for (const e of info.events) addEvent(t0 + e.t, e.down, e.period, e.s)
-    for (const a of info.acts) { hops++; acts.push([t0 + hops * 441 / 44100, a]) }
+    for (const a of info.acts) { hops++; acts.push([t0 + hops / 100, a])  // one activation per 10 ms frame }
     while (acts.length > 700) acts.shift()
   } catch (err) { $('stats').textContent = err.message }
   busy = false

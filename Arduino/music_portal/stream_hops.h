@@ -1,21 +1,23 @@
-// stream_hops.h -- turns the phone's audio frames into 441-sample hops on the board clock.
+// stream_hops.h -- turns the phone's audio frames into hops (music::kHop samples) on the board clock.
 // Host-compilable: no Arduino, FreeRTOS or ESP-IDF includes (tests/portal_host.cpp compiles it as is).
 //
 // Three things are kept apart (spec "Stream positions, loss and the board clock"):
-//  - stream position (samples since Start): hop boundaries are at multiples of 441 from position 0 and
+//  - stream position (samples since Start): hop boundaries are at multiples of kHop from position 0 and
 //    loss is counted from positions only (Hop::lost);
-//  - show time t_end_us = origin + end_pos * 1e6 / 44100 (int64, floor), the board clock;
+//  - show time t_end_us = origin + end_pos * 1e6 / kRate (int64, floor), the board clock;
 //  - arrival time of the frame that held the hop's last sample (diagnostics, stale rule).
-// Positions are uint32_t: they wrap after ~27 h of streaming, a session that long is out of scope.
+// Positions are uint32_t: they wrap after ~54 h of streaming (at 22 kHz), a session that long is out of scope.
 #pragma once
 
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
 
+#include "audio_rate.h"
+
 namespace portal {
 
-constexpr int kHop = 441, kRate = 44100, kMaxFrameSamples = 2048;
+constexpr int kHop = music::kHop, kRate = music::kRate, kMaxFrameSamples = 2048;
 constexpr size_t kFrameHeaderBytes = 4;
 constexpr int64_t kStaleUs = 1000000, kStaleCloseUs = 2000000, kDriftWindowUs = 2000000, kDriftStepUs = 2000;
 
@@ -28,7 +30,7 @@ inline bool frame_len_ok(size_t bytes) {
 struct Hop {
   int16_t x[kHop];
   uint32_t gen;
-  uint32_t end_pos;     // stream position after the hop's last sample (a multiple of 441)
+  uint32_t end_pos;     // stream position after the hop's last sample (a multiple of kHop)
   uint32_t lost;        // this hop's start minus the end of the last hop the sink accepted
   int64_t t_end_us;     // show time (board clock) of end_pos
   int64_t arrival_us;   // board clock when the frame holding the hop's last sample arrived

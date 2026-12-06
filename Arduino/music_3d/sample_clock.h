@@ -3,7 +3,7 @@
 //
 // The I2S receive ISR calls on_dma(samples, esp_timer_get_time()) for every DMA completion it handles and
 // on_drop(n) when the driver's queue overflowed and dropped its oldest buffer. Sample k of the stream
-// (dropped samples included) was captured at t_dma - (received_total - k) / 44100 s, so audio that waits in
+// (dropped samples included) was captured at t_dma - (received_total - k) / kClockRate s, so audio that waits in
 // DMA is dated older, never newer. The newest (received_total, t_dma) pair is published with a sequence
 // lock: one writer (the ISR), readers in the audio task retry while it changes.
 //
@@ -25,9 +25,11 @@
 #include <atomic>
 #include <climits>
 
+#include "audio_rate.h"
+
 namespace music {
 
-constexpr int kClockRate = 44100;
+constexpr int kClockRate = kRate;
 
 #define MUSIC_ISR_INLINE inline __attribute__((always_inline))
 
@@ -36,7 +38,7 @@ class SampleClock {
   // Writer (ISR): a DMA completion of `samples` samples handled at `t_us` (the buffer size, from the event).
   MUSIC_ISR_INLINE void on_dma(uint32_t samples, int64_t t_us) {
     if (have_t_ && samples > 0) {
-      // spacing and period in units of 1 / (44100 * 1e6) s: dt_us * 44100 against samples * 1e6 (32 x 32 ->
+      // spacing and period in units of 1 / (kClockRate * 1e6) s: dt_us * kClockRate against samples * 1e6 (32 x 32 ->
       // 64-bit products, inline on the ESP32; the spacing is capped at 10 s, far beyond kMaxMissed buffers)
       const int64_t gap_us = t_us - last_t_;
       const uint32_t dt_us = gap_us <= 0 ? 0u : gap_us > 10000000 ? 10000000u : (uint32_t)gap_us;
@@ -128,7 +130,7 @@ class SampleClock {
 // accounted, so a hop ending after `consumed` samples ends at stream index consumed + dropped.
 class HopAssembler {
  public:
-  static constexpr int kHopSamples = 441;
+  static constexpr int kHopSamples = kHop;
   int fill() const { return fill_; }       // samples of the hop in progress
   bool full() const { return fill_ >= kHopSamples; }
   // `n` samples were read into the hop buffer at fill(). Returns 0, or when the clock counted new drops: the

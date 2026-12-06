@@ -31,9 +31,11 @@ int64_t g_prof_us[5];  // pre (DC, level, AGC), front end, LSTM, DBN, vote + con
 
 namespace music {
 
-static_assert(kHop == model::kHop && kFrame == model::kFrame && kBins == model::kNumBins &&
-                  kBands == model::kNumBands && kFeatures == model::kNumFeatures,
+static_assert(kRate == model::kSampleRate && kHop == model::kHop && kFrame == model::kFrame &&
+                  kBins == model::kNumBins && kBands == model::kNumBands &&
+                  kLiveBands == model::kNumLiveBands && kFeatures == model::kNumFeatures,
               "front-end constants must match model_data.h");
+static_assert(fft::kN == kFrame && fft::kM == kBins, "the FFT's size is the frame's");
 
 FrontEnd::FrontEnd() {
   const double pi = 3.14159265358979323846;
@@ -54,10 +56,10 @@ void FrontEnd::reset_diff() {
   have_prev_ = false;
 }
 
-bool FrontEnd::push_hop(const float* x441) {
-  // The hop overwrites the oldest 441 samples; head_ then points at the new oldest sample.
+bool FrontEnd::push_hop(const float* hop) {
+  // The hop overwrites the oldest kHop samples; head_ then points at the new oldest sample.
   for (int i = 0; i < kHop; i++) {
-    ring_[head_] = x441[i];
+    ring_[head_] = hop[i];
     if (++head_ == kFrame) head_ = 0;
   }
   for (int i = 0, j = head_; i < kFrame; i++) {
@@ -67,7 +69,7 @@ bool FrontEnd::push_hop(const float* x441) {
   fft::rfft_mag(frame_, mag_);
 
   const float* w = model::fb_w;
-  for (int b = 0; b < kBands; b++) {
+  for (int b = 0; b < kLiveBands; b++) {
     const float* m = mag_ + model::fb_start[b];
     const int len = model::fb_len[b];
     float s = 0.f;
@@ -79,6 +81,7 @@ bool FrontEnd::push_hop(const float* x441) {
     feat_[kBands + b] = d > 0.f ? d : 0.f;
     prev_[b] = v;
   }
+  for (int b = kLiveBands; b < kBands; b++) feat_[b] = feat_[kBands + b] = 0.f;  // above 11 kHz: no bins
   have_prev_ = true;
   return true;
 }
@@ -386,8 +389,13 @@ bool DownbeatVote::on_beat(uint32_t) {
 }
 
 namespace {
-constexpr float kDcAlpha = 0.998575f;  // exp(-2 pi 10 / 44100): one-pole high-pass at 10 Hz
-constexpr int kShortGapMax = 44100;    // samples (1 s)
+// exp(-x) for small x (x < 0.01: the 5-term series is exact in float); constexpr, unlike expf.
+constexpr double exp_neg_small(double x) { return 1 - x + x * x / 2 - x * x * x / 6 + x * x * x * x / 24; }
+constexpr double kDcX = 2 * 3.14159265358979323846 * 10 / kRate;
+static_assert(kDcX < 0.01, "the DC filter's series needs a small 2 pi fc / rate");
+constexpr float kDcAlpha = (float)exp_neg_small(kDcX);  // exp(-2 pi 10 / kRate): one-pole high-pass at 10 Hz
+static_assert(kRate != 22000 || (kDcAlpha > 0.99714f && kDcAlpha < 0.99716f), "kDcAlpha at 22 kHz");
+constexpr int kShortGapMax = kRate;  // samples (1 s)
 constexpr int64_t kStormWindowUs = 10000000;
 }  // namespace
 
@@ -486,7 +494,7 @@ void BeatConfidence::stop_step(uint32_t f, float hop_ms) {
   const double fast = 10.0 * log10(mean > 1e-12 ? mean : 1e-12);
   const bool ended_pre = stopped_ && f - stop_frame_ > 200;
   if (!stopped_ || ended_pre) {  // frozen during a stop until it has lasted 2 s
-    const double decayed = ref_ - 3.0 * kHop / 44100.0;
+    const double decayed = ref_ - 3.0 * kHop / kRate;
     ref_ = fast > decayed ? fast : decayed;
   }
   below_ = fast < ref_ - 18.0 ? below_ + 1 : 0;
@@ -549,12 +557,12 @@ void BeatConfidence::score_beat(uint32_t c, uint32_t f, uint32_t f0) {
   else if (sure_ >= 2) calm_ = false;   // quick to regain it
 }
 
-void TrackerFront::step(const float* x441, int64_t t_end_us, FrontFrame* out) {
+void TrackerFront::step(const float* hop, int64_t t_end_us, FrontFrame* out) {
   PROF_START;
   float hp[kHop], buf[kHop];
   double ss = 0;
   for (int i = 0; i < kHop; i++) {
-    float v = x441[i];
+    float v = hop[i];
     if (cfg_.dc_filter) {
       const float y = kDcAlpha * (dc_y_ + v - dc_x_);
       dc_x_ = v;

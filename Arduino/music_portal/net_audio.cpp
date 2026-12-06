@@ -24,7 +24,7 @@ namespace {
 
 constexpr int64_t kSilenceUs = 500000;      // no processed frame this long: publish the safe status
 constexpr uint32_t kFrontStackBytes = 8192;  // front task stack (ESP32 FreeRTOS: in bytes); the front half
-                                             // keeps two 441-float hop buffers on it
+                                             // keeps two kHop-float hop buffers on it
 constexpr uint32_t kBackStackBytes = 4096;   // back task stack (~2.5 kB used)
 constexpr int kFrameQueueDepth = 4;          // frames between the two tasks (40 ms of audio)
 constexpr int kMaxBootAllocs = 16;

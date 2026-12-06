@@ -5,33 +5,34 @@
 
 #include <limits>
 
+#include "audio_rate.h"
 #include "fft.h"
 
 namespace music {
 
-constexpr int kHop = 441;
-constexpr int kFrame = 2048;
-constexpr int kBins = 1024;
-constexpr int kBands = 81;
+constexpr int kFrame = 1024;    // samples per frame (46.5 ms; the network was trained on 2048 at 44.1 kHz)
+constexpr int kBins = 512;      // FFT magnitude bins (no Nyquist)
+constexpr int kBands = 81;      // the network's spectrum inputs
+constexpr int kLiveBands = 74;  // the bands the 22 kHz filterbank fills; inputs kLiveBands..kBands-1 stay 0
 constexpr int kFeatures = 162;
 
-// Audio hops -> features [log10(1 + filterbank spectrum)(81), positive difference(81)] (=madmom).
-// The frame ends at the newest sample of the last pushed hop, so feeding zeros(440) ++ x gives
-// madmom's online frames of x, frame for frame.
+// Audio hops -> features [log10(1 + filterbank spectrum)(81), positive difference(81)] (=madmom at 22 kHz;
+// the window gain 2 is in the filterbank weights). The frame ends at the newest sample of the last pushed
+// hop, so feeding zeros(kHop - 1) ++ x gives madmom's online frames of x, frame for frame.
 class FrontEnd {
  public:
   FrontEnd();
-  void reset_ring();  // zero the 2048-sample frame buffer
+  void reset_ring();  // zero the kFrame-sample frame buffer
   void reset_diff();  // forget the previous spectrum: the next frame's difference is 0
-  // Push 441 new samples; computes mag() and features(). Returns true (a frame is always produced).
-  bool push_hop(const float* x441);
+  // Push kHop new samples; computes mag() and features(). Returns true (a frame is always produced).
+  bool push_hop(const float* hop);
   const float* features() const { return feat_; }  // 162
-  const float* mag() const { return mag_; }        // 1024
+  const float* mag() const { return mag_; }        // kBins
 
  private:
   float ring_[kFrame];      // circular, oldest sample at head_
   int head_ = 0;
-  float window_[kFrame];    // np.hanning(2048)
+  float window_[kFrame];    // np.hanning(kFrame)
   float frame_[kFrame];     // windowed, linear
   float mag_[kBins];
   float feat_[kFeatures];
@@ -98,17 +99,17 @@ class DownbeatVote {
   void reset();
   static constexpr int kPc = 12;
   // The per-frame input, reduced from the frame alone (the tracker's front half computes it, so the
-  // 1024-bin spectrum never has to cross to the back half): bass onset and the normalised chroma.
+  // kBins-bin spectrum never has to cross to the back half): bass onset and the normalised chroma.
   struct FrameSummary {
     float bass;
     float chroma[kPc];  // energy share per pitch class; valid when has_chroma
     bool has_chroma;    // the chroma bins held any energy
   };
-  static void summarize(const float* feat162, const float* mag1024, FrameSummary* out);
+  static void summarize(const float* feat162, const float* mag, FrameSummary* out);
   void on_frame(const FrameSummary& f);
-  void on_frame(const float* feat162, const float* mag1024) {
+  void on_frame(const float* feat162, const float* mag) {
     FrameSummary f;
-    summarize(feat162, mag1024, &f);
+    summarize(feat162, mag, &f);
     on_frame(f);
   }
   bool on_beat(uint32_t frame);  // true = this beat is a downbeat
@@ -234,7 +235,7 @@ struct FrontFrame {
 class TrackerFront {
  public:
   explicit TrackerFront(const TrackerConfig& cfg) : cfg_(cfg) {}
-  void step(const float* x441, int64_t t_end_us, FrontFrame* out);  // out->gap is left untouched
+  void step(const float* hop, int64_t t_end_us, FrontFrame* out);  // out->gap is left untouched
   // The front half of BeatTracker::discontinuity (frame ring, difference state, gap history, counters);
   // returns what the back half must do.
   GapAction discontinuity(uint32_t lost_samples, int64_t t_us);
@@ -296,13 +297,13 @@ class TrackerBack {
 class BeatTracker {
  public:
   explicit BeatTracker(const TrackerConfig& cfg) : front_(cfg), back_(cfg) {}
-  // One 441-sample hop ending at t_end_us. Returns true when *out holds an event.
-  bool push_hop(const float* x441, int64_t t_end_us, BeatEvent* out) {
-    front_.step(x441, t_end_us, &frame_);
+  // One kHop-sample hop ending at t_end_us. Returns true when *out holds an event.
+  bool push_hop(const float* hop, int64_t t_end_us, BeatEvent* out) {
+    front_.step(hop, t_end_us, &frame_);
     return back_.step(frame_, out);
   }
-  // Audio was lost before the next hop (t_us = capture time of the loss). lost <= 44100 samples: short
-  // reset (frame ring and difference state cleared, the frame counter advances by round(lost / 441),
+  // Audio was lost before the next hop (t_us = capture time of the loss). lost <= kRate samples (1 s): short
+  // reset (frame ring and difference state cleared, the frame counter advances by round(lost / kHop),
   // LSTM, DBN and vote kept apart from the vote's partial accumulators). More than that, or the 10th
   // discontinuity within 10 s of capture time: full reset (LSTM, DBN, min-interval rule, vote, beat
   // period; the 10 s window restarts). Level meter, AGC gain and DC filter state are signal state and

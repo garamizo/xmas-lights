@@ -2,7 +2,8 @@
 
 The page (live.html) captures the mic with an AudioWorklet and POSTs ~50 ms float32 chunks here; each
 session runs the madmom-lite pipeline the firmware ports (spec docs/superpowers/specs/2026-12-05-music-3d-design.md):
-DC high-pass -> level meter / silence gate / AGC -> 2048-sample frames every 441 samples -> numpy front end
+DC high-pass -> level meter / silence gate / AGC -> 1024-sample frames every 220 samples (22 kHz; other
+browser rates are resampled) -> numpy front end
 (madmom filterbank tables from model_data.h) -> madmom's int8 beat network, stepped frame by frame ->
 madmom's online DBN -> causal downbeat vote. The reply carries the beats found in that chunk (time since the
 session's first sample, downbeat flag, beat period) and the level/gain/gate; the page draws the wave show.
@@ -31,7 +32,7 @@ TABLES = music.parse_header(HEADER)
 def _filterbank():
     fb = np.zeros((music.NBINS, music.NBANDS), np.float32)
     off = 0
-    for b in range(music.NBANDS):
+    for b in range(music.NBANDS_LIVE):  # the network's inputs NBANDS_LIVE.. stay 0
         s, n = int(TABLES["fb_start"][b]), int(TABLES["fb_len"][b])
         fb[s:s + n, b] = TABLES["fb_w"][off:off + n]
         off += n

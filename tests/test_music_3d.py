@@ -34,7 +34,7 @@ def test_synth_clip_is_deterministic(fix):
     seed = int(fix["seed"])
     x = music.synth_clip(seed)
     assert x.dtype == np.float32
-    assert x.shape == (12 * 44100,)
+    assert x.shape == (12 * music.SR,)
     assert np.abs(x).max() <= 1.0
     assert hashlib.sha256(x.tobytes()).hexdigest() == str(fix["clip_sha256"])
     assert hashlib.sha256(music.synth_clip(seed).tobytes()).hexdigest() == str(fix["clip_sha256"])
@@ -56,24 +56,32 @@ def test_header_parses_back_to_fixture_tables(fix, parsed):
     assert parsed["madmom_commit"] == music.MADMOM_COMMIT
 
 
+def _constexpr(name):
+    m = re.search(rf"^constexpr int {name} = (-?\d+);$", HEADER.read_text(), re.M)
+    assert m, name
+    return int(m.group(1))
+
+
 def test_table_shapes(parsed):
     p = parsed
-    assert (music.SR, music.HOP, music.FRAME, music.NBINS, music.NBANDS, music.NFEAT) == (
-        44100, 441, 2048, 1024, 81, 162)
-    # filterbank: 81 bands, contiguous runs of bins
-    assert p["fb_start"].shape == p["fb_len"].shape == p["band_centre_hz"].shape == (81,)
+    assert (music.SR, music.HOP, music.FRAME, music.NBINS, music.NBANDS, music.NBANDS_LIVE, music.NFEAT) == (
+        22000, 220, 1024, 512, 81, 74, 162)
+    assert (_constexpr("kSampleRate"), _constexpr("kHop"), _constexpr("kFrame"), _constexpr("kNumBins"),
+            _constexpr("kNumBands"), _constexpr("kNumLiveBands")) == (22000, 220, 1024, 512, 81, 74)
+    # filterbank: 74 live bands (the network's inputs 74..80 stay 0), contiguous runs of bins
+    assert p["fb_start"].shape == p["fb_len"].shape == p["band_centre_hz"].shape == (74,)
     assert p["fb_w"].shape == (int(p["fb_len"].sum()),)
-    assert (p["fb_len"] > 0).all() and (p["fb_start"] + p["fb_len"] <= 1024).all()
+    assert (p["fb_len"] > 0).all() and (p["fb_start"] + p["fb_len"] <= 512).all()
     assert np.all(np.diff(p["band_centre_hz"]) > 0)
     nb = int(p["bass_bands"])
-    assert 0 < nb < 81 and p["band_centre_hz"][nb - 1] <= 200 < p["band_centre_hz"][nb]
-    # chroma map: 1024 bins, -1 outside 60 Hz..5 kHz, pitch classes 0..11 inside
+    assert 0 < nb < 74 and p["band_centre_hz"][nb - 1] <= 200 < p["band_centre_hz"][nb]
+    # chroma map: 512 bins, -1 outside 60 Hz..5 kHz, pitch classes 0..11 inside
     pc = p["chroma_pc"]
-    assert pc.shape == (1024,) and pc.dtype == np.int8
+    assert pc.shape == (512,) and pc.dtype == np.int8
     assert pc.min() == -1 and pc.max() == 11 and set(np.unique(pc)) == set(range(-1, 12))
-    f = np.arange(1024) * 44100 / 2048
+    f = np.arange(512) * 22000 / 1024
     assert np.all((pc >= 0) == ((f >= 60) & (f <= 5000)))
-    assert pc[round(440 * 2048 / 44100)] == 9  # A4 -> A
+    assert pc[round(440 * 1024 / 22000)] == 9  # A4 -> A
     # network: 3 LSTM layers of 25 (inputs 162, 25, 25), gates (input, forget, cell, output)
     for layer, nin in enumerate((162, 25, 25)):
         assert p[f"lstm{layer}_w"].shape == (4, nin, 25) and p[f"lstm{layer}_w"].dtype == np.int8
@@ -135,6 +143,65 @@ def test_dbn_compact_rejects_a_non_block_model(fix):
     full["dbn_beat"][5] = 1 - full["dbn_beat"][5]  # a beat state outside its block's leading run
     with pytest.raises(AssertionError):
         music.dbn_compact(full)
+
+
+def _madmom_bank(sr, frame):
+    pytest.importorskip("madmom")
+    from madmom.audio.filters import LogarithmicFilterbank
+    from madmom.audio.stft import fft_frequencies
+    return LogarithmicFilterbank(fft_frequencies(frame // 2, sr), num_bands=12, fmin=30, fmax=17000, fref=440,
+                                 norm_filters=True, unique_filters=True)
+
+
+def test_filterbank_bands_match_44k(parsed):
+    """The 22 kHz bank (madmom's own, for 512 bins of 21.48 Hz) keeps 74 of the 81 bands the network was
+    trained on, each within 60 cents of its 44.1 kHz centre (measured: 53 at most)."""
+    c44 = np.asarray(_madmom_bank(44100, 2048).center_frequencies)
+    c22 = parsed["band_centre_hz"].astype(np.float64)
+    assert len(c22) == 74 and len(c44) == 81
+    assert np.abs(1200 * np.log2(c22 / c44[:74])).max() < 60
+
+
+def test_window_gain_folded(parsed):
+    """The exported weights are exactly 2 x madmom's 22 kHz bank: frames half as long give spectra half as
+    large, and the gain restores the level the network was trained on."""
+    bank = np.asarray(_madmom_bank(22000, 1024), np.float32)
+    got = np.zeros((512, 74), np.float32)
+    off = 0
+    for b in range(74):
+        s, n = int(parsed["fb_start"][b]), int(parsed["fb_len"][b])
+        got[s:s + n, b] = parsed["fb_w"][off:off + n]
+        off += n
+    assert np.array_equal(got, np.float32(2) * bank)
+
+
+def test_window_gain_matches_44k():
+    """A tone gives the same level in its band at 22 kHz (the reference chain, gain 2) as madmom at
+    44.1 kHz. Measured 2026-12-05: gain 2 errs <= 0.027 there, gain 1 >= 0.24."""
+    pytest.importorskip("madmom")
+    from madmom.audio.signal import FramedSignalProcessor, Signal
+    from madmom.audio.spectrogram import FilteredSpectrogramProcessor, LogarithmicSpectrogramProcessor
+    from madmom.audio.filters import LogarithmicFilterbank
+    from madmom.audio.stft import ShortTimeFourierTransformProcessor
+
+    def spec44(x):
+        f = FramedSignalProcessor(frame_size=2048, hop_size=441, origin="online")(
+            Signal(x, sample_rate=44100, num_channels=1))
+        s = FilteredSpectrogramProcessor(filterbank=LogarithmicFilterbank, num_bands=12, fmin=30, fmax=17000,
+                                         norm_filters=True, unique_filters=True)(
+            ShortTimeFourierTransformProcessor()(f))
+        return np.asarray(LogarithmicSpectrogramProcessor(mul=1, add=1)(s))
+
+    for f0 in (100, 440, 1000, 3000):
+        for amp in (0.1, 0.5):
+            a = spec44((amp * np.sin(2 * np.pi * f0 * np.arange(44100) / 44100)).astype(np.float32))[20:]
+            b = music.reference_features((amp * np.sin(2 * np.pi * f0 * np.arange(22000) / 22000))
+                                         .astype(np.float32))[20:, :music.NBANDS]
+            n = min(len(a), len(b))
+            band = int(a[:n].mean(axis=0).argmax())
+            err = np.abs(a[:n, band] - b[:n, band]).max()
+            assert err < 0.05, (f0, amp, band, err)
+            assert (b[:, 74:] == 0).all()
 
 
 def test_fixture_contents(fix):
@@ -206,6 +273,18 @@ def test_fft_matches_numpy(host):
     assert got.shape == ref.shape
     rel = np.abs(got - ref).max(axis=1) / ref.max(axis=1)
     assert rel.max() < 1e-5, rel
+
+
+@needs_cxx
+def test_fft_portable_sanitized(tmp_path):
+    """The portable FFT (the host build; the board uses ESP-DSP) at the new size under ASan/UBSan: no
+    out-of-bounds access, and the spectra still match numpy."""
+    exe = music.build_host(tmp_path, extra_flags=("-fsanitize=address,undefined", "-fno-omit-frame-pointer",
+                                                  "-fno-sanitize-recover=all"))
+    frames = np.random.default_rng(2).standard_normal((20, music.FRAME)).astype(np.float32)
+    got = music.run_host(exe, "fft", frames, cols=music.NBINS)
+    ref = np.abs(np.fft.rfft(frames.astype(np.float64), axis=1)[:, :music.NBINS])
+    assert (np.abs(got - ref).max(axis=1) / ref.max(axis=1)).max() < 1e-5
 
 
 @needs_cxx
@@ -336,14 +415,14 @@ def test_twin_vote_rejects_unknown_meter(fix, parsed):
 @needs_cxx
 def test_driver_rejects_unknown_key(host, tmp_path):
     f = tmp_path / "a.f32"
-    f.write_bytes(np.zeros(441, "<f4").tobytes())
+    f.write_bytes(np.zeros(music.HOP, "<f4").tobytes())
     r = __import__("subprocess").run([str(host), "track", str(f), str(tmp_path / "o.f32"), "bogus=1"])
     assert r.returncode == 2
 
 
 # --- Task 6: level meter, gate, AGC, DC filter, discontinuities ------------------------------------------
 
-SR = 44100
+SR = music.SR
 
 
 def _kick_tone(seconds, rms_dbfs, square=False, bpm=128):
@@ -450,7 +529,7 @@ def test_short_gap_keeps_state(host):
     x = GAP_AUDIO()
     base = _gap(host, x)
     g = 800
-    r = _gap(host, x, gap_at=g, lost=2205)
+    r = _gap(host, x, gap_at=g, lost=5 * music.HOP)  # 50 ms
     assert r[g, 0] == base[g - 1, 0] + 5
     assert r[g, 2] == 0 and r[g, 1] == 0
     assert r[g, 3] == base[g - 1, 3] > 0
@@ -460,7 +539,7 @@ def test_short_gap_keeps_state(host):
 
 @needs_cxx
 def test_long_gap_resets_all(host):
-    r = _gap(host, GAP_AUDIO(), gap_at=800, lost=88200)
+    r = _gap(host, GAP_AUDIO(), gap_at=800, lost=2 * music.SR)
     assert r[799, 3] > 0 and r[799, 0] == 800
     assert r[800, 0] == 0 and r[800, 1] == 1 and r[800, 2] == 1 and r[800, 3] == 0
     assert r[800, 6] == 1
@@ -468,19 +547,19 @@ def test_long_gap_resets_all(host):
 
 @needs_cxx
 def test_discontinuity_storm(host):
-    r = _gap(host, GAP_AUDIO(), gap_at=100, gap_every=100, gap_count=10, lost=441)
+    r = _gap(host, GAP_AUDIO(), gap_at=100, gap_every=100, gap_count=10, lost=music.HOP)
     resets = np.flatnonzero(r[:, 0] == 0)
     assert len(resets) == 1 and r[-1, 6] == 1 and r[-1, 5] == 10
     # nine short gaps (frame advances by 1 each), then the 10th resets
     assert r[resets[0] - 1, 6] == 0
     # 11 gaps would restart the window: the 11th after a full reset is short again
-    r2 = _gap(host, GAP_AUDIO(), gap_at=50, gap_every=50, gap_count=11, lost=441)
+    r2 = _gap(host, GAP_AUDIO(), gap_at=50, gap_every=50, gap_count=11, lost=music.HOP)
     assert r2[-1, 6] == 1 and r2[-1, 5] == 11
 
 
 @needs_cxx
 def test_slow_gaps_are_not_a_storm(host):
-    r = _gap(host, _kick_tone(12, -20), gap_at=100, gap_every=120, gap_count=9, lost=441)
+    r = _gap(host, _kick_tone(12, -20), gap_at=100, gap_every=120, gap_count=9, lost=music.HOP)
     assert r[-1, 6] == 0 and r[-1, 5] == 9  # 9 gaps, then none: never 10
 
 
@@ -914,7 +993,7 @@ def test_conf_gaps(host, conf_runs, clip):
     b = int(np.flatnonzero(d["reported"][400:])[0]) + 400  # a beat well inside the music
     # short gap 2 frames after the beat: it would have been scored at hop b + 3
     base = _gap_conf(host, clip)
-    r = _gap_conf(host, clip, gap_at=b + 3, lost=441)
+    r = _gap_conf(host, clip, gap_at=b + 3, lost=music.HOP)
     before, after = r[b + 2], r[b + 3]  # hop b + 2's row, then the row written right after the gap
     assert before[14] == 1 and before[13] > 100  # pending, history full
     assert after[14] == 0 and after[13] == 0 and after[17] == 1
@@ -924,8 +1003,8 @@ def test_conf_gaps(host, conf_runs, clip):
     assert base[b + 3, 10] != base[b + 2, 10], "without the gap the beat is scored at b + 3"
     assert r[b + 4, 10] == before[10] and r[b + 4, 13] == 1, "no score spans the gap"
     # full reset while stopped
-    x = np.concatenate([clip[:8 * 44100], music.noise_clip(6, -50)])
-    r = _gap_conf(host, x, gap_at=1000, lost=88200)
+    x = np.concatenate([clip[:8 * music.SR], music.noise_clip(6, -50)])
+    r = _gap_conf(host, x, gap_at=1000, lost=2 * music.SR)
     before, after = r[999], r[1000]
     assert before[8] == 1 and before[9] == 0 and before[7] == 0 and before[10] > 0.3
     assert after[8] == 0 and after[9] == 0 and after[12] == -120 and after[7] == 1
@@ -963,7 +1042,7 @@ def test_confact_gaps_match_twin(host):
 
 @needs_cxx
 def test_conf_digital_silence(host, clip):
-    x = np.concatenate([np.zeros(3 * 44100, np.float32), clip])
+    x = np.concatenate([np.zeros(3 * music.SR, np.float32), clip])
     d = music.run_conf(host, x)
     assert all(np.isfinite(v).all() for v in d.values())
     r = _gap_conf(host, x)
@@ -986,14 +1065,17 @@ def _clock(host, script, with_dropped=False):
     return (t, rows[:, 2], rows[:, 3]) if with_dropped else (t, rows[:, 2])
 
 
-def _behind_script(nbuf, lag, drop_at=None, reads=(441,)):
+H = music.HOP  # one DMA buffer = one hop
+
+
+def _behind_script(nbuf, lag, drop_at=None, reads=(H,)):
     """DMA buffers every 10 ms; the reader starts `lag` buffers behind; optional drop after buffer drop_at."""
     s = []
     for i in range(nbuf):
         t = 1_000_000 + 10_000 * (i + 1)
-        s.append((1, 441, t))
+        s.append((1, H, t))
         if drop_at is not None and i == drop_at:
-            s.append((2, 441, 0))
+            s.append((2, H, 0))
         if i >= lag:
             s += [(3, r, 0) for r in reads]
     return s
@@ -1010,22 +1092,22 @@ def test_sample_clock(host):
     newest = t0 + 10_000 * np.arange(5, 15)
     assert np.array_equal(t, newest - 40_000) and not lost.any()
     assert np.array_equal(t, t0 + 10_000 * np.arange(1, 11))
-    # partial reads (100 + 341 samples) give the same times as whole hops
-    t2, _ = _clock(host, _behind_script(14, 4, reads=(100, 341)))
+    # partial reads (100 + 120 samples) give the same times as whole hops
+    t2, _ = _clock(host, _behind_script(14, 4, reads=(100, H - 100)))
     assert np.array_equal(t2, t)
-    # a drop of 441 samples (the oldest queued buffer) moves every later hop exactly 10 ms later. The read
+    # a drop of one buffer (one hop) (the oldest queued buffer) moves every later hop exactly 10 ms later. The read
     # that sees the drop is discarded with it (it cannot tell which side of the gap its samples are on).
     td, lost = _clock(host, _behind_script(14, 4, drop_at=7))
     k = 3  # hops completed before the drop is seen (reads after buffers 4, 5, 6)
     assert len(td) == len(t) - 1
     assert np.array_equal(td[:k], t[:k])
-    assert lost[k] == 441 + 441 and not np.delete(lost, k).any()
+    assert lost[k] == H + H and not np.delete(lost, k).any()
     assert np.array_equal(td[k:], t[k + 1:] + 10_000)
     # a drop seen in the middle of a hop discards the partial hop with it (lost = drop + partial hop)
-    s = [(1, 441, t0 + 10_000), (3, 100, 0), (1, 441, t0 + 20_000), (2, 441, 0), (3, 341, 0),
-         (1, 441, t0 + 30_000), (3, 441, 0)]
+    s = [(1, H, t0 + 10_000), (3, 100, 0), (1, H, t0 + 20_000), (2, H, 0), (3, H - 100, 0),
+         (1, H, t0 + 30_000), (3, H, 0)]
     t, lost = _clock(host, s)
-    assert len(t) == 1 and lost[0] == 441 + 441
+    assert len(t) == 1 and lost[0] == H + H
     assert t[0] == t0 + 30_000  # the read index skipped the dropped buffer: 3 buffers in, 3 accounted
 
 
@@ -1036,25 +1118,25 @@ def test_sample_clock_coalesced_completions(host):
     buffers), the hops after the gap keep their real capture times, and the read that sees the drop is
     discarded with it (as for any drop: its samples may lie on either side of the gap)."""
     t0 = 1_000_000
-    s = [(1, 441, t0 + 10_000), (3, 441, 0), (1, 441, t0 + 20_000), (3, 441, 0),
-         (1, 441, t0 + 50_000), (3, 441, 0),  # buffers at 30 and 40 ms lost inside the driver
-         (1, 441, t0 + 60_000), (3, 441, 0), (1, 441, t0 + 70_000), (3, 441, 0)]
+    s = [(1, H, t0 + 10_000), (3, H, 0), (1, H, t0 + 20_000), (3, H, 0),
+         (1, H, t0 + 50_000), (3, H, 0),  # buffers at 30 and 40 ms lost inside the driver
+         (1, H, t0 + 60_000), (3, H, 0), (1, H, t0 + 70_000), (3, H, 0)]
     t, lost, dropped = _clock(host, s, with_dropped=True)
     assert list(t - t0) == [10_000, 20_000, 60_000, 70_000]
-    assert list(lost) == [0, 0, 2 * 441 + 441, 0]
-    assert list(dropped) == [0, 0, 2 * 441, 2 * 441]  # a discontinuity of two buffers
+    assert list(lost) == [0, 0, 2 * H + H, 0]
+    assert list(dropped) == [0, 0, 2 * H, 2 * H]  # a discontinuity of two buffers
     # the gap span from the capture times agrees with the counted loss
-    assert _gap_span(host, [(t0 + 20_000, t0 + 60_000, int(lost[2]))]) == [3 * 441]
+    assert _gap_span(host, [(t0 + 20_000, t0 + 60_000, int(lost[2]))]) == [3 * H]
     # ISR jitter is not a loss: a callback 4 ms late (1.4 periods, then 0.6) and a buffer of another size
-    s = [(1, 441, t0 + 10_000), (3, 441, 0), (1, 441, t0 + 24_000), (3, 441, 0), (1, 441, t0 + 30_000),
-         (3, 441, 0), (1, 882, t0 + 50_000), (3, 882, 0), (1, 882, t0 + 70_000), (3, 882, 0)]
+    s = [(1, H, t0 + 10_000), (3, H, 0), (1, H, t0 + 24_000), (3, H, 0), (1, H, t0 + 30_000),
+         (3, H, 0), (1, 2 * H, t0 + 50_000), (3, 2 * H, 0), (1, 2 * H, t0 + 70_000), (3, 2 * H, 0)]
     t, lost, dropped = _clock(host, s, with_dropped=True)
     assert list(t - t0) == [10_000, 24_000, 30_000, 40_000, 50_000, 60_000, 70_000]
     assert not lost.any() and not dropped.any()
     # 2.6 periods -> round(2.6) - 1 = 2 buffers missed; 1.6 -> 1
-    s = [(1, 441, t0 + 10_000), (1, 441, t0 + 36_000), (1, 441, t0 + 52_000)]
-    _, _, dropped = _clock(host, s + [(3, 441, 0)] * 3 + [(1, 441, t0 + 62_000), (3, 441, 0)], with_dropped=True)
-    assert dropped[-1] == 3 * 441
+    s = [(1, H, t0 + 10_000), (1, H, t0 + 36_000), (1, H, t0 + 52_000)]
+    _, _, dropped = _clock(host, s + [(3, H, 0)] * 3 + [(1, H, t0 + 62_000), (3, H, 0)], with_dropped=True)
+    assert dropped[-1] == 3 * H
 
 
 def _gap_span(host, cases):
@@ -1069,15 +1151,17 @@ def test_gap_span(host):
     t0 = 5_000_000
     got = _gap_span(host, [
         (t0, t0 + 10_000, 0),          # adjacent hops: nothing lost
-        (t0, t0 + 40_000, 1323),       # 3 buffers lost, counted
-        (t0, t0 + 40_000, 0),          # a stalled clock or re-created channel: the times give the loss
-        (t0, t0 + 15_000, 0),          # truncated to whole samples: 661 - 441
-        (t0, t0 + 10_000, 882),        # the counted samples are a floor
-        (t0 + 1_000_000, t0, 441),     # the clock restarted (times went back): the counted samples
-        (t0, t0 + 3_600_000_000, 0),   # an hour
-        (t0, t0 + 86_400_000_000, 0),  # a day: clamped to INT32_MAX (a full reset anyway)
+        (t0, t0 + 40_000, 3 * H),       # 3 buffers lost, counted
+        (t0, t0 + 40_000, 0),           # a stalled clock or re-created channel: the times give the loss
+        (t0, t0 + 15_000, 0),           # truncated to whole samples: 330 - 220
+        (t0, t0 + 10_000, 2 * H),       # the counted samples are a floor
+        (t0 + 1_000_000, t0, H),        # the clock restarted (times went back): the counted samples
+        (t0, t0 + 3_600_000_000, 0),    # an hour
+        (t0, t0 + 86_400_000_000, 0),   # a day: 1,900,799,780 at 22 kHz, below INT32_MAX
+        (t0, t0 + 172_800_000_000, 0),  # two days: clamped to INT32_MAX (a full reset anyway)
     ])
-    assert got == [0, 1323, 1323, 220, 882, 441, 3_600 * 44_100 - 441, 2**31 - 1]
+    assert got == [0, 3 * H, 3 * H, 110, 2 * H, H, 3_600 * music.SR - H, 86_400 * music.SR - H, 2**31 - 1]
+    assert (H, music.SR) == (220, 22000)
 
 
 def test_core_has_no_board_includes():
@@ -1096,9 +1180,9 @@ def test_core_has_no_board_includes():
 @needs_cxx
 @pytest.mark.parametrize("gaps", [
     {},                                                          # no gap
-    dict(gap_at=300, gap_every=400, gap_count=3, lost=441 * 3),  # short gaps
+    dict(gap_at=300, gap_every=400, gap_count=3, lost=3 * music.HOP),  # short gaps
     dict(gap_at=500, lost=50000),                                # a long gap: full reset
-    dict(gap_at=200, gap_every=60, gap_count=11, lost=441),      # a storm: the 10th is a full reset
+    dict(gap_at=200, gap_every=60, gap_count=11, lost=music.HOP),  # a storm: the 10th is a full reset
 ])
 def test_split_pipeline_matches_sequential(host, fix, gaps):
     """The portal runs the tracker's front half (core 0) and back half (core 1) with frames in flight

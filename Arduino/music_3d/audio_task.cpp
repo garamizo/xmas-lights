@@ -1,12 +1,12 @@
 // audio_task.cpp -- I2S capture, sample clock and the beat tracker on core 0 (board only).
 //
 // Capture: ESP-IDF standard-mode I2S (not Arduino's I2SClass, whose DMA depth is fixed at 6 x 240 frames),
-// Philips, 44.1 kHz, 32-bit slots, mono left (-DMIC_SLOT_RIGHT: right), 8 DMA buffers of 441 frames (80 ms
+// Philips, 22 kHz (music::kRate), 32-bit slots, mono left (-DMIC_SLOT_RIGHT: right), 8 DMA buffers of one hop (80 ms
 // of slack for WiFi bursts on core 0); SD has the pull-down the INMP441 datasheet asks for, so a pulled
 // data wire reads zeros (gate closed, warm white). The receive ISR stamps every completion into the
 // SampleClock (sequence lock; a completion arriving more than 1.5 buffer periods late is a coalesced one
 // and the buffers it hides count as dropped) and counts queue overflows (the driver then drops its oldest
-// buffer). The task reads until it holds one 441-sample hop (50 ms read timeout) and dates the hop from the
+// buffer). The task reads until it holds one hop (220 samples; 50 ms read timeout) and dates the hop from the
 // clock, so a backlog makes hops older, never newer.
 //
 // Gaps: a drop, a read error or a timeout discards the partial hop and marks a discontinuity; it is applied
@@ -39,7 +39,7 @@ namespace {
 
 constexpr int kHop = music::HopAssembler::kHopSamples;
 constexpr uint32_t kDmaDesc = 8;
-constexpr uint32_t kDmaFrames = 441;  // one hop per DMA buffer
+constexpr uint32_t kDmaFrames = kHop;  // one hop per DMA buffer
 constexpr int64_t kUnavailableUs = 500000;  // no hop this long: publish the safe status
 constexpr int64_t kRecreateUs = 2000000;    // no hop this long: delete the channel and re-create it
 constexpr int64_t kRetryUs = 5000000;       // between init attempts
@@ -115,7 +115,7 @@ bool start_channel() {
   const char* step = "i2s_new_channel";
   if (e == ESP_OK) {
     i2s_std_config_t sc = {
-        .clk_cfg = I2S_STD_CLK_DEFAULT_CONFIG(44100),
+        .clk_cfg = I2S_STD_CLK_DEFAULT_CONFIG(music::kRate),
         .slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_32BIT, I2S_SLOT_MODE_MONO),
         .gpio_cfg = {.mclk = I2S_GPIO_UNUSED,
                      .bclk = (gpio_num_t)MIC_SCK,

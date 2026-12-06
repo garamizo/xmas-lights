@@ -21,6 +21,7 @@ needs_cxx = pytest.mark.skipif(not shutil.which("c++"), reason="needs a host C++
 
 T0 = 5_000_000_000  # board-clock arrival of the first frame [us]; > 2^32 so the hi/lo split matters
 HOP_US = 10_000
+H = music.HOP  # samples per hop (220 at 22 kHz)
 
 
 @pytest.fixture(scope="session")
@@ -76,17 +77,17 @@ _frames = _frames_raw
 def contiguous_frames(seed, seconds, max_len=2048):
     """Contiguous frames of random length 1..max_len covering `seconds`, each arriving at its end's real time."""
     rng = np.random.default_rng(seed)
-    total, at, script = int(seconds * 44100), 0, []
+    total, at, script = int(seconds * music.SR), 0, []
     while at < total:
         n = int(min(rng.integers(1, max_len + 1), total - at))
         at += n
-        script.append((at - n, n, T0 + at * 1_000_000 // 44100, 1))
+        script.append((at - n, n, T0 + at * 1_000_000 // music.SR, 1))
     return script
 
 
 def twenty_ms(k0, k1, arrival_of):
-    """Frames k0..k1-1 of 882 samples (20 ms) with arrival_of(k)."""
-    return [(882 * k, 882, arrival_of(k), 1) for k in range(k0, k1)]
+    """Frames k0..k1-1 of 2 hops (20 ms) with arrival_of(k)."""
+    return [(2 * H * k, 2 * H, arrival_of(k), 1) for k in range(k0, k1)]
 
 
 def stalled_frames(stall_ms):
@@ -106,15 +107,15 @@ def test_frame_len_ok(portal_host):
 def test_random_frames_give_hops_on_the_grid(portal_host):
     rows = _frames(portal_host, contiguous_frames(seed=1, seconds=10))
     assert len(rows.end_pos) == 1000
-    assert list(rows.end_pos) == [441 * (k + 1) for k in range(len(rows.end_pos))]
-    assert not rows.lost.any() and (rows.x0 == (rows.end_pos - 441) & 0x7fff).all()
+    assert list(rows.end_pos) == [H * (k + 1) for k in range(len(rows.end_pos))]
+    assert not rows.lost.any() and (rows.x0 == (rows.end_pos - H) & 0x7fff).all()
     assert (rows.x440 == (rows.end_pos - 1) & 0x7fff).all()
     assert not rows.codes
 
 
 @needs_cxx
 def test_batched_frame_hops_are_10ms_apart(portal_host):
-    rows = _frames(portal_host, [(0, 882, T0, 1)])
+    rows = _frames(portal_host, [(0, 2 * H, T0, 1)])
     assert rows.t_end[1] - rows.t_end[0] == HOP_US and (rows.arrival == T0).all()
     assert rows.t_end[1] == T0  # the origin is anchored so that the frame end maps to its arrival
 
@@ -123,29 +124,31 @@ def test_batched_frame_hops_are_10ms_apart(portal_host):
 def test_delivery_stall_is_not_loss(portal_host):
     # script (1.5 s) is shorter than one 2 s drift window, so no drift correction can fire
     rows = _frames(portal_host, stalled_frames(stall_ms=500))
-    origin = T0  # first frame: 882 samples (20 ms) arriving at T0 + 20 ms
+    origin = T0  # first frame: 2 hops (20 ms) arriving at T0 + 20 ms
     assert not rows.lost.any() and not rows.codes
-    assert (rows.t_end == origin + rows.end_pos * 1_000_000 // 44_100).all()
+    assert (rows.t_end == origin + rows.end_pos * 1_000_000 // music.SR).all()
     assert (np.diff(rows.t_end) == HOP_US).all()
     assert (rows.arrival - rows.t_end).max() >= 490_000
 
 
 @needs_cxx
 def test_jump_with_partial_hop_counts_from_positions(portal_host):
-    rows = _frames(portal_host, [(0, 600, T0, 1), (1000, 800, T0 + 30_000, 1)])
-    assert list(rows.end_pos) == [441, 1764] and list(rows.lost) == [0, 1323 - 441]
+    # frame 1 ends mid-hop (samples 220..299 never complete a hop); frame 2 starts at 500, so the hop
+    # 440..659 is incomplete too; the next whole hop is 660..879
+    rows = _frames(portal_host, [(0, 300, T0, 1), (500, 400, T0 + 30_000, 1)])
+    assert list(rows.end_pos) == [220, 880] and list(rows.lost) == [0, 660 - 220]
 
 
 @needs_cxx
 def test_refused_hops_add_to_next_loss(portal_host):
-    rows = _frames(portal_host, [(0, 441, T0, 1), (441, 882, T0 + 20_000, 0), (1323, 441, T0 + 30_000, 1)])
-    assert list(rows.end_pos) == [441, 1764] and list(rows.lost) == [0, 882]
+    rows = _frames(portal_host, [(0, 220, T0, 1), (220, 440, T0 + 20_000, 0), (660, 220, T0 + 30_000, 1)])
+    assert list(rows.end_pos) == [220, 880] and list(rows.lost) == [0, 440]  # the two refused hops
 
 
 @needs_cxx
 def test_backwards_frame_is_rejected(portal_host):
-    out = _frames_raw(portal_host, [(0, 882, T0, 1), (441, 441, T0 + 10_000, 1)])
-    assert out.codes == [1] and list(out.end_pos) == [441, 882]
+    out = _frames_raw(portal_host, [(0, 440, T0, 1), (220, 220, T0 + 10_000, 1)])
+    assert out.codes == [1] and list(out.end_pos) == [220, 440]
 
 
 def _drift_script(seed, ppm, seconds=60):
@@ -157,12 +160,12 @@ def _drift_script(seed, ppm, seconds=60):
         ideal = (k + 1) * 20_000 * (1 + ppm * 1e-6)
         arr = max(prev, T0 + int(ideal) + int(rng.integers(0, 80_001)))
         prev = arr
-        script.append((882 * k, 882, arr, 1))
+        script.append((2 * H * k, 2 * H, arr, 1))
     return script
 
 
 def _origins(rows):
-    return rows.t_end - rows.end_pos * 1_000_000 // 44_100
+    return rows.t_end - rows.end_pos * 1_000_000 // music.SR
 
 
 @needs_cxx
@@ -218,13 +221,13 @@ def test_stall_burst_drops_stale_and_closes(portal_host):
     assert ((rows.arrival - rows.t_end) <= 1_000_000).all()  # nothing stale is emitted
     first = int(np.flatnonzero(rows.arrival >= burst_at)[0])  # the first hop emitted from the burst
     assert (rows.lost[:first] == 0).all()
-    assert rows.lost[first] > 0 and rows.lost[first] % 441 == 0
-    assert (rows.end_pos[first] - 441 - rows.lost[first]) == rows.end_pos[first - 1]
-    dropped_end = rows.end_pos[first] - 441  # the last dropped hop: stale, dated on the grid from origin T0
-    assert burst_at - (T0 + dropped_end * 1_000_000 // 44_100) > 1_000_000
+    assert rows.lost[first] > 0 and rows.lost[first] % H == 0
+    assert (rows.end_pos[first] - H - rows.lost[first]) == rows.end_pos[first - 1]
+    dropped_end = rows.end_pos[first] - H  # the last dropped hop: stale, dated on the grid from origin T0
+    assert burst_at - (T0 + dropped_end * 1_000_000 // music.SR) > 1_000_000
     assert rows.arrival[first] - rows.t_end[first] <= 1_000_000
     assert (rows.lost[first + 1:] == 0).all()  # later hops, burst and on-time frames alike, are contiguous
-    assert rows.end_pos[-1] == 882 * 175
+    assert rows.end_pos[-1] == 2 * H * 175
     # (b) frames keep arriving every 20 ms but 1.2 s late for 2.1 s
     script, arrival = _stale_script(None)
     want = _first_close(arrival, 10, 200)
@@ -244,7 +247,7 @@ def test_stall_burst_drops_stale_and_closes(portal_host):
 @needs_cxx
 def test_frames_give_the_same_beats_as_hops(host, portal_host, fix):
     x = music.synth_clip(int(fix["seed"]))  # 12 s, 128 bpm 4/4; default config, no zero prefix (unlike _track)
-    x = x[: len(x) // 441 * 441]
+    x = x[: len(x) // H * H]
     q = np.clip(np.round(x * 32768), -32768, 32767).astype(np.float32) / 32768
     ref = music.run_host(host, "track", q, cols=3)
     assert len(ref) > 10
@@ -266,17 +269,17 @@ def _consume(exe, audio, script, **kw):
 
 def _quantised(fix):
     x = music.synth_clip(int(fix["seed"]))
-    x = x[: len(x) // 441 * 441]
+    x = x[: len(x) // H * H]
     return np.clip(np.round(x * 32768), -32768, 32767).astype(np.float32) / 32768
 
 
 @needs_cxx
 def test_consume_matches_track(host, portal_host, fix):
     x = music.synth_clip(int(fix["seed"]))
-    x = x[: len(x) // 441 * 441]
+    x = x[: len(x) // H * H]
     ref = music.run_host(portal_host, "track", x, cols=3, seed=1, max=2048)
     q = _quantised(fix)
-    nh = len(q) // 441
+    nh = len(q) // H
     out = _consume(portal_host, q, [("live", 1)] + [("hop", 1, 0)] * nh)
     assert out[:, 0].all()
     assert out[0, 1] == 1 and not out[1:, 1].any()
@@ -287,7 +290,7 @@ def test_consume_matches_track(host, portal_host, fix):
 @needs_cxx
 def test_consume_new_generation_fences_old_hops(portal_host, fix):
     q = _quantised(fix)
-    nh = len(q) // 441
+    nh = len(q) // H
     n1 = 800  # the first 8 s as generation 1
     script = [("live", 1)] + [("hop", 1, 0)] * n1 + [("live", 2)] + [("hop", 1, 0)] * 5
     script += [("seek", 0)] + [("hop", 2, 0)] * nh
@@ -308,7 +311,7 @@ def test_consume_new_generation_fences_old_hops(portal_host, fix):
 @needs_cxx
 def test_consume_loss_gives_short_discontinuity(portal_host, fix):
     q = _quantised(fix)
-    script = [("live", 1)] + [("hop", 1, 0)] * 300 + [("hop", 1, 882)] + [("hop", 1, 0)] * 10
+    script = [("live", 1)] + [("hop", 1, 0)] * 300 + [("hop", 1, 2 * H)] + [("hop", 1, 0)] * 10
     out = _consume(portal_host, q, script)
     assert out[299, 3] == 0 and out[300, 3] == 1
     assert out[:, 4].max() == 0 and out[-1, 3] == 1
@@ -336,9 +339,9 @@ def test_stats_json_roundtrip(portal_host):
     assert (j["contrast"], j["periodicity"], j["strength"], j["meter"]) == (0.4, 0.5, 0.75, 3)
     assert (j["discontinuities"], j["full_resets"]) == (7, 2)
     assert j["th"] == [0.30, 0.35, 8, 2]
-    assert j["acts"] == [[441, 0.125], [882, 0.5], [1323, 0.999]]
-    assert j["events"] == [{"pos": 882, "down": True, "period": 0.4688, "s": 0.8},
-                           {"pos": 1323, "down": False, "period": 0.4688, "s": 0.5}]
+    assert j["acts"] == [[H, 0.125], [2 * H, 0.5], [3 * H, 0.999]]
+    assert j["events"] == [{"pos": 2 * H, "down": True, "period": 0.4688, "s": 0.8},
+                           {"pos": 3 * H, "down": False, "period": 0.4688, "s": 0.5}]
     assert j["board"] == {
         "hop_mean_ms": 1.5, "hop_max_ms": 4.25, "heap_free": 100000, "heap_min": 90000, "heap_largest": 60000,
         "stack_free": 2000, "fps": 59.5, "draw_p99_ms": 3.5, "draw_max_ms": 6.0, "age_p95_ms": 12.5,
@@ -355,7 +358,7 @@ def test_stats_json_too_small_buffer(portal_host):
 @needs_cxx
 def test_meter_accessor(portal_host, fix):
     q = _quantised(fix)
-    out = _consume(portal_host, q, [("live", 1)] + [("hop", 1, 0)] * (len(q) // 441))
+    out = _consume(portal_host, q, [("live", 1)] + [("hop", 1, 0)] * (len(q) // H))
     assert out[-1, 8] == 4  # snapshot().meter after the 4/4 synth clip
 
 
@@ -364,15 +367,15 @@ def test_consume_processed_is_last_end_pos_and_resets(portal_host, fix):
     q = _quantised(fix)
     script = [("live", 1)] + [("hop", 1, 0)] * 10 + [("live", 2), ("hop", 1, 0)] + [("seek", 0)] + [("hop", 2, 0)] * 3
     out = _consume(portal_host, q, script)
-    assert list(out[:10, 9]) == [441 * (k + 1) for k in range(10)]
-    assert out[10, 0] == 0 and out[10, 9] == 4410  # stale hop: tracker untouched
-    assert list(out[11:, 9]) == [441, 882, 1323]
+    assert list(out[:10, 9]) == [H * (k + 1) for k in range(10)]
+    assert out[10, 0] == 0 and out[10, 9] == 10 * H  # stale hop: tracker untouched
+    assert list(out[11:, 9]) == [H, 2 * H, 3 * H]
 
 
 @needs_cxx
 def test_consume_counters_cumulative_across_sessions(portal_host, fix):
     q = _quantised(fix)
-    script = ([("live", 1)] + [("hop", 1, 0)] * 100 + [("hop", 1, 882)] + [("hop", 1, 0)] * 5
+    script = ([("live", 1)] + [("hop", 1, 0)] * 100 + [("hop", 1, 2 * H)] + [("hop", 1, 0)] * 5
               + [("live", 2), ("seek", 0)] + [("hop", 2, 0)] * 20)
     out = _consume(portal_host, q, script)
     assert out[100, 3] == 1 and out[105, 3] == 1
@@ -399,10 +402,10 @@ def test_two_stages_match_sequential(portal_host, fix):
     them. Without a takeover in flight, any lag gives the sequential rows exactly: gaps (short, long and a
     storm) are carried to the back half in the next frame."""
     x = _quantised(fix)
-    n = len(x) // 441
-    script = [("live", 1)] + [("hop", 1, 0)] * 200 + [("hop", 1, 441 * 3)] + [("hop", 1, 0)] * 100
+    n = len(x) // H
+    script = [("live", 1)] + [("hop", 1, 0)] * 200 + [("hop", 1, H * 3)] + [("hop", 1, 0)] * 100
     script += [("hop", 1, 50000)] + [("hop", 1, 0)] * 100
-    script += ([("hop", 1, 441)] + [("hop", 1, 0)] * 5) * 11  # 11 short gaps within 10 s: a storm
+    script += ([("hop", 1, H)] + [("hop", 1, 0)] * 5) * 11  # 11 short gaps within 10 s: a storm
     script += [("hop", 1, 0)] * (n - 200 - 1 - 100 - 1 - 100 - 66 - 400)
     want = _consume(portal_host, x, script)
     assert want[:, 2].sum() >= 10 and want[-1, 4] >= 2 and want[-1, 3] >= 13  # beats, 2 full resets, gaps

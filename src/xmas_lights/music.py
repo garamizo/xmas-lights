@@ -22,17 +22,19 @@ from pathlib import Path
 
 import numpy as np
 
-SR = 44100  # sample rate [Hz]
-HOP = 441  # hop size [samples] (100 frames/s)
-FRAME = 2048  # frame and FFT size [samples]
-NBINS = 1024  # FFT magnitude bins 0..1023 (no Nyquist)
-NBANDS = 81  # logarithmic filterbank bands
+SR = 22000  # sample rate [Hz] (the network was trained at 44.1 kHz; see WINDOW_GAIN, NBANDS_LIVE)
+HOP = 220  # hop size [samples] (100 frames/s, as trained)
+FRAME = 1024  # frame and FFT size [samples] (46.5 ms; trained on 2048 at 44.1 kHz = 46.4 ms)
+NBINS = 512  # FFT magnitude bins 0..511 (no Nyquist)
+NBANDS = 81  # the network's spectrum inputs (madmom's 44.1 kHz logarithmic filterbank)
+NBANDS_LIVE = 74  # the bands the 22 kHz filterbank fills (inputs 0..73); inputs 74..80 (>= 11.2 kHz) stay 0
+WINDOW_GAIN = 2048 / FRAME  # spectra of half-length frames are half as large: restores the trained level
 NFEAT = 2 * NBANDS  # [log spectrum, positive difference]
 NUNITS = 25  # LSTM units per layer
 FPS = 100
 
 MADMOM_COMMIT = "27f032e8947204902c675e5e341a3faf5dc86dae"
-EXPORTER_VERSION = 2  # 2: compact DBN tables (tempo blocks)
+EXPORTER_VERSION = 3  # 2: compact DBN tables (tempo blocks); 3: 22 kHz, 74 live bands, window gain in fb_w
 SEED = 2026
 
 GATES = ("input_gate", "forget_gate", "cell", "output_gate")  # order of the stacked LSTM tensors
@@ -113,7 +115,8 @@ def synth_clip(seed: int = SEED) -> np.ndarray:
 
 def frontend(x, tables):
     """numpy twin of the C++ `FrontEnd` on the audio `x` (float, [-1, 1)), madmom online framing:
-    frame i holds samples i*441-2047 .. i*441 (zeros before the start), `ceil(len/441)` frames.
+    frame i holds samples i*220-1023 .. i*220 (zeros before the start), `ceil(len/220)` frames. The window
+    gain is in the filterbank weights; bands NBANDS_LIVE.. stay 0.
     Returns (features (T, 162) float32, magnitudes (T, 1024) float32). `tables` is `parse_header(...)`."""
     x = np.asarray(x, np.float64)
     t = -(-len(x) // HOP)
@@ -122,7 +125,7 @@ def frontend(x, tables):
     mag = np.abs(np.fft.rfft(pad[idx] * np.hanning(FRAME), axis=1)[:, :NBINS])
     fb = np.zeros((NBINS, NBANDS))
     off = 0
-    for b in range(NBANDS):
+    for b in range(NBANDS_LIVE):
         s, n = int(tables["fb_start"][b]), int(tables["fb_len"][b])
         fb[s:s + n, b] = tables["fb_w"][off:off + n]
         off += n
@@ -451,7 +454,7 @@ def twin_conf(act, reported, hop_ms, **kw) -> dict:
 
 def portal_traces(clip) -> dict:
     """The reference portal's per-hop trace (`spikes/music_beat/live_server.py` `Session`, madmom needed) on
-    the stop-gate inputs (`stop_inputs`), one 441-sample hop per push: `portal_<input>_<column>` with columns
+    the stop-gate inputs (`stop_inputs`), one HOP-sample hop per push: `portal_<input>_<column>` with columns
     act, reported (the portal's beat count rose), ms (the newest hop mean square), and the outputs calm,
     stopped, ended, emitted, contrast, periodicity, strength. float64 values, bool flags."""
     import sys
@@ -480,11 +483,12 @@ def portal_traces(clip) -> dict:
 
 # --- host build of the C++ core --------------------------------------------------------------------
 
-def build_host(out_dir) -> Path:
-    """Compile `tests/music_host.cpp` + `Arduino/music_3d/beat_tracker.cpp` into `out_dir/music_host`."""
+def build_host(out_dir, extra_flags=()) -> Path:
+    """Compile `tests/music_host.cpp` + `Arduino/music_3d/beat_tracker.cpp` into `out_dir/music_host`
+    (`extra_flags`: more compiler flags, e.g. sanitizers)."""
     exe = Path(out_dir) / "music_host"
     fw = ROOT / "Arduino" / "music_3d"
-    subprocess.run(["c++", "-std=c++17", "-O2", "-Wall", "-Wextra", "-I", str(fw),
+    subprocess.run(["c++", "-std=c++17", "-O2", "-Wall", "-Wextra", *extra_flags, "-I", str(fw),
                     str(ROOT / "tests" / "music_host.cpp"), str(fw / "beat_tracker.cpp"),
                     "-o", str(exe)], check=True)
     return exe
@@ -588,19 +592,25 @@ def export_tables() -> dict:
     t["model_sha256"] = hashlib.sha256(Path(model_file).read_bytes()).hexdigest()
     t["madmom_commit"] = installed_madmom_commit() or "unknown"
 
-    # filterbank, from the processor's own settings
+    # filterbank: the processor's own settings (its framing stays madmom's 44.1 kHz one), built for the 22 kHz
+    # bins, times the window gain
     chain = proc.processors[0].processors[1].processors[0].processors
     framing, stft, filt, logp, diff = chain
-    assert (framing.frame_size, framing.hop_size, framing.origin) == (FRAME, HOP, "online")
+    assert (framing.frame_size, framing.hop_size, framing.origin) == (2048, 441, "online")
     assert stft.include_nyquist is False and stft.fft_size is None
     assert (logp.mul, logp.add) == (1, 1) and diff.positive_diffs
-    fb = filt.filterbank(fft_frequencies(NBINS, SR), num_bands=filt.num_bands, fmin=filt.fmin,
-                         fmax=filt.fmax, fref=filt.fref, norm_filters=filt.norm_filters,
-                         unique_filters=filt.unique_filters)
-    fb = np.asarray(fb, np.float32)
-    assert fb.shape == (NBINS, NBANDS)
+
+    def bank(n_bins, sr):
+        return filt.filterbank(fft_frequencies(n_bins, sr), num_bands=filt.num_bands, fmin=filt.fmin,
+                               fmax=filt.fmax, fref=filt.fref, norm_filters=filt.norm_filters,
+                               unique_filters=filt.unique_filters)
+    fb = bank(NBINS, SR)
+    c44 = np.asarray(bank(1024, 44100).center_frequencies)
+    assert fb.shape == (NBINS, NBANDS_LIVE) and len(c44) == NBANDS
+    assert np.abs(1200 * np.log2(np.asarray(fb.center_frequencies) / c44[:NBANDS_LIVE])).max() < 60
+    fb = np.asarray(fb, np.float32) * np.float32(WINDOW_GAIN)
     start, length, w = [], [], []
-    for b in range(NBANDS):
+    for b in range(NBANDS_LIVE):
         nz = np.nonzero(fb[:, b])[0]
         start.append(nz[0])
         length.append(nz[-1] - nz[0] + 1)
@@ -666,7 +676,9 @@ _NPTYPE = {"int8_t": np.int8, "uint8_t": np.uint8, "uint16_t": np.uint16, "int":
 _LAYOUT = """\
 // Layouts (row-major, C order):
 //   fb_start/fb_len[band], fb_w: band b weighs FFT magnitude bins fb_start[b] .. fb_start[b]+fb_len[b]-1
-//     with fb_w[sum(fb_len[:b]) ...] (madmom LogarithmicFilterbank, 12/octave, 30 Hz..17 kHz, norm, unique).
+//     with fb_w[sum(fb_len[:b]) ...] (madmom LogarithmicFilterbank, 12/octave, 30 Hz..17 kHz, norm, unique,
+//     for the 22 kHz bins: kNumLiveBands bands, the network's inputs 0..kNumLiveBands-1; its inputs up to
+//     kNumBands-1 stay 0). The weights include the window gain 2 (frames of 1024, trained on 2048).
 //   band_centre_hz[band]; bass_bands = number of leading bands with centre <= 200 Hz.
 //   chroma_pc[bin]: pitch class 0..11 (C = 0, A4 = 440 Hz) of FFT bins 60 Hz..5 kHz, -1 elsewhere.
 //   lstmL_w[g][i][j], lstmL_r[g][k][j], lstmL_b[g][j]: gate g in (input, forget, cell, output), input i,
@@ -806,6 +818,7 @@ def write_header(tables: dict, path):
         f"constexpr int kFrame = {FRAME};",
         f"constexpr int kNumBins = {NBINS};",
         f"constexpr int kNumBands = {NBANDS};",
+        f"constexpr int kNumLiveBands = {NBANDS_LIVE};",
         f"constexpr int kNumFeatures = {NFEAT};",
         f"constexpr int kFbWeights = {len(t['fb_w'])};",
         f"constexpr int kLstmLayers = 3;",
@@ -903,6 +916,35 @@ def spike_wave(fx):
     return t, np.stack([beatlab.colors(P, ev, float(x), "wave") for x in t])
 
 
+def reference_features(x) -> np.ndarray:
+    """madmom's online front end for 22 kHz, built explicitly (`RNNBeatProcessor`'s own preprocessing is
+    fixed at 44.1 kHz / 2048): frames of FRAME every HOP (origin online), STFT, the logarithmic filterbank
+    (12/octave, 30 Hz..17 kHz, norm, unique: NBANDS_LIVE bands), log10(1 + x), positive difference; on
+    WINDOW_GAIN * x (linear before the STFT: the gain the exporter folds into fb_w). The bands are padded
+    to NBANDS with zeros, spectrum and difference alike: (T, NFEAT) float32."""
+    from madmom.audio.filters import LogarithmicFilterbank
+    from madmom.audio.signal import FramedSignalProcessor, Signal
+    from madmom.audio.spectrogram import (FilteredSpectrogramProcessor, LogarithmicSpectrogramProcessor,
+                                          SpectrogramDifferenceProcessor)
+    from madmom.audio.stft import ShortTimeFourierTransformProcessor
+    from madmom.processors import SequentialProcessor
+    chain = SequentialProcessor([
+        FramedSignalProcessor(frame_size=FRAME, hop_size=HOP, origin="online"),
+        ShortTimeFourierTransformProcessor(),
+        FilteredSpectrogramProcessor(filterbank=LogarithmicFilterbank, num_bands=12, fmin=30, fmax=17000,
+                                     norm_filters=True, unique_filters=True),
+        LogarithmicSpectrogramProcessor(mul=1, add=1),
+        SpectrogramDifferenceProcessor(diff_ratio=0.5, positive_diffs=True, stack_diffs=np.hstack),
+    ])
+    sig = Signal((np.float32(WINDOW_GAIN) * np.asarray(x, np.float32)), sample_rate=SR, num_channels=1)
+    f = np.asarray(chain.process(sig), np.float32)
+    assert f.shape[1] == 2 * NBANDS_LIVE, f.shape
+    out = np.zeros((len(f), NFEAT), np.float32)
+    out[:, :NBANDS_LIVE] = f[:, :NBANDS_LIVE]
+    out[:, NBANDS:NBANDS + NBANDS_LIVE] = f[:, NBANDS_LIVE:]
+    return out
+
+
 def golden(path, spike=None, bulbs=None, portal=None):
     """Write the test fixture (npz) for `synth_clip(SEED)`: madmom's 162 features per frame, the int8
     network's activations, the online DBN's reported beats as frame indices, a frozen copy of the bulb
@@ -917,11 +959,10 @@ def golden(path, spike=None, bulbs=None, portal=None):
 
     `spike`, if given, is called with the fixture dict (tables included, as `tab_<key>`) and returns `(spike_t (40,), spike_rgb (40, 450, 3))`,
     the spike's own wave colours at 40 instants; stored as `spike_t`/`spike_rgb`."""
-    from madmom.audio.signal import Signal
     from madmom.features.beats import DBNBeatTrackingProcessor
     clip = synth_clip(SEED)
     proc = _madmom_lite()[0]
-    feats = proc.processors[0](Signal(clip, sample_rate=SR, num_channels=1))
+    feats = reference_features(clip)
     act = proc.processors[1](feats)
     feats, act = np.asarray(feats), np.asarray(act).ravel()
     assert feats.dtype == np.float32 and feats.shape == (int(np.ceil(len(clip) / HOP)), NFEAT)

@@ -1,4 +1,4 @@
-// fft.h -- 2048-point real FFT magnitude. Portable radix-2 on 1024 complex points plus a real-split
+// fft.h -- kN-point real FFT magnitude. Portable radix-2 on kN / 2 complex points plus a real-split
 // post-pass (host and reference); on the ESP32 (ESP_PLATFORM) the complex FFT runs in Espressif's
 // assembly-optimised ESP-DSP routine instead (several times faster), with the same real split.
 #pragma once
@@ -13,8 +13,12 @@
 
 namespace fft {
 
-constexpr int kN = 2048;   // real input length
+constexpr int kN = 1024;   // real input length (music::kFrame; checked in beat_tracker.cpp)
 constexpr int kM = kN / 2; // complex points
+static_assert(kM >= 2 && (kM & (kM - 1)) == 0, "radix-2: kM must be a power of two");
+
+constexpr int log2i(int n) { return n > 1 ? 1 + log2i(n / 2) : 0; }
+constexpr int kLogM = log2i(kM);
 
 struct Tables {
   float cos_m[kM / 2], sin_m[kM / 2];  // exp(-2 pi i k / M), k < M/2 (butterflies)
@@ -32,7 +36,7 @@ struct Tables {
     }
     for (int i = 0; i < kM; i++) {
       int r = 0;
-      for (int b = 0; b < 10; b++) r |= ((i >> b) & 1) << (9 - b);
+      for (int b = 0; b < kLogM; b++) r |= ((i >> b) & 1) << (kLogM - 1 - b);
       rev[i] = (uint16_t)r;
     }
   }
@@ -43,7 +47,7 @@ inline const Tables& tables() {
   return t;
 }
 
-// x: 2048 real samples; mag: bins 0..1023 (no Nyquist). x is not modified.
+// x: kN real samples; mag: bins 0..kM-1 (no Nyquist). x is not modified.
 inline void rfft_mag_portable(const float* x, float* mag) {
   const Tables& T = tables();
   static float re[kM], im[kM];  // not reentrant (one audio task); keeps the stack small
@@ -84,11 +88,11 @@ inline void rfft_mag_portable(const float* x, float* mag) {
 #if defined(CONFIG_DSP_MAX_FFT_SIZE)
 static_assert(CONFIG_DSP_MAX_FFT_SIZE >= kM, "ESP-DSP is built for smaller FFTs than the tracker's");
 #endif
-// Board path: the 1024-point complex FFT of z[i] = x[2i] + i x[2i+1] by ESP-DSP (natural order in,
+// Board path: the kM-point complex FFT of z[i] = x[2i] + i x[2i+1] by ESP-DSP (natural order in,
 // bit-reversed out, then reordered), then the same real split as above. Measured on the board against
-// rfft_mag_portable (TRACKER_PROFILE bench): max difference 2.1e-7 of the peak magnitude.
+// rfft_mag_portable (TRACKER_PROFILE bench): max difference 2.1e-7 of the peak magnitude (at kN 2048).
 // ESP-DSP failing (it cannot once the size check above passes) is logged and gives zero spectra: no
-// portable fallback, whose tables would cost ~20 kB of RAM the WiFi stack needs.
+// portable fallback, whose tables would cost ~10 kB of RAM the WiFi stack needs.
 inline void rfft_mag(const float* x, float* mag) {
   static float w[kM];         // ESP-DSP twiddle table (static: no heap)
   static float z[2 * kM];     // interleaved re, im

@@ -2,8 +2,8 @@
 //   music_host <mode> <in.f32> <out.f32> [key=value ...]
 // Files are raw little-endian float32, no header; the caller knows the column count.
 // Modes:
-//   fft       in: n x 2048 samples        out: n x 1024 magnitudes
-//   features  in: audio, whole hops only  out: T x 162 features (one row per 441-sample hop)
+//   fft       in: n x kFrame samples      out: n x kBins magnitudes
+//   features  in: audio, whole hops only  out: T x 162 features (one row per kHop-sample hop)
 //   net       in: T x 162 features         out: T activations (BeatNet from its initial state)
 //   dbn       in: T activations            out: reported beat frame indices (float32); exits 1 on a
 //                                          non-finite forward vector

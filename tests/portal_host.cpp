@@ -14,9 +14,9 @@
 //   consume   in: [n, audio[0..n) (float32, quantised to int16 here), records of 3 floats (kind, a, b)...].
 //             A cursor into the audio (in samples, starts at 0) feeds a HopConsumer (one BeatTracker, TrackerConfig()).
 //             kind 1: live_gen = a.  kind 2: the next hop of generation a: the cursor first skips b samples
-//             (the hop's `lost`), then the hop takes the next 441 samples; end_pos = cursor, t_end_us =
-//             end_pos * 1e6 / 44100, consume(hop, live_gen) (a record past the audio ends the run).
-//             kind 3: cursor = a * 441.
+//             (the hop's `lost`), then the hop takes the next kHop samples; end_pos = cursor, t_end_us =
+//             end_pos * 1e6 / kRate, consume(hop, live_gen) (a record past the audio ends the run).
+//             kind 3: cursor = a * kHop.
 //             out: per kind-2 record a row of 10 floats (processed, new_session, emitted, snapshot.discontinuities,
 //             snapshot.full_resets, frame, downbeat, period_s, snapshot.meter, snapshot.processed); frame/downbeat/period are 0
 //             unless emitted.
@@ -223,9 +223,9 @@ int main(int argc, char** argv) {
     s.gate = true; s.calm = false; s.stopped = true; s.ended = false;
     s.contrast = 0.4f; s.periodicity = 0.5f; s.strength = 0.75f; s.meter = 3;
     s.discontinuities = 7; s.full_resets = 2;
-    const portal::Record r[3] = {{3, 441, 0.125f, false, false, 0.f, 0.f},
-                                 {3, 882, 0.5f, true, true, 0.46875f, 0.8f},
-                                 {3, 1323, 0.999f, true, false, 0.46875f, 0.5f}};
+    const portal::Record r[3] = {{3, 220, 0.125f, false, false, 0.f, 0.f},
+                                 {3, 440, 0.5f, true, true, 0.46875f, 0.8f},
+                                 {3, 660, 0.999f, true, false, 0.46875f, 0.5f}};
     portal::BoardStats b = {};
     b.hop_mean_ms = 1.5f; b.hop_max_ms = 4.25f; b.heap_free = 100000; b.heap_min = 90000;
     b.heap_largest = 60000; b.stack_free = 2000; b.fps = 59.5f; b.draw_p99_ms = 3.5f; b.draw_max_ms = 6.f;
