@@ -90,7 +90,7 @@ static_assert(CONFIG_DSP_MAX_FFT_SIZE >= kM, "ESP-DSP is built for smaller FFTs 
 #endif
 // Board path: the kM-point complex FFT of z[i] = x[2i] + i x[2i+1] by ESP-DSP (natural order in,
 // bit-reversed out, then reordered), then the same real split as above. Measured on the board against
-// rfft_mag_portable (TRACKER_PROFILE bench): max difference 2.1e-7 of the peak magnitude (at kN 2048).
+// rfft_mag_portable (TRACKER_PROFILE bench): max difference 2.2e-7 of the peak magnitude (at kN 1024).
 // ESP-DSP failing (it cannot once the size check above passes) is logged and gives zero spectra: no
 // portable fallback, whose tables would cost ~10 kB of RAM the WiFi stack needs.
 inline void rfft_mag(const float* x, float* mag) {

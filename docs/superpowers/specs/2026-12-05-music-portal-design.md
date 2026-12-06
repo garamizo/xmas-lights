@@ -237,14 +237,19 @@ Three times are kept apart:
 
 | Item | Bytes |
 |---|---|
-| Tracker back half (`TrackerBack`) / front half (`TrackerFront`), measured | 50 704 / 29 920 |
-| Hop queue, 16 x 472 (22 kHz) | 7 552 |
+| Tracker back half (`TrackerBack`) / front half (`TrackerFront`), measured (22 kHz) | 50 704 / 15 584 |
+| Hop queue, 16 x 472, measured (22 kHz) | 7 552 |
 | Frame queue, 4 x 792, measured | 3 168 |
 | Front task stack / back task stack | 8 192 / 4 096 |
 | httpd task stack (JSON building runs there) | 6 144 |
-| Receive buffer (one frame) + send buffer (one JSON) | ~2 052 + ~3 000 |
+| Receive buffer (one frame) + send buffer (one JSON), measured | 2 052 + 3 072 |
 | Telemetry ring (~64 records) and snapshot | ~1 500 |
 | httpd sockets: `max_open_sockets` 3, `lru_purge_enable` | lwIP, dynamic |
+
+Measured at 22 kHz (2026-12-05, brightness 64, USB): free heap 93.6 KB after the server starts (65 KB at
+44.1 kHz), minimum 77.3 KB during a 10 s stream. Bench (`-DTRACKER_PROFILE`): front half 1.83 ms per hop (pre
+0.54, front end 1.23, vote 0.06), back half 5.09 ms (LSTM 3.07, DBN 2.02); FFT 0.57 ms. Streaming: front
+~1.7 ms on core 0, back ~5.3-6.3 ms on core 1, draw 45.5 fps, 0 overruns, 0 discontinuities.
 
 Acceptance on the board: every boot allocation succeeds, and the minimum free heap over a 10-minute session
 stays at or above 20 KB (lwIP and WiFi allocate dynamically). If it does not fit, shrink in this order: hop
