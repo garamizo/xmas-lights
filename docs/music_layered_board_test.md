@@ -6,10 +6,11 @@ the results table at the end.
 
 ## Before you start
 
-- `Arduino/common/credentials.h` filled in (WiFi and the Sinric Pro keys).
+- `Arduino/common/credentials.h` filled in (WiFi, the Sinric Pro keys and `OTA_PASSWORD`).
 - Chrome on the phone: `chrome://flags/#unsafely-treat-insecure-origin-as-secure`, add the board's address
   (`http://<ip>`, printed at boot), relaunch Chrome. The page needs this for the microphone.
-- Flash: `just lights-music-layered <port> [-D flags]` (`just pio` lists the flags).
+- Flash: `just lights-music-layered <port> [-D flags]` (`just pio` lists the flags), or over WiFi once the board
+  runs an OTA build: `just ota-music-layered <ip> [-D flags]`.
 - Serial monitor with timestamps (the song test needs them):
   `pio device monitor -d Arduino/music_layered -p <port> -f time` (115200 baud). Leave it running and save the
   output (`... | tee run.log`) for each step.
