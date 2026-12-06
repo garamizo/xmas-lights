@@ -1,11 +1,12 @@
-"""Host tests for Arduino/music_layered: the song-change detector (`song.h`) through `tests/layered_host.cpp`."""
+"""Host tests for Arduino/music_layered: the song-change detector (`song.h`) and the beat accept rule and music
+frame (`layered_music.h`) through `tests/layered_host.cpp`."""
 import shutil
 from dataclasses import dataclass
 
 import numpy as np
 import pytest
 
-from xmas_lights.firmware_host import build_layered_host, fastled_dir
+from xmas_lights.firmware_host import _coordinates, build_layered_host, fastled_dir
 from xmas_lights.music import _split_us, run_host
 
 FRAME_US = 20_000
@@ -375,3 +376,157 @@ def test_gap_dropped_in_window_latches(exe):
     r = s.run(exe)
     assert [why for _, why in r.changes] == [GAP]
     assert near(r.changes[0][0], g + 30 + 2.0)
+
+
+# ---- layered_music.h: accept rule, bursts overlay, music frame, audio_live_step ----
+
+N = len(_coordinates())
+POS = _coordinates()
+
+
+def test_accept_rule(exe):
+    rows, want = [], []
+    for gate in (0, 1):
+        for calm in (0, 1):
+            for stopped in (0, 1):
+                for strength in (0.0, 0.2, 0.3, 0.9):
+                    for mn in (0.0, 0.3):
+                        rows.append([gate, calm, stopped, strength, mn])
+                        want.append(bool(gate and not calm and not stopped and strength >= np.float32(mn)))
+    out = run_host(exe, "accept", np.asarray(rows), cols=1)[:, 0] > 0
+    assert out.tolist() == want
+    assert out.any() and not out.all()
+
+
+def bursts(exe, beats, now_s, fill=(0, 0, 0), gain=1.0):
+    """C++ add_bursts_crgb on a uniform fill: (leds (N, 3) uint8, centre of the first live burst or -1).
+    beats: (t_s, strength, downbeat)."""
+    rec = [*fill, gain, *_split_us(_us(now_s)), len(beats)]
+    for t, st, db in beats:
+        rec += [*_split_us(_us(t)), st, float(db), 0.5]
+    out = run_host(exe, "bursts", np.asarray(rec), cols=N * 3 + 1)[0]
+    return np.rint(out[:-1]).astype(np.uint8).reshape(N, 3), int(out[-1])
+
+
+def frames(exe, seconds, beats=(), flags=lambda t: F_GATE, min_strength=0.0, force_m=-1.0, with_bursts=True,
+           seed=1):
+    """The sketch's per-frame step through the driver's `frame` mode, every 20 ms: peek status, then each
+    event (accept_beat -> on_beat; every event updates last_beat_us), mix.update, music_frame (with_bursts) or
+    plain compose. flags(t_s): 1 gate, 2 calm, 4 stopped. beats: (t_s, strength, downbeat).
+    Returns uint8 (frames, N, 3), one per 20 ms frame (t = 0.02 .. seconds)."""
+    recs, bi, bl = [], 0, sorted(beats)
+    n = int(round(seconds * 1e6)) // FRAME_US
+    for f in range(1, n + 1):
+        now = f * FRAME_US
+        while bi < len(bl) and _us(bl[bi][0]) <= now:
+            t, st, db = bl[bi]
+            recs.append([1, *_split_us(_us(t)), st, 0.5, float(db), 0])
+            bi += 1
+        recs.append([2, *_split_us(now), flags(now / 1e6), min_strength, force_m, 0])
+    out = run_host(exe, "frame", np.asarray(recs), cols=N * 3, bursts=int(with_bursts), seed=seed)
+    return np.rint(out).astype(np.uint8).reshape(-1, N, 3)
+
+
+def test_frame_m1_is_compose(exe):
+    beats = [(0.5 * k, 1.0, k % 4 == 0) for k in range(1, 12)]
+    a = frames(exe, 6, beats, force_m=1.0)
+    b = frames(exe, 6, beats, force_m=1.0, with_bursts=False)
+    assert a.shape[0] == 300 and np.array_equal(a, b)
+    assert a.any()
+
+
+def test_frame_bursts_brighten(exe):
+    beats = [(1.0, 1.0, True)]
+    a = frames(exe, 1.2, beats, force_m=0.0).astype(int)
+    b = frames(exe, 1.2, beats, force_m=0.0, with_bursts=False).astype(int)
+    _, centre = bursts(exe, beats, 1.1)
+    assert centre >= 0
+    d = a[-5] - b[-5]            # t = 1.12 s
+    assert (d >= 0).all()
+    near = np.linalg.norm(POS - POS[centre], axis=1) <= 8
+    assert near.sum() > 1 and (d[near].sum(axis=1) > 0).all()
+    assert np.array_equal(a[0], b[0])   # before the beat nothing is added
+
+
+def test_bursts_saturate(exe):
+    leds, centre = bursts(exe, [(1.0, 1.0, True)], 1.05, fill=(255, 255, 255))
+    assert centre >= 0 and (leds == 255).all()
+    fill = np.array([200, 100, 50])
+    leds, _ = bursts(exe, [(1.0, 1.0, True), (1.0, 1.0, False)], 1.05, fill=tuple(fill))
+    assert (leds.astype(int) >= fill).all() and (leds == 255).any() and (leds.astype(int) > fill).any()
+    leds, _ = bursts(exe, [(1.0, 1.0, True)], 1.05, fill=tuple(fill), gain=0.0)
+    assert (leds == fill).all()
+
+
+QUIET = {
+    "gate_closed": lambda t: 0,
+    "calm": lambda t: F_GATE | F_CALM,
+    "stopped": lambda t: F_GATE | F_STOPPED,
+    "closed_and_stopped": lambda t: F_STOPPED,
+}
+
+
+@pytest.mark.parametrize("name", list(QUIET))
+def test_quiet_sequences_identical(exe, name):
+    # the flicker regression: beats arrive but the accept rule rejects them all: the frame is plain compose
+    beats = [(0.5 * k, 1.0, k % 4 == 0) for k in range(1, 20)]
+    a = frames(exe, 10, beats, flags=QUIET[name])
+    b = frames(exe, 10, beats, flags=QUIET[name], with_bursts=False)
+    assert a.shape[0] == 500 and np.array_equal(a, b)
+
+
+def test_active_to_calm_fades_without_new_bursts(exe):
+    flip = 5.0
+    flags = lambda t: F_GATE if t <= flip else F_GATE | F_CALM
+    beats = [(0.5 * k, 1.0, k % 4 == 0) for k in range(1, 20)]
+    before = [b for b in beats if b[0] <= flip]
+    a = frames(exe, 10, beats, flags)
+    b = frames(exe, 10, before, flags)
+    assert np.array_equal(a, b)                       # beats after the flip draw nothing
+    plain = frames(exe, 10, before, flags, with_bursts=False).astype(int)
+    d = (a.astype(int) - plain).sum(axis=(1, 2))      # what the bursts add, per frame
+    i = lambda t: int(round(t / 0.02)) - 1
+    assert d[i(5.0)] > 0 and (d[i(6.0):] == 0).all()
+    # bursts already on screen fade with 1 - m: less than with the gate still driving m = 0
+    held = frames(exe, 10, before, lambda t: F_GATE).astype(int)
+    d0 = (held - plain).sum(axis=(1, 2))
+    assert 0 < d[i(5.5)] < d0[i(5.5)]
+
+
+def test_min_strength_drops_weak(exe):
+    plain = frames(exe, 2, [], force_m=0.0, min_strength=0.3)
+    weak = frames(exe, 2, [(1.0, 0.2, False)], force_m=0.0, min_strength=0.3)
+    strong = frames(exe, 2, [(1.0, 0.5, False)], force_m=0.0, min_strength=0.3)
+    assert np.array_equal(weak, plain)
+    assert not np.array_equal(strong, plain)
+    zero = frames(exe, 2, [(1.0, 0.2, False)], force_m=0.0, min_strength=0.0)
+    assert not np.array_equal(zero, plain)
+
+
+def live_run(exe, steps):
+    """steps: (live_gen, snap_gen, processed, t_s) -> live flags."""
+    rec = [[g, s, p, *_split_us(_us(t))] for g, s, p, t in steps]
+    return (run_host(exe, "live", np.asarray(rec, dtype=np.float64), cols=1)[:, 0] > 0).tolist()
+
+
+def test_audio_live_steady(exe):
+    steps = [(3, 3, 100 + k, 0.02 * k) for k in range(30)]
+    assert live_run(exe, steps) == [False] + [True] * 29     # the first call is not live
+
+
+def test_takeover_before_audio(exe):
+    # a new session: live_gen moves on while the snapshot (updated after a processed hop) still carries the old gen
+    steps = [(3, 3, 100 + k, 0.02 * k) for k in range(10)]
+    steps += [(4, 3, 109, 0.20), (4, 3, 109, 0.22)]            # takeover: snapshot lags
+    steps += [(4, 4, 5, 0.24), (4, 4, 6, 0.26)]                # the first hop of the new session
+    assert live_run(exe, steps) == [False] + [True] * 9 + [False, False, True, True]
+
+
+def test_stalled_counter(exe):
+    steps = [(3, 3, 100 + k, 0.02 * k) for k in range(5)]      # advances until 0.08
+    steps += [(3, 3, 104, 0.08 + 0.02 * k) for k in range(1, 20)]
+    got = live_run(exe, steps)
+    want_t = [0.02 * k for k in range(5)] + [0.08 + 0.02 * k for k in range(1, 20)]
+    for g, t in zip(got[1:], want_t[1:]):
+        assert g == (t - 0.08 < 0.3 - 1e-9 or t <= 0.08)
+    assert got[4] and not got[-1]

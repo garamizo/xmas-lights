@@ -1,0 +1,71 @@
+// layered_music.h -- the music frame of music_layered: the layered playlist (`compose`) plus the beat show's
+// bursts on top, only for beats accepted while the tracker is confident (spec "The frame"). Header-only, no
+// Arduino/IDF includes: compiles on the host with the FastLED stub (tests/layered_host.cpp).
+// `cartesian`/`NUM_LEDS` come through geometry.h (via show.h); coordinates.h has no include guard, so it is
+// never included here directly.
+#pragma once
+#include <stdint.h>
+
+#include "show.h"
+#include "wave.h"
+
+// Does a beat get an explosion? Only when the tracker is confident (gate open, not calm, not stopped) and the
+// beat is strong enough. Rejected beats still update `last_beat_us` in the loop; they just draw nothing.
+static inline bool accept_beat(const music::ShowStatus &st, float strength, float min_strength) {
+  return st.gate_open && !st.calm && !st.stopped && strength >= min_strength;
+}
+
+// Adds the live bursts of `w` over `leds` (saturating, per channel). v = burst_gain * gain * (0.6 col + 0.4) * 255,
+// rounded; no float frame buffer. Does nothing when gain <= 0 or no burst is live.
+static void add_bursts_crgb(const music::WaveShow &w, int64_t now_us, float gain, CRGB *leds) {
+  if (!(gain > 0.f)) return;
+  music::WaveShow::Burst b[3];
+  const int nb = w.bursts(now_us, NUM_LEDS, b);
+  if (nb == 0) return;
+  float col[3];
+  w.bar_colour(col);
+  float tint[3];
+  for (int c = 0; c < 3; c++) tint[c] = (0.6f * col[c] + 0.4f) * 255.f * gain;
+  for (int i = 0; i < NUM_LEDS; i++) {
+    uint8_t add[3] = {0, 0, 0};
+    for (int j = 0; j < nb; j++) {
+      const float g = music::WaveShow::burst_gain(b[j], cartesian[i], cartesian[b[j].c]);
+      for (int c = 0; c < 3; c++) {
+        float v = g * tint[c] + 0.5f;
+        v = v < 0.f ? 0.f : (v > 255.f ? 255.f : v);
+        add[c] = qadd8(add[c], (uint8_t)v);
+      }
+    }
+    leds[i].r = qadd8(leds[i].r, add[0]);
+    leds[i].g = qadd8(leds[i].g, add[1]);
+    leds[i].b = qadd8(leds[i].b, add[2]);
+  }
+}
+
+// `audio_live` for the song detector: the audio path is delivering. State is the previous call's live gen,
+// the snapshot's `processed` counter and when it last changed.
+struct LiveState {
+  uint32_t gen = 0;
+  uint32_t processed = 0;
+  int64_t advanced_us = music::kNever;  // kNever: no call yet
+};
+
+constexpr int64_t kLiveStallUs = 300000;
+
+// Live iff the live generation is unchanged since the previous call, the snapshot carries that generation (it
+// only updates after a processed hop, so after a takeover it lags: that frame is not live) and `processed`
+// changed within the last 300 ms. The first call is not live.
+static bool audio_live_step(LiveState &s, uint32_t live_gen, uint32_t snap_gen, uint32_t processed, int64_t now_us) {
+  const bool same_gen = s.advanced_us != music::kNever && live_gen == s.gen;
+  if (!same_gen || processed != s.processed) s.advanced_us = now_us;
+  s.gen = live_gen;
+  s.processed = processed;
+  return same_gen && snap_gen == live_gen && now_us - s.advanced_us < kLiveStallUs;
+}
+
+// The frame: the playlist composed as usual, then the bursts faded by (1 - mix.m) (gain_scale: BURST_GAIN).
+static void music_frame(Show &show, uint32_t now_ms, const music::WaveShow &w, const music::ShowMix &mix,
+                        float gain_scale, int64_t now_us, CRGB *leds) {
+  compose(show, now_ms, leds);
+  add_bursts_crgb(w, now_us, (1.f - mix.m) * gain_scale, leds);
+}
