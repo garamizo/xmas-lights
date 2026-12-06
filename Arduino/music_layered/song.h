@@ -104,6 +104,12 @@ class SongDetector {
     return why;
   }
 
+  // The playlist moved on without this detector (the sketch's per-pattern cap, layered_music.h): while music
+  // plays, a change as the cap's (new anchor, tempo forgotten, latch clear). No-op without music.
+  void moved_on() {
+    if (music_) restart(false);
+  }
+
   bool music() const { return music_; }
   float song_tempo_s() const { return song_s_; }      // 0: none yet
   float stable_tempo_s() const { return stable_s_; }  // 0: not stable

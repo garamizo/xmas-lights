@@ -1,7 +1,10 @@
 """Host tests for Arduino/music_layered: the song-change detector (`song.h`) and the beat accept rule and music
 frame (`layered_music.h`) through `tests/layered_host.cpp`."""
 import shutil
+import subprocess
+import tempfile
 from dataclasses import dataclass
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -88,6 +91,9 @@ class Seq:
     def gap(self, seconds):
         return self._seg(seconds, F_LIVE)                       # gate closed, live, no beats
 
+    def stopped(self, seconds):
+        return self._seg(seconds, F_GATE | F_STOPPED | F_LIVE)  # gate open but stopped, live, no beats
+
     def hole(self, seconds):
         return self._seg(seconds, F_GATE | F_LIVE)              # gate open, live, no beats
 
@@ -135,6 +141,18 @@ def test_gap_2s_changes(exe):
     t, why = r.changes[0]
     assert why == GAP and near(t, g + 2.0)
     assert r.music[r.t > 1].all()
+
+
+def test_gap_stopped_changes(exe):
+    # the gap rule's other half: gate open but the stop flag set for 2 s is a gap too
+    s = Seq()
+    s.song(120, 40)
+    g = s.stopped(2.5)
+    s.song(120, 40)
+    r = s.run(exe)
+    assert len(r.changes) == 1
+    t, why = r.changes[0]
+    assert why == GAP and near(t, g + 2.0)
 
 
 def test_gap_1_5s_no_change(exe):
@@ -530,3 +548,152 @@ def test_stalled_counter(exe):
     for g, t in zip(got[1:], want_t[1:]):
         assert g == (t - 0.08 < 0.3 - 1e-9 or t <= 0.08)
     assert got[4] and not got[-1]
+
+
+# ---- the sketch's song glue (layered_music.h song_frame): detector + Show hold/next + the per-pattern cap ----
+
+MAX_S = 240.0   # SONG_MAX_MS
+
+
+@dataclass
+class Glue:
+    t: np.ndarray        # frame times, s
+    reason: np.ndarray
+    music: np.ndarray
+    held: np.ndarray
+    cur: np.ndarray      # current pattern index
+    inc: np.ndarray      # incoming pattern index (-1: no crossfade)
+    after: np.ndarray    # the outgoing pattern's on-screen time, s
+    old: np.ndarray      # song tempo before the change, s
+    new: np.ndarray      # new tempo (tempo changes only), s
+    lines: list          # (t_s, song line)
+
+    @property
+    def changes(self):
+        i = np.nonzero(self.reason)[0]
+        return [(float(self.t[k]), int(self.reason[k])) for k in i]
+
+    def on_screen_max(self):
+        """The longest time a pattern ran before the playlist moved on: from its crossfade in (or the first
+        frame) to the frame its successor's crossfade began (or the last frame)."""
+        start, longest = self.t[0], 0.0
+        for k in range(1, len(self.t)):
+            if self.inc[k] >= 0 and self.inc[k - 1] < 0:   # a crossfade begins: the current run ends here
+                longest = max(longest, self.t[k] - start)
+                start = self.t[k]
+        return max(longest, self.t[-1] - start)
+
+
+def glue(exe, seq, seed=1):
+    recs = seq.records()
+    with tempfile.TemporaryDirectory() as d:
+        fi, fo = Path(d) / "in.f32", Path(d) / "out.f32"
+        fi.write_bytes(np.ascontiguousarray(recs, "<f4").tobytes())
+        p = subprocess.run([str(exe), "glue", str(fi), str(fo), f"seed={seed}"], check=True, capture_output=True,
+                           text=True)
+        out = np.frombuffer(fo.read_bytes(), "<f4").reshape(-1, 8)
+    t = recs[recs[:, 0] == 2]
+    t = (t[:, 1] * 2 ** 24 + t[:, 2]) / 1e6
+    lines = [(float(ln.split(" ", 1)[0]), ln.split(" ", 1)[1]) for ln in p.stdout.splitlines() if ln]
+    return Glue(t, out[:, 0].astype(int), out[:, 1] > 0, out[:, 2] > 0, out[:, 3].astype(int),
+                out[:, 4].astype(int), out[:, 5], out[:, 6], out[:, 7], lines)
+
+
+def _cycle(s, confident, unsure, total):
+    while s.t < _us(total):
+        s.song(120, confident)
+        s.quiet(unsure, calm_beats=True)
+
+
+def test_glue_confident_unsure_cycle_capped(exe):
+    # the reviewer's repro: 10 s confident, 10 s unsure (gate open, calm, beats not accepted). Music ends 8 s into
+    # each unsure phase and restarts with the next confident one, so neither the detector's cap (re-anchored at
+    # each start) nor the 30 s rotation (each release gives a fresh 30 s) ever fires: the per-pattern cap does
+    s = Seq()
+    _cycle(s, 10, 10, 600)
+    g = glue(exe, s)
+    assert [why for _, why in g.changes] == [CAP, CAP]
+    first = g.t[0]                                   # the first frame starts the first pattern
+    assert near(g.changes[0][0], first + MAX_S)
+    assert near(g.changes[1][0], g.changes[0][0] + MAX_S)
+    assert g.on_screen_max() <= MAX_S + 0.02 + 1e-6
+    assert len(set(g.cur.tolist())) == 3
+
+
+def test_glue_fade_out_then_pause(exe):
+    # songs ending in a 9 s fade-out the tracker is unsure about, then a 3 s pause: the music has ended (8 s
+    # without an accepted beat) before the pause, so the pause is no gap change and each song restarts the
+    # music; the pattern still moves on by the cap
+    s = Seq()
+    while s.t < _us(600):
+        s.song(120, 50)
+        s.quiet(9, calm_beats=True)
+        s.gap(3)
+    g = glue(exe, s)
+    assert g.changes and all(why == CAP for _, why in g.changes)
+    assert g.on_screen_max() <= MAX_S + 0.02 + 1e-6
+    assert len(g.changes) == 2
+
+
+def test_glue_plain_cap(exe):
+    # one long song: the pattern on screen since the first frame changes at 240 s of on-screen time (before the
+    # detector's own cap, 240 s after the first accepted beat at 0.5 s), once
+    s = Seq()
+    s.song(120, 300)
+    g = glue(exe, s)
+    assert len(g.changes) == 1
+    t, why = g.changes[0]
+    assert why == CAP and near(t, g.t[0] + MAX_S)
+    k = int(np.nonzero(g.reason)[0][0])
+    assert np.isclose(g.after[k], MAX_S, atol=0.021)
+    assert g.inc[k] >= 0 and g.inc[k] != g.cur[k]    # the crossfade starts on that frame
+    assert g.held[g.t > 1].all()
+
+
+def test_glue_gap_change(exe):
+    # a normal gap change through the glue: the playlist crossfades at the change, the line has the pattern's
+    # on-screen time, the old tempo and "-" for the new one
+    s = Seq()
+    s.song(120, 40)
+    gp = s.gap(2.5)
+    s.song(120, 40)
+    g = glue(exe, s)
+    assert len(g.changes) == 1
+    t, why = g.changes[0]
+    assert why == GAP and near(t, gp + 2.0)
+    k = int(np.nonzero(g.reason)[0][0])
+    assert g.inc[k] >= 0 and g.inc[k] != g.cur[k]
+    assert np.isclose(g.after[k], t - g.t[0], atol=0.021)
+    assert g.new[k] == 0 and np.isclose(g.old[k], 0.5, rtol=1e-3)
+    (lt, line), = g.lines
+    assert near(lt, t)
+    assert line.startswith("song: change gap after ") and line.endswith("tempo 120.0 -> - bpm")
+    assert abs(float(line.split()[4]) - (t - g.t[0])) <= 0.06
+
+
+def test_glue_tempo_line(exe):
+    s = Seq()
+    s.song(120, 40)
+    s.song(100, 40)
+    g = glue(exe, s)
+    assert [why for _, why in g.changes] == [TEMPO]
+    (_, line), = g.lines
+    assert line.startswith("song: change tempo after ") and line.endswith("tempo 120.0 -> 100.0 bpm")
+
+
+def test_glue_cap_line(exe):
+    s = Seq()
+    s.song(120, 250)
+    g = glue(exe, s)
+    (lt, line), = g.lines
+    assert near(lt, g.t[0] + MAX_S)
+    assert line == "song: change cap after 240.0 s, tempo 120.0 -> - bpm"
+
+
+def test_glue_no_music_rotates(exe):
+    # no accepted beats: never held, the 30 s rotation runs, no song lines
+    s = Seq()
+    s.quiet(100, calm_beats=True)
+    g = glue(exe, s)
+    assert g.changes == [] and g.lines == [] and not g.held.any()
+    assert len(set(g.cur.tolist())) == 4             # 0, 30, 60, 90 s

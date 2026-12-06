@@ -54,6 +54,9 @@ class Show {
 
   const Pattern *current() const { return begun_ ? pats_[cur_] : nullptr; }
   const Pattern *incoming() const { return inc_ >= 0 ? pats_[inc_] : nullptr; }
+  // When the current pattern came on screen (its start(): the crossfade in began); now - run_start() is its
+  // on-screen time. 0 before the first frame().
+  uint32_t run_start() const { return t_cur_; }
 
   // While held, the rotation never starts a crossfade (one already running completes and promotes).
   // Release: the current pattern gets a fresh RUN_MS from now, without restarting (t_cur_ untouched);

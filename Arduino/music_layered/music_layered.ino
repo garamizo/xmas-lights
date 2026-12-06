@@ -9,7 +9,8 @@
 // The playlist always runs. On top, each beat the tracker is confident about (gate open, not calm, not stopped,
 // strength >= MIN_BURST_STRENGTH) draws an explosion (the wave show's burst), faded by ShowMix's 1 - m. While
 // music plays (song.h), the pattern holds for the whole song and the playlist moves on at each song change
-// (a gap, a tempo jump or the 4-minute cap); with no music the 30 s rotation runs.
+// (a gap, a tempo jump or the 4-minute cap); with no music the 30 s rotation runs. Whatever the music does, no
+// pattern stays on screen longer than SONG_MAX_MS (song_frame in layered_music.h).
 //
 // The page needs a secure context for the microphone. Over plain http, Chrome needs the flag
 // chrome://flags/#unsafely-treat-insecure-origin-as-secure with the board's address (location.origin) added,
@@ -117,7 +118,6 @@ static int64_t last_beat_us = music::kNever;
 static song::SongDetector detector;
 static LiveState live_state;
 static bool audio_live = false;
-static int64_t song_start_us = 0;  // music start or the last change (board time): the song line's "after"
 static QueueHandle_t events = nullptr, status = nullptr;
 static music::ShowStatus st;
 static bool boot_ok = false;     // every boot allocation succeeded: WiFi and the server may start
@@ -440,19 +440,16 @@ void loop() {
   mix.update(now, st, last_beat_us);
   const portal::Snapshot snap = net_audio_snapshot();
   audio_live = audio_live_step(live_state, net_audio_live_gen(), snap.gen, snap.processed, now);
-  const bool was_music = detector.music();
-  const float old_tempo = detector.song_tempo_s(), new_tempo = detector.stable_tempo_s();  // before a change resets them
-  const song::Reason why = detector.step(now, st, audio_live, beats, n);
-  if (detector.music() && !was_music) song_start_us = now;
-#ifndef FORCE_PAIR  // a forced pair keeps its 30 s crossfades (the fps check needs them with bursts on screen)
-  show.hold(detector.music(), now_ms);
-  if (why != song::Reason::kNone) show.next(now_ms);
+#ifdef FORCE_PAIR
+  constexpr bool kDriveShow = false;  // a forced pair keeps its 30 s crossfades (the fps check needs them with bursts on screen)
+#else
+  constexpr bool kDriveShow = true;
 #endif
-  if (why != song::Reason::kNone) {
-    const char* reason = why == song::Reason::kGap ? "gap" : why == song::Reason::kTempo ? "tempo" : "cap";
-    Serial.printf("song: change %s after %.1f s, tempo %.1f -> %.1f bpm\n", reason, (now - song_start_us) * 1e-6f,
-                  bpm(old_tempo), bpm(new_tempo));
-    song_start_us = now;
+  const SongStep song_step = song_frame(detector, show, now, now_ms, st, audio_live, beats, n, kDriveShow);
+  if (song_step.why != song::Reason::kNone) {
+    char line[96];
+    song_line(line, sizeof line, song_step);
+    Serial.println(line);
   }
   music_frame(show, now_ms, bursts_show, mix, BURST_GAIN, now, leds);
   FastLED.setBrightness(

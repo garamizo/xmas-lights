@@ -109,7 +109,10 @@ between most songs, and one pair crossfaded with no pause at clearly different t
 Note the wall time of each song boundary (start of each pause, end of each pause, the crossfade).
 
 A switch is a `song: change <gap|tempo|cap> after <s> s, tempo <old> -> <new> bpm` line (timestamped by the
-monitor); the tree's crossfade starts then.
+monitor); the tree's crossfade starts then. `after` is how long the outgoing pattern was on screen (it may
+predate the song); a tempo the detector does not know prints `-` (the new tempo of a gap or cap switch is
+always `-`). A `cap` switch comes at most 4 min after the pattern came on screen, whatever the music does
+(no pattern stays longer); it is not a song boundary and counts as neither a hit nor a miss below.
 
 Pass:
 - every boundary with a pause of 3 s or more switches during the pause or within 1 s after it;

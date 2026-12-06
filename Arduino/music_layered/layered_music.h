@@ -5,8 +5,10 @@
 // never included here directly.
 #pragma once
 #include <stdint.h>
+#include <stdio.h>
 
 #include "show.h"
+#include "song.h"
 #include "wave.h"
 
 // Does a beat get an explosion? Only when the tracker is confident (gate open, not calm, not stopped) and the
@@ -65,7 +67,9 @@ constexpr int64_t kLiveStallUs = 300000;
 
 // Live iff the live generation is unchanged since the previous call, the snapshot carries that generation (it
 // only updates after a processed hop, so after a takeover it lags: that frame is not live) and `processed`
-// changed within the last 300 ms. The first call is not live.
+// changed within the last 300 ms. The first call is not live. Before any session (gen 0 everywhere, nothing
+// processed) the calls of the first ~300 ms after it report live: harmless, the status is the safe one and no
+// beats arrive, so the detector sees live silence with no music.
 static inline bool audio_live_step(LiveState &s, uint32_t live_gen, uint32_t snap_gen, uint32_t processed, int64_t now_us) {
   const bool same_gen = s.advanced_us != music::kNever && live_gen == s.gen;
   if (!same_gen || processed != s.processed) s.advanced_us = now_us;
@@ -79,4 +83,46 @@ static inline void music_frame(Show &show, uint32_t now_ms, const music::WaveSho
                         float gain_scale, int64_t now_us, CRGB *leds) {
   compose(show, now_ms, leds);
   add_bursts_crgb(w, now_us, (1.f - mix.m) * gain_scale, leds);
+}
+
+// One frame of song handling (spec "Song changes"), before the music frame: steps the detector, holds the
+// playlist while music plays and moves it on at a song change. The sketch and the host driver both call this.
+// The per-pattern cap: whatever the detector does (it re-anchors at every music start, and a release gives a
+// fresh 30 s), a pattern that has been on screen for max_ms (since its crossfade in began) moves on, held or
+// not, reported as a cap; the detector then re-anchors as at its own cap.
+struct SongStep {
+  song::Reason why = song::Reason::kNone;  // the change made this frame (kNone: none)
+  float after_s = 0;                       // the outgoing pattern's on-screen time
+  float old_tempo_s = 0;                   // the song tempo before the change (0: none)
+  float new_tempo_s = 0;                   // tempo changes: the new stable tempo; 0 for gap and cap
+};
+
+// drive_show false (FORCE_PAIR): the detector runs (stats, song lines) but the playlist keeps its 30 s rotation.
+static inline SongStep song_frame(song::SongDetector &det, Show &show, int64_t now_us, uint32_t now_ms,
+                                  const music::ShowStatus &st, bool audio_live, const song::Beat *beats, int n,
+                                  bool drive_show = true, uint32_t max_ms = SONG_MAX_MS) {
+  SongStep r;
+  r.old_tempo_s = det.song_tempo_s();
+  const float stable = det.stable_tempo_s();  // before a change resets it
+  r.why = det.step(now_us, st, audio_live, beats, n);
+  if (r.why == song::Reason::kTempo) r.new_tempo_s = stable;
+  if (show.current()) r.after_s = (float)(now_ms - show.run_start()) * 1e-3f;
+  if (!drive_show) return r;
+  show.hold(det.music(), now_ms);
+  if (r.why == song::Reason::kNone && show.current() && !show.incoming() && now_ms - show.run_start() >= max_ms) {
+    r.why = song::Reason::kCap;
+    det.moved_on();
+  }
+  if (r.why != song::Reason::kNone) show.next(now_ms);
+  return r;
+}
+
+// The serial line of a change: "song: change <gap|tempo|cap> after <s> s, tempo <old> -> <new> bpm", "-" for
+// a tempo that is not known (none yet, or the new one of a gap or a cap).
+static inline int song_line(char *buf, size_t size, const SongStep &s) {
+  const char *reason = s.why == song::Reason::kGap ? "gap" : s.why == song::Reason::kTempo ? "tempo" : "cap";
+  char a[16] = "-", b[16] = "-";
+  if (s.old_tempo_s > 0) snprintf(a, sizeof a, "%.1f", 60.f / s.old_tempo_s);
+  if (s.new_tempo_s > 0) snprintf(b, sizeof b, "%.1f", 60.f / s.new_tempo_s);
+  return snprintf(buf, size, "song: change %s after %.1f s, tempo %s -> %s bpm", reason, s.after_s, a, b);
 }

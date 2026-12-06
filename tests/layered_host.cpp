@@ -8,6 +8,10 @@
 //          kind 2 = step at t: SongDetector::step(t, status, audio_live, queued beats), status from the flags a
 //          (1 gate_open, 2 calm, 4 stopped, 8 audio_live).
 //          out per step: reason (0 none, 1 gap, 2 tempo, 3 cap), music (0/1), song_tempo_s, stable_tempo_s.
+//   glue   in: as `song`; the sketch's per-frame song handling (song_frame: detector, Show::hold/next, the
+//          per-pattern cap) on the real PATTERNS (random16 seeded, geometry_init(0)), then Show::frame.
+//          out per step: reason, music, held, current pattern index (-1 none), incoming index (-1 none),
+//          after_s, old_tempo_s, new_tempo_s. stdout: "<t_s> <song line>" per change.
 //   accept in: records of 5 floats (gate, calm, stopped, strength, min_strength); out: accept_beat 0/1.
 //   live   in: records of 5 floats (live_gen, snap_gen, processed, t_hi, t_lo); out: audio_live_step 0/1
 //          (one LiveState across the records).
@@ -67,6 +71,54 @@ static int mode_song(const std::vector<float>& in, std::vector<float>& out) {
       out.push_back(det.stable_tempo_s());
     } else {
       fprintf(stderr, "song: unknown record kind %g\n", r[0]);
+      return 2;
+    }
+  }
+  return 0;
+}
+
+static float pattern_index(const Pattern* p) {
+  for (int i = 0; i < NUM_PATTERNS; i++)
+    if (PATTERNS[i] == p) return (float)i;
+  return -1.f;
+}
+
+static int mode_glue(const std::vector<float>& in, std::vector<float>& out, int seed) {
+  constexpr size_t kW = 6;
+  if (in.size() % kW) { fprintf(stderr, "glue: input is not records of %zu floats\n", kW); return 2; }
+  random16_set_seed((uint16_t)seed);
+  geometry_init(0);
+  static CRGB overlay[NUM_LEDS];
+  Show show(PATTERNS, NUM_PATTERNS);
+  song::SongDetector det;
+  std::vector<song::Beat> beats;
+  for (size_t i = 0; i < in.size(); i += kW) {
+    const float* r = &in[i];
+    const int64_t t = t64(r[1], r[2]);
+    if (r[0] == 1) {
+      beats.push_back({t, r[3], r[4] != 0});
+    } else if (r[0] == 2) {
+      const int f = (int)r[3];
+      music::ShowStatus st = {-20.f, (f & 1) != 0, (f & 2) != 0, (f & 4) != 0, music::kNever, music::kNever};
+      const uint32_t now_ms = (uint32_t)(t / 1000);
+      const SongStep s = song_frame(det, show, t, now_ms, st, (f & 8) != 0, beats.data(), (int)beats.size());
+      beats.clear();
+      show.frame(now_ms, overlay);
+      if (s.why != song::Reason::kNone) {
+        char line[96];
+        song_line(line, sizeof line, s);
+        printf("%.3f %s\n", t * 1e-6, line);
+      }
+      out.push_back((float)s.why);
+      out.push_back(det.music() ? 1.f : 0.f);
+      out.push_back(show.held() ? 1.f : 0.f);
+      out.push_back(pattern_index(show.current()));
+      out.push_back(pattern_index(show.incoming()));
+      out.push_back(s.after_s);
+      out.push_back(s.old_tempo_s);
+      out.push_back(s.new_tempo_s);
+    } else {
+      fprintf(stderr, "glue: unknown record kind %g\n", r[0]);
       return 2;
     }
   }
@@ -168,6 +220,7 @@ int main(int argc, char** argv) {
   std::vector<float> out;
   int rc;
   if (!strcmp(mode, "song")) rc = mode_song(in, out);
+  else if (!strcmp(mode, "glue")) rc = mode_glue(in, out, seed);
   else if (!strcmp(mode, "accept")) rc = mode_accept(in, out);
   else if (!strcmp(mode, "live")) rc = mode_live(in, out);
   else if (!strcmp(mode, "bursts")) rc = mode_bursts(in, out);

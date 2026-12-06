@@ -216,14 +216,21 @@ State and when it resets:
   by audio loss, or by the stable tempo returning to the song tempo. A candidate inside the 20 s window is
   cancelled, not deferred: it must build up again from scratch after the window.
 - Cap: `SONG_MAX_MS` (4 min) since the 20 s anchor while music plays fires a change (reason cap).
+- Per-pattern cap (in the sketch's per-frame song step, `song_frame` in `layered_music.h`, not the detector):
+  a pattern that has been on screen for `SONG_MAX_MS` since its crossfade in began moves on (reason cap),
+  held or not, and the detector re-anchors as at its own cap. The detector re-anchors at every music start and a
+  release gives a fresh 30 s, so without it a tracker that keeps losing and regaining confidence could hold one
+  pattern forever.
 - Minimum: no change within `SONG_MIN_MS` (20 s) of the anchor (music start or the previous change). A gap
   inside the window is dropped and still sets the gap latch.
 - The detector never fires without accepted beats in the current song, so a quiet room (strict silence) cannot
   change the pattern early; there the 30 s rotation runs.
-- Every change prints one serial line (reason, held time, old and new tempo); the once-per-second line carries
+- Every change prints one serial line (reason, the pattern's on-screen time, old and new tempo, "-" when not
+  known: the new tempo of a gap or cap change, an old one before the song had a stable tempo); the once-per-second line carries
   `music`, `audio_live` and the song tempo, for tuning on the board.
 
-`Show` (in `patterns_layered/show.h`) gains two methods; `patterns_layered` does not call them, so its
+`Show` (in `patterns_layered/show.h`) gains two methods and a read-only accessor (`run_start()`: when the
+current pattern's crossfade in began, for the per-pattern cap); `patterns_layered` does not call them, so its
 playlist is byte-identical to today's (selftest and renders).
 
 - A separate rotation clock: `t_rot_`, the time the 30 s count started, next to `t_cur_` (the animation clock,
@@ -237,7 +244,8 @@ playlist is byte-identical to today's (selftest and renders).
   path does (including the reshuffle at the end of a round and the no-immediate-repeat swap). Ignored while a
   crossfade runs, without consuming the order. With a single pattern (`n_ == 1`) it restarts the pattern
   (`start()`, both clocks = now) as the timer path does, never crossfading a pattern with itself.
-- The sketch calls `hold(detector.music(), now)` each frame and `next(now)` on `change()`. (`Show` times are
+- The sketch calls `hold(detector.music(), now)` each frame and `next(now)` on `change()` or the per-pattern
+  cap, all through `song_frame`. (`Show` times are
   `millis()`, uint32; the detector's are int64 us; the sketch converts at the call.)
 
 ### Brightness
@@ -283,9 +291,11 @@ Starts from `music_portal.ino` and changes only what this design needs:
   Serial, the boot log, the WiFi setup (mode, TX power, sleep off, auto-reconnect, begin), then
   `alexa_begin_sinric`. `geometry_init(FRONT_DEG)` and `random16_add_entropy(esp_random())` as in
   `patterns_layered`.
-- On a boot allocation failure: no WiFi, no server, no Alexa, the playlist alone at `LED_BRIGHTNESS` (the
+- On a boot allocation failure: no WiFi, no server, no Alexa, the playlist alone, ramped from `BOOT_BRIGHTNESS`
+  to `LED_BRIGHTNESS` over 3 s from the end of `setup()` (no WiFi will start: nothing to protect) (the
   portal shows warm white in that case; here the playlist is the safe show).
-- The draw loop: drain beat events, peek the status, `mix.update`, the frame above, brightness, `FastLED.show()`.
+- The draw loop: peek the status, drain beat events against it, `mix.update`, the song step (detector, hold,
+  next, per-pattern cap), the frame above, brightness, `FastLED.show()`.
   Draw stats, the once-per-second serial line and `portal_set_draw_stats` as in `music_portal`; the serial line
   adds the Sinric connection state and the Sinric task's stack high-water mark.
 - Boot log: as `music_portal`, in its own NVS namespace (`"mlayered"`) so a board that switches firmwares

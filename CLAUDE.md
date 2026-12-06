@@ -75,8 +75,11 @@ of every bulb, so the firmware can draw space-dependent patterns.
     plus the wave show's bursts (`add_bursts_crgb`, saturating, gain `(1 - m) * BURST_GAIN`). Song changes
     (`song.h`, `song::SongDetector`, host-compilable): stepped each frame with the beats and their verdicts and
     `audio_live` (`audio_live_step`: live gen unchanged, the snapshot on it, `processed` advanced within 300 ms);
+    the per-frame glue `song_frame` (`layered_music.h`, host-tested in the driver's `glue` mode):
     `Show::hold(music())` holds the pattern while music plays, `Show::next` on a change (gap, tempo jump, 4 min
-    cap), serial line `song: change <gap|tempo|cap> after <s> s, tempo <old> -> <new> bpm`. The stats line adds
+    cap) or when the pattern has been on screen `SONG_MAX_MS` (the per-pattern cap, held or not, reported as
+    cap), serial line `song: change <gap|tempo|cap> after <s> s, tempo <old> -> <new> bpm` (`after`: the
+    pattern's on-screen time; `-` for an unknown tempo, always the new one of a gap or cap). The stats line adds
     `sinric <0/1> stack_free <B>`, `music <0/1> live <0/1> tempo <bpm>` and `bursts <total> (+<n>, max str <s>)`.
     Flags `-DLED_PIN`, `-DLED_BRIGHTNESS` (64), `-DBOOT_BRIGHTNESS` (8), `-DWIFI_TX_POWER`, `-DSILENCE_DBFS`,
     `-DFRONT_DEG` (0), `-DSINRIC_STACK` (8192), `-DPOWER_LIMIT_MA` (FastLED 5 V cap, unset), `-DBURST_GAIN` (1.0),
