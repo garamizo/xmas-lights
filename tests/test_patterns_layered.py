@@ -1,3 +1,4 @@
+import hashlib
 import shutil
 
 import numpy as np
@@ -189,3 +190,16 @@ def test_preview_front_deg(exe, monkeypatch, tmp_path, args, deg):
     fp.main(["playlist", "1", "--out", str(tmp_path / "p.mp4"), *args])
     want = front_deg_default() if deg is None else deg
     assert seen["front_deg"] == want and seen["video_front"] == want and seen["pattern"] is None
+
+
+# Frozen before the heap levers (spec "Heap levers" 2-3): the playlist must stay byte-identical.
+PLAYLIST_SHA = {
+    1: "e48bc90b627e88d717c8bcb697af51971f59845bf775ec8d9f02c8395650d75e",
+    7: "f31c3d6b33df342bd26059784c141b430ad3ccef7bd02b9bfe2b3ef440ff70cd",
+}
+
+
+@pytest.mark.parametrize("seed", [1, 7])
+def test_playlist_bytes_frozen(exe, seed):  # 13 runs, every fade of the first round, across the millis() wrap
+    f, ev = render(exe, "composite", seconds=400, fps=10, seed=seed, start_ms=0xFFFFFFFF - 200000)
+    assert hashlib.sha256(f.tobytes() + repr(ev).encode()).hexdigest() == PLAYLIST_SHA[seed]
