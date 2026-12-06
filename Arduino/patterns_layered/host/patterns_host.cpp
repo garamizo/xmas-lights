@@ -34,6 +34,14 @@ static bool all_equal(const CRGB *o, CRGB c) {
   return true;
 }
 
+static void setup_fakes(Fake *f, int n, std::vector<int> *log, Pattern **p) {
+  for (int i = 0; i < n; i++) {
+    f[i].id = i; f[i].log = log; f[i].name = "fake";
+    f[i].color = CRGB(10 + 20 * i, 200 - 30 * i, 5 + 40 * i);
+    p[i] = &f[i];
+  }
+}
+
 static int selftest() {
   const uint32_t STEP = 50;
   static CRGB out[NUM_LEDS];
@@ -111,6 +119,202 @@ static int selftest() {
     }
     CHECK(f.starts == 3, "single fake started %d times, want 3", f.starts);
     CHECK(f.draws == frames, "single fake drawn %d times in %d frames", f.draws, frames);
+    CHECK(!f.bad_ms, "single fake ms decreased within a run");
+  }
+
+  // ---- hold / next (each case crosses the 2^32 wrap: t0 + 40000 is past it) ----
+  const uint32_t T0 = 0xFFFFFFFFu - 40000u;
+
+  // held for 5 runs: no crossfade, one start() in total
+  {
+    static Fake f[4];
+    std::vector<int> log;
+    Pattern *p[4];
+    setup_fakes(f, 4, &log, p);
+    Show show(p, 4);
+    show.frame(T0, out);
+    show.hold(true, T0);
+    CHECK(show.held(), "hold(true) not held");
+    show.hold(true, T0 + STEP);  // twice: no-op
+    for (uint32_t k = 1; k * STEP <= 5 * RUN_MS; k++) {
+      show.frame(T0 + k * STEP, out);
+      CHECK(!show.incoming(), "held show faded at +%u ms", k * STEP);
+    }
+    CHECK(log.size() == 1, "held show started %zu runs", log.size());
+    const Fake *cur = static_cast<const Fake *>(show.current());
+    CHECK(cur->last_ms == 5 * RUN_MS && !cur->bad_ms, "held fake ms %u", cur->last_ms);
+  }
+
+  // hold set during a fade: the fade promotes at FADE_MS, then nothing more while held
+  {
+    static Fake f[4];
+    std::vector<int> log;
+    Pattern *p[4];
+    setup_fakes(f, 4, &log, p);
+    Show show(p, 4);
+    const uint32_t t_in = T0 + RUN_MS;
+    for (uint32_t k = 0; k * STEP <= 5 * RUN_MS; k++) {
+      const uint32_t now = T0 + k * STEP;
+      if (now - t_in == 500) show.hold(true, now);
+      show.frame(now, out);
+      if (now - t_in == 0) CHECK(show.incoming(), "timer fade did not start at RUN_MS");
+      if (now - t_in == FADE_MS - STEP) CHECK(show.incoming(), "held fade ended early");
+      if (now - t_in == FADE_MS) {
+        CHECK(!show.incoming(), "held fade did not promote at FADE_MS");
+        const Fake *cur = static_cast<const Fake *>(show.current());
+        CHECK(cur->id == log[1] && cur->last_ms == FADE_MS, "promoted fake %d ms %u", cur->id, cur->last_ms);
+      }
+      if (now - t_in > FADE_MS && now - T0 > RUN_MS) CHECK(!show.incoming(), "held show faded at +%u ms", now - T0);
+    }
+    CHECK(log.size() == 2, "hold during fade: %zu runs started, want 2", log.size());
+  }
+
+  // release at t: the current pattern keeps running (no rewind, no start()), next fade exactly at t + RUN_MS
+  {
+    static Fake f[4];
+    std::vector<int> log;
+    Pattern *p[4];
+    setup_fakes(f, 4, &log, p);
+    Show show(p, 4);
+    const uint32_t t_rel = T0 + 45000;  // past the wrap
+    show.frame(T0, out);
+    show.hold(true, T0);
+    const Fake *first = static_cast<const Fake *>(show.current());
+    for (uint32_t k = 1; k * STEP <= 45000 + RUN_MS; k++) {
+      const uint32_t now = T0 + k * STEP;
+      if (now == t_rel) { show.hold(false, now); CHECK(!show.held(), "released show still held"); }
+      if (now == t_rel + STEP) show.hold(false, now);  // release when not held: no-op
+      show.frame(now, out);
+      if (now - t_rel == RUN_MS) {
+        CHECK(show.incoming(), "no fade at release + RUN_MS");
+        CHECK(first->last_ms == now - T0, "outgoing fake ms %u, want %u", first->last_ms, now - T0);
+      } else {
+        CHECK(!show.incoming(), "fade at +%u ms, release at +45000", now - T0);
+        CHECK(first->last_ms == now - T0, "held fake ms %u, want %u (rewound?)", first->last_ms, now - T0);
+      }
+    }
+    CHECK(first->starts == 1 && !first->bad_ms && log.size() == 2, "release: starts %d, runs %zu", first->starts, log.size());
+  }
+
+  // release during a fade (t_in < t): after promotion the next fade starts at t + RUN_MS
+  {
+    static Fake f[4];
+    std::vector<int> log;
+    Pattern *p[4];
+    setup_fakes(f, 4, &log, p);
+    Show show(p, 4);
+    const uint32_t t_in = T0 + RUN_MS, t_rel = t_in + 1000;
+    for (uint32_t k = 0; k * STEP <= RUN_MS + 1000 + RUN_MS; k++) {
+      const uint32_t now = T0 + k * STEP;
+      if (now - t_in == 200) show.hold(true, now);
+      if (now == t_rel) show.hold(false, now);
+      show.frame(now, out);
+      if (now - t_in == FADE_MS) CHECK(!show.incoming(), "fade did not promote at FADE_MS");
+      if (now - t_in > FADE_MS && now - t_rel < RUN_MS) CHECK(!show.incoming(), "fade at +%u ms before release + RUN_MS", now - T0);
+      if (now - t_rel == RUN_MS) CHECK(show.incoming(), "no fade at release + RUN_MS");
+    }
+    CHECK(log.size() == 3, "release in fade: %zu runs started, want 3", log.size());
+  }
+
+  // next() mid-run, then next() while held: exactly one fade each, starting at that now
+  {
+    static Fake f[4];
+    std::vector<int> log;
+    Pattern *p[4];
+    setup_fakes(f, 4, &log, p);
+    Show show(p, 4);
+    const uint32_t t_n1 = T0 + 10000, t_hold = T0 + 15000, t_n2 = T0 + 30000;
+    for (uint32_t k = 0; k * STEP <= 30000 + 3 * RUN_MS; k++) {
+      const uint32_t now = T0 + k * STEP;
+      if (now == t_hold) show.hold(true, now);
+      if (now == t_n1 || now == t_n2) {
+        CHECK(!show.incoming(), "fade running before next()");
+        show.next(now);
+        CHECK(show.incoming(), "next() did not start a fade");
+        show.frame(now, out);
+        const Fake *in = static_cast<const Fake *>(show.incoming());
+        CHECK(in && in->last_ms == 0 && in->draws_since_start == 1, "next() fade does not start at now");
+        continue;
+      }
+      show.frame(now, out);
+      if (now - t_n1 == FADE_MS || now - t_n2 == FADE_MS) CHECK(!show.incoming(), "next() fade did not promote at FADE_MS");
+    }
+    CHECK(log.size() == 3, "next mid-run and held: %zu runs started, want 3", log.size());
+  }
+
+  // next() during a fade is ignored and does not consume the order: two rounds, each fake once per round
+  {
+    static Fake f[4];
+    std::vector<int> log;
+    Pattern *p[4];
+    setup_fakes(f, 4, &log, p);
+    Show show(p, 4);
+    uint32_t t_in = 0;
+    bool in_fade = false;
+    for (uint32_t k = 0; log.size() < 9; k++) {
+      const uint32_t now = T0 + k * STEP;
+      show.frame(now, out);
+      if (show.incoming() && !in_fade) { in_fade = true; t_in = now; }
+      if (in_fade && (now - t_in == 500 || now - t_in == 1000)) {
+        const Pattern *before = show.incoming();
+        const size_t n = log.size();
+        show.next(now);
+        CHECK(show.incoming() == before && log.size() == n, "next() during a fade changed the incoming pattern");
+      }
+      if (!show.incoming()) in_fade = false;
+      CHECK(k * STEP <= 10 * RUN_MS, "rotation stalled");
+    }
+    for (size_t r = 0; r + 4 <= 8; r += 4) {
+      int seen[4] = {0, 0, 0, 0};
+      for (int i = 0; i < 4; i++) seen[log[r + i]]++;
+      for (int i = 0; i < 4; i++) CHECK(seen[i] == 1, "next in fade, round %zu: fake %d appears %d times", r / 4, i, seen[i]);
+    }
+  }
+
+  // next() only (one every 2 s, many round ends): each round a permutation, never an immediate repeat
+  {
+    static Fake f[4];
+    std::vector<int> log;
+    Pattern *p[4];
+    setup_fakes(f, 4, &log, p);
+    Show show(p, 4);
+    const uint32_t ROUNDS = 20;
+    for (uint32_t k = 0; k * STEP <= ROUNDS * 4 * 2000; k++) {
+      const uint32_t now = T0 + k * STEP;
+      if (k && (k * STEP) % 2000 == 0) show.next(now);
+      show.frame(now, out);
+    }
+    CHECK(log.size() == ROUNDS * 4 + 1, "next-only: %zu runs started", log.size());
+    for (size_t r = 0; r + 4 <= log.size(); r += 4) {
+      int seen[4] = {0, 0, 0, 0};
+      for (int i = 0; i < 4; i++) seen[log[r + i]]++;
+      for (int i = 0; i < 4; i++) CHECK(seen[i] == 1, "next-only round %zu: fake %d appears %d times", r / 4, i, seen[i]);
+    }
+    for (size_t i = 1; i < log.size(); i++) CHECK(log[i] != log[i - 1], "next-only: fake %d follows itself at run %zu", log[i], i);
+  }
+
+  // n_ == 1: next() restarts the pattern (both clocks = now), never crossfades; also while held
+  {
+    static Fake f;
+    std::vector<int> log;
+    Pattern *p[1];
+    setup_fakes(&f, 1, &log, p);
+    Show show(p, 1);
+    show.next(T0);  // before the first frame: ignored
+    CHECK(f.starts == 0, "next() before the first frame started the fake");
+    const uint32_t t_n1 = T0 + 10000, t_hold = T0 + 50000, t_n2 = T0 + 80000;  // unheld, the timer would restart at +70000
+    int want = 0;
+    for (uint32_t k = 0; k * STEP <= 80000 + RUN_MS; k++) {
+      const uint32_t now = T0 + k * STEP;
+      if (now == t_hold) show.hold(true, now);
+      if (now == t_n1 || now == t_n2) show.next(now);
+      show.frame(now, out);
+      CHECK(!show.incoming(), "single-pattern next() faded");
+      // starts: first frame, next at +10000, timer at +40000, next (held) at +80000
+      want = 1 + (now - T0 >= 10000) + (now - T0 >= 40000) + (now - T0 >= 80000);
+      CHECK(f.starts == want, "single fake starts %d at +%u ms, want %d", f.starts, now - T0, want);
+      if (now == t_n1 || now == t_n2) CHECK(f.last_ms == 0, "single next() did not draw from ms 0");
+    }
     CHECK(!f.bad_ms, "single fake ms decreased within a run");
   }
   puts("selftest ok");

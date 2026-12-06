@@ -26,23 +26,9 @@ class Show {
       cur_ = order_[0];
       pos_ = 0;
       pats_[cur_]->start();
-      t_cur_ = now;
+      t_cur_ = t_rot_ = now;
     }
-    if (inc_ < 0 && now - t_cur_ >= RUN_MS) {
-      if (n_ == 1) {
-        pats_[cur_]->start();
-        t_cur_ = now;
-      } else {
-        if (++pos_ >= n_) {
-          shuffle_();
-          pos_ = 0;
-          if (order_[0] == cur_) { uint8_t t = order_[0]; order_[0] = order_[1]; order_[1] = t; }
-        }
-        inc_ = order_[pos_];
-        pats_[inc_]->start();
-        t_in_ = now;
-      }
-    }
+    if (inc_ < 0 && !held_ && now - t_rot_ >= RUN_MS) begin_fade_(now);
     static CRGB a[NUM_LEDS], b[NUM_LEDS];
     fill_solid(a, NUM_LEDS, CRGB::Black);
     if (inc_ < 0) {
@@ -52,6 +38,8 @@ class Show {
     }
     if (now - t_in_ >= FADE_MS) {  // promote: state survives, no restart
       cur_ = inc_; inc_ = -1; t_cur_ = t_in_;
+      t_rot_ = release_in_fade_ ? t_rel_ : t_in_;  // a release during the fade is the later of the two
+      release_in_fade_ = false;
       pats_[cur_]->draw(now - t_cur_, a);
       for (int i = 0; i < NUM_LEDS; i++) out[i] = a[i];
       return;
@@ -67,7 +55,42 @@ class Show {
   const Pattern *current() const { return begun_ ? pats_[cur_] : nullptr; }
   const Pattern *incoming() const { return inc_ >= 0 ? pats_[inc_] : nullptr; }
 
+  // While held, the rotation never starts a crossfade (one already running completes and promotes).
+  // Release: the current pattern gets a fresh RUN_MS from now, without restarting (t_cur_ untouched);
+  // during a fade the release time is kept for the promotion. Repeating the current state is a no-op.
+  void hold(bool on, uint32_t now) {
+    if (on == held_) return;
+    held_ = on;
+    if (on) return;
+    if (inc_ >= 0) { release_in_fade_ = true; t_rel_ = now; }
+    else t_rot_ = now;
+  }
+  bool held() const { return held_; }
+
+  // Crossfade to the next pattern in the shuffled order now, exactly as the timer does, held or not.
+  // Ignored during a crossfade (the order is not consumed) and before the first frame().
+  void next(uint32_t now) {
+    if (!begun_ || inc_ >= 0) return;
+    begin_fade_(now);
+  }
+
  private:
+  // The rotation step (timer and next()): with one pattern restart it, else start the crossfade to the next.
+  void begin_fade_(uint32_t now) {
+    if (n_ == 1) {
+      pats_[cur_]->start();
+      t_cur_ = t_rot_ = now;
+      return;
+    }
+    if (++pos_ >= n_) {
+      shuffle_();
+      pos_ = 0;
+      if (order_[0] == cur_) { uint8_t t = order_[0]; order_[0] = order_[1]; order_[1] = t; }
+    }
+    inc_ = order_[pos_];
+    pats_[inc_]->start();
+    t_in_ = now;
+  }
   void shuffle_() {
     for (uint8_t i = 0; i < n_; i++) order_[i] = i;
     for (uint8_t k = n_; k > 1; k--) {  // Fisher-Yates
@@ -80,8 +103,10 @@ class Show {
   uint8_t order_[16];
   uint8_t pos_ = 0;
   int8_t cur_ = 0, inc_ = -1;
-  bool begun_ = false;
-  uint32_t t_cur_ = 0, t_in_ = 0;
+  bool begun_ = false, held_ = false, release_in_fade_ = false;
+  // t_cur_: animation clock (current run's start()); t_rot_: rotation clock (RUN_MS counts from it).
+  // Without hold()/next(), t_rot_ == t_cur_ always.
+  uint32_t t_cur_ = 0, t_rot_ = 0, t_in_ = 0, t_rel_ = 0;
 };
 
 // ---- background, topper, compositing ----
