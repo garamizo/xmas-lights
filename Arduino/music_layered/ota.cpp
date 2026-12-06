@@ -5,6 +5,7 @@
 #include <Arduino.h>
 #include <esp_app_desc.h>
 #include <esp_ota_ops.h>
+#include <esp_timer.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -23,7 +24,7 @@ namespace {
 
 uint8_t s_buf[1024];        // httpd task only
 std::atomic<int> s_reg{0};  // 0: not queued, 1: queued, 2: registered, -1: failed (retry)
-bool s_kept = false;        // loop task only
+std::atomic<bool> s_kept{false};  // set by the loop task, read by the boot guard (esp_timer task)
 
 const char* state_name() {
   esp_ota_img_states_t st;
@@ -131,7 +132,22 @@ void register_handlers(void* hd) {
   s_reg = e == ESP_OK ? 2 : -1;
 }
 
+void guard_expired(void*) {
+  if (s_kept) return;
+  Serial.println("music_layered: OTA: new image not kept within 2 min of boot: rolling back");
+  esp_ota_mark_app_invalid_rollback_and_reboot();
+}
+
 }  // namespace
+
+void ota_boot_guard() {
+  if (strcmp(state_name(), "pending") != 0) return;
+  esp_timer_create_args_t a = {};
+  a.callback = guard_expired;
+  a.name = "ota_guard";
+  esp_timer_handle_t t = nullptr;
+  if (esp_timer_create(&a, &t) == ESP_OK) esp_timer_start_once(t, kOtaGuardUs);
+}
 
 void ota_tick(httpd_handle_t server, int64_t now_us, int64_t server_up_us) {
   if (!server) return;

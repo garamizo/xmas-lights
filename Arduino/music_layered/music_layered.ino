@@ -348,6 +348,7 @@ void setup() {
     ok = events && status && net_audio_begin(events, status);
   }
   boot_ok = ok;
+  ota_boot_guard();  // after the boot allocations (its timer must not fragment the heap before them)
   st = music::safe_status(esp_timer_get_time());
 
   FastLED.addLeds<WS2811, LED_PIN, RGB>(leds, NUM_LEDS).setCorrection(TypicalLEDStrip);

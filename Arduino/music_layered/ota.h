@@ -6,13 +6,19 @@
 //   GET  /version  "<app ELF SHA-256> <valid|pending|undefined>\n": the recipe checks that the board runs the
 //                  build it sent and that the build was kept.
 // A new image is kept (rollback cancelled) once /update is registered and the server has been up for
-// kOtaKeepAfterUs: an image that crashes, hangs in its boot allocations or loses power before then goes back to
-// the previous image on the next boot. Flashing (over the air) a build without this file locks OTA out: such an
-// image is kept at boot by Arduino and has no /update; recovery is a USB flash.
+// kOtaKeepAfterUs: an image that crashes, hangs (ota_boot_guard) or loses power before then goes back to the
+// previous image. Flashing (over the air) a build without this file locks OTA out: such an image is kept at boot
+// by Arduino and has no /update; recovery is a USB flash.
 #include <esp_http_server.h>
 #include <stdint.h>
 
 constexpr int64_t kOtaKeepAfterUs = 30000000;
+constexpr int64_t kOtaGuardUs = 120000000;  // a new image not kept by then (hung boot, no server) rolls back
+
+// Early in setup(): a new, unverified image gets a timer that restarts it into the previous image if it is
+// not kept within kOtaGuardUs (a hang never resets by itself, and the bootloader rolls back only on a reset).
+// Also rolls back a good image whose WiFi stays down that long after the update.
+void ota_boot_guard();
 
 httpd_handle_t portal_http_handle();  // the portal's server (portal_server.cpp), nullptr until portal_begin()
 // Loop task, periodically (music_layered: once per second) while the server is up: registers the handlers (in
