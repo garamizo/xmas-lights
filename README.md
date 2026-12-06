@@ -177,6 +177,39 @@ the commit recorded in `model_data.h` (`music.MADMOM_COMMIT`); `just setup` inst
 The output is deterministic: `test_regenerates_byte_for_byte` (skipped without madmom
 at the pinned commit) checks it.
 
+### Live portal on the ESP32
+
+`just lights-portal /dev/ttyUSB0` flashes `Arduino/music_portal`: the same beat tracker and wave show as the
+music show, but the audio comes from a phone's (or laptop's) browser microphone, streamed to the board over
+WiFi, instead of the I2S microphone. The board serves the page itself and runs the tracker on the stream;
+the page shows the tracker's numbers and the board's own. No wiring besides the LEDs, no Alexa; it needs
+`Arduino/common/credentials.h` for `WIFI_SSID` and `WIFI_PASS` (the Sinric keys are unused). Flags as for
+`just pio`: `-DLED_PIN=N`, `-DLED_BRIGHTNESS=N`, `-DSILENCE_DBFS=N` (the microphone and `-DMUSIC_DEBUG` flags
+do not apply). Uses the same `min_spiffs` partition table and non-commercial model licence as the music show.
+
+1. Give the board a DHCP reservation in the router, so its address stays the same.
+2. Flash it and watch serial (`pio device monitor -d Arduino/music_portal`): once on WiFi it prints
+   `music_portal: open http://<ip>/ ...`.
+3. Browsers open the microphone only on https or localhost, and the board serves plain http. On the phone,
+   in Chrome, open `chrome://flags/#unsafely-treat-insecure-origin-as-secure`, add `http://<board ip>`
+   (the address as in the serial line), set the flag to Enabled and relaunch Chrome. Do this once; it only
+   holds while the board's address stays the same.
+4. Open `http://<board ip>/` and press Start. One browser streams at a time: a second one takes the board
+   over, and the first shows "another browser took over" until you press Start there again. When the stream
+   stops the tree fades to warm white.
+
+The "board" panel under the spectrum shows the board's numbers, refreshed about 4 times a second: hop mean
+and max ms (tracker time per 10 ms of audio; the mean must stay well under 10), heap free, minimum and largest
+block, free stack of the audio task, discontinuities and full resets (gaps in the stream and tracker restarts
+after them), fps and draw p99/max ms (the LED loop), event age p95 (a beat's age when first shown), overruns
+(hops dropped because the tracker fell behind; expect 0), queue peak, stale hops (more than 1 s late, dropped),
+sends skipped (stats the board had no time to send), ring overflow (telemetry records lost), RSSI, lateness
+max (how late a hop arrived against the stream's clock), uptime, shed (samples the page dropped to catch up)
+and the board backlog seen by the browser (audio sent but not yet processed, in ms).
+
+This tests the network path, the tracker and the show on the real board. It does not test the I2S
+microphone path (`audio_task.cpp`): that stays with the music show on the board.
+
 ### Synthetic video
 
 `just synth` renders a walk-around video of a blinking tree with known geometry

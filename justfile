@@ -84,17 +84,17 @@ pio *args:
       if (( ${#ports[@]} )); then printf '  %s\n' "${ports[@]}"; else echo "  none found (board plugged in?)"; fi
       echo "sketches:"
       for f in Arduino/*/platformio.ini; do f=${f%/platformio.ini}; echo "  ${f#Arduino/}"; done
-      echo "  (patterns_3d, patterns_layered, patterns_1d and music_3d need Arduino/common/credentials.h)"
+      echo "  (patterns_3d, patterns_layered, patterns_1d, music_3d and music_portal need Arduino/common/credentials.h)"
       echo "flags:"
       echo "  -DLED_PIN=N         data GPIO (default 13)"
       echo "  -DLED_COUNT=N       bulb count (default 450); calibrate_blinker: 1-512, must match coordinates.h"
-      echo "  -DLED_BRIGHTNESS=N  1-255, calibrate_blinker, strip_test and music_3d (default 255), patterns_1d (default 128)"
+      echo "  -DLED_BRIGHTNESS=N  1-255, calibrate_blinker, strip_test, music_3d and music_portal (default 255), patterns_1d (default 128)"
       echo "  -DFRONT_DEG=N       patterns_layered: front, degrees CCW seen from above from bulb 0's side (default 0)"
       echo "  -DLED_GREEN=N, -DLED_RED=N  1-255, calibrate_blinker code colours (default 255)"
       echo "  -DMIC_SCK=N, -DMIC_WS=N, -DMIC_SD=N  music_3d: INMP441 microphone GPIOs (default 26, 25, 33)"
       echo "  -DMIC_SLOT_RIGHT    music_3d: capture the right I2S slot (level stuck near -120 dBFS with the mic wired)"
       echo "  -DMIC_GAIN_DB=N     music_3d: fixed microphone gain in dB (default: automatic gain)"
-      echo "  -DSILENCE_DBFS=N    music_3d: no beats below this input level (default -60)"
+      echo "  -DSILENCE_DBFS=N    music_3d, music_portal: no beats below this input level (default -60)"
       echo "  -DMUSIC_DEBUG=1     music_3d: audio and draw stats on serial once per second"
       echo "  -DMUSIC_FAKE_I2S_FAIL=N  music_3d: the first N microphone inits fail (bring-up test)"
     }
@@ -129,6 +129,13 @@ lights-music *args:
     if [[ $# -eq 0 ]]; then exec {{just_executable()}} pio; fi
     port="$1"; shift
     exec {{just_executable()}} pio "$port" music_3d "$@"
+
+# Flash the ESP32 portal (a phone's browser streams its mic over WiFi to the board; no I2S microphone, no Alexa): `just lights-portal <port> [-D flags]`
+lights-portal *args:
+    #!/usr/bin/env bash
+    if [[ $# -eq 0 ]]; then exec {{just_executable()}} pio; fi
+    port="$1"; shift
+    exec {{just_executable()}} pio "$port" music_portal "$@"
 
 # Live portal: a phone or laptop mic drives the simulated tree in the browser (the music_3d show, run in Python).
 # `just live-portal up [port]` starts it in the background (https on the tailnet, browsers open the mic only on https), `down` stops it. `up` runs `just setup` first if .env is missing or stale.

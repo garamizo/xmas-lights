@@ -44,7 +44,17 @@ of every bulb, so the firmware can draw space-dependent patterns.
     as a static it overflows the ESP32's .bss segment. Flags `-DMIC_SCK/WS/SD`, `-DMIC_SLOT_RIGHT`, `-DMIC_GAIN_DB` (unset = AGC),
     `-DSILENCE_DBFS` (-60), `-DMUSIC_DEBUG=1`, `-DMUSIC_FAKE_I2S_FAIL=N`. `just lights-music <port>`.
     Model CC BY-NC-SA 4.0 (non-commercial).
-  - `common/` — shared by `patterns_3d`, `patterns_layered`, `patterns_1d` and `music_3d`: `alexa.h` (Alexa on/off + brightness,
+  - `music_portal/` — PlatformIO: a phone's Chrome streams its mic to the board over plain http (`/` page,
+    `/data` bulb positions, `/ws` WebSocket: binary frames in = LE u32 first-sample index + int16 mono 44.1 kHz,
+    JSON stats out every 100 ms; one session at a time, a newer one takes over with close 4001) instead of
+    the I2S mic. Runs `music_3d`'s tracker and show unchanged (`core.cpp` compiles `../music_3d/beat_tracker.cpp`;
+    `-I ../music_3d`). Files: `stream_hops.h` (frames -> hops, board clock, stale drop), `portal_core.h/.cpp`
+    (session fence, telemetry, stats JSON; host-compilable), `net_audio.*` (hop queue, audio task, core 0),
+    `portal_server.*` (esp_http_server), `portal.html` (gzipped into the generated, gitignored `portal_page.h`
+    by `gen_page.py`). Tests: `test_music_portal.py` (+ `portal_host.cpp`), `test_portal_page.py` (node),
+    `tests/portal_smoke.py URL` (board protocol check). Flags `-DLED_PIN`, `-DLED_BRIGHTNESS`, `-DSILENCE_DBFS`;
+    no Alexa/Sinric; WiFi from `common/credentials.h`. `just lights-portal <port>`.
+  - `common/` — shared by `patterns_3d`, `patterns_layered`, `patterns_1d` and `music_3d` (`music_portal` uses only `credentials.h`): `alexa.h` (Alexa on/off + brightness,
     background WiFi, Sinric Pro in its own core-0 task; patterns run without WiFi) and
     `credentials.h` (`WIFI_SSID`, `WIFI_PASS`, `APP_KEY`, `APP_SECRET`, `LIGHT_ID`; gitignored,
     template `credentials.example.h`).
