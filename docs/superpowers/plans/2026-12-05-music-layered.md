@@ -205,7 +205,7 @@ Fill the two hashes by running the render on the unmodified tree; commit the tes
   - `cap`: song(120, 300): one change, reason cap, at 240 s.
   - `quiet_room`: 120 s gate closed; 120 s gate open with calm, unaccepted beats: `music` never true, no change.
   - `music_ends`: music false 8 s after the last accepted beat, no change at that moment.
-  - `loss_mid_song`: song(120,20) loss(3) song(120,20): no change, `music` stays true, tempo kept; the first period after the loss (3.5 s) does not start a candidate. `loss_10s_ends_music`. Timers freeze during a loss: `loss_freezes_min`: a change at t, then a 15 s loss starting at t+10 s, then a gap at t+12 s of live audio (inside the window: dropped; 22 s of wall time is not 20 s of live time); `loss_freezes_cap`: a 20 s loss just before the 240 s cap: the cap fires 20 s later in wall time; `loss_interrupts_gap`: 1.5 s of gap, a 2 s loss, 0.6 s more gap: no change (a loss resets the partly accumulated gap, which needs 2 s of continuous live status).
+  - `loss_mid_song`: song(120,20) loss(3) song(120,20): no change, `music` stays true, tempo kept; the first period after the loss (3.5 s) does not start a candidate. `loss_10s_ends_music`. Timers freeze during a loss: `loss_freezes_min`: a change at t, then a 15 s loss starting at t+10 s, then a gap at t+12 s of live audio (inside the window: dropped; 22 s of wall time is not 20 s of live time); `loss_freezes_cap`: a 20 s loss just before the 240 s cap: the cap fires 20 s later in wall time; `loss_interrupts_gap`: 1.5 s of gap, a 2 s loss, then gap again: one change 0.5 s into the second part (the gap timer is frozen, not reset, per the spec).
 - [ ] **Step 2: Run**: fail (header missing).
 - [ ] **Step 3: Implement `song.h`.**
 - [ ] **Step 4: Verify**: `.env/bin/pytest -q tests/test_music_layered.py`.
@@ -223,6 +223,7 @@ Fill the two hashes by running the render on the unmodified tree; commit the tes
 - Produces:
   - `bool accept_beat(const music::ShowStatus& st, float strength, float min_strength);` — `gate_open && !calm && !stopped && strength >= min_strength`.
   - `void add_bursts_crgb(const music::WaveShow& w, int64_t now_us, float gain, CRGB* leds);` — positions from `cartesian` (via `geometry.h`); for each live burst and bulb: `v = burst_gain * gain * (0.6 col + 0.4) * 255`, rounded, saturating add per channel; skips when `gain <= 0`.
+  - `struct LiveState { uint32_t gen; uint32_t processed; int64_t advanced_us; };` and `bool audio_live_step(LiveState& s, uint32_t live_gen, uint32_t snap_gen, uint32_t processed, int64_t now_us);` — the `audio_live` rule of Task 8 Step 1.
   - `void music_frame(Show& show, uint32_t now_ms, const music::WaveShow& w, const music::ShowMix& mix, float gain_scale, int64_t now_us, CRGB* leds);` — `compose(show, now_ms, leds)` then `add_bursts_crgb(w, now_us, (1 - mix.m) * gain_scale, leds)`.
 - [ ] **Step 1: Failing tests:**
   - `accept_rule`: truth table over gate/calm/stopped/strength vs `min_strength` 0 and 0.3.
