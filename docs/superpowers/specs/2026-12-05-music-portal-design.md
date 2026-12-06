@@ -126,8 +126,8 @@ priority 3 and ISRs can inflate it, the same set as in production minus Sinric (
 ### Data flow
 
 ```
-phone mic -> AudioWorklet (44.1 kHz) -> page batches ~20 ms -> WebSocket binary frame
-  -> httpd: validate, cut 441-sample hops at stream positions -> hop queue (8 hops)
+phone mic -> AudioWorklet (22 kHz) -> page batches ~20 ms -> WebSocket binary frame (/ws?rate=22000)
+  -> httpd: validate, cut 220-sample hops at stream positions -> hop queue (16 hops)
   -> front task (core 0): session fence, discontinuity if needed -> TrackerFront -> frame queue (4)
   -> back task (core 1): drop frames of a stale session, apply the gap -> TrackerBack
        -> events queue (draw loop, unchanged) + ShowStatus mailbox (draw loop, unchanged)
@@ -136,20 +136,25 @@ phone mic -> AudioWorklet (44.1 kHz) -> page batches ~20 ms -> WebSocket binary 
   -> httpd, every ~100 ms (a FreeRTOS timer calls httpd_queue_work): read snapshot + drain ring -> JSON -> send
 ```
 
-### Wire protocol (one WebSocket, `/ws`; a session = one WebSocket connection)
+### Wire protocol (one WebSocket, `/ws?rate=22000`; a session = one WebSocket connection)
+
+(Updated 2026-12-05 for the 22 kHz input stage, spec `2026-12-05-sample-rate-22k-design.md`: the numbers
+below were 44100 Hz, 441-sample hops, 2048-sample frames and an 8-hop queue.) The handshake's query must name
+the board's rate; a socket without it, or with another rate (a page left open across a reflash), is closed
+with 4004 `wrong sample rate: reload the page` before any session starts, so it never takes the board.
 
 - Page -> board, binary: `uint32 LE first_sample` (stream position of the frame's first sample, 0 at Start)
-  then 1..2048 `int16 LE` mono samples at 44100 Hz (frame length 6..4100 bytes, checked from the frame header
+  then 1..1024 `int16 LE` mono samples at 22000 Hz (frame length 6..2052 bytes, checked from the frame header
   before reading the payload into a fixed receive buffer; anything else closes the socket with a reason).
-  int16 halves the bandwidth (88 KB/s); its -96 dBFS floor is far below the -60 dBFS silence gate.
+  int16 halves the bandwidth (44 KB/s); its -96 dBFS floor is far below the -60 dBFS silence gate.
 - Board -> page, text JSON about every 100 ms: `records` (per processed hop since the last message: stream end
   position, activation; plus beat events with `down`, `period`, `s`), `level`, `gain`, `gate`, `calm`,
   `stopped`, `ended`, `contrast`, `periodicity`, `strength`, `meter`, `processed` (stream end position of the
   last processed hop), the PC portal's threshold fields, and a `board` object with Goal 2's numbers and the
   telemetry ring's overflow count. Positions make gaps explicit (no "first index + array"). Field names
   follow the PC portal's reply where one exists.
-- Close reasons (WebSocket close code + text): `taken over` (a newer browser connected), `bad frame`, `stale`
-  (see backlog limits).
+- Close reasons (WebSocket close code + text): 4001 `taken over` (a newer browser connected), 4002 `bad frame`,
+  4003 `stale` (see backlog limits), 4004 `wrong sample rate: reload the page`.
 - `meter` needs a read-only accessor on `DownbeatVote` (one line in the shared core).
 
 ### Stream positions, loss and the board clock (`net_audio`, host-compilable)
@@ -157,13 +162,13 @@ phone mic -> AudioWorklet (44.1 kHz) -> page batches ~20 ms -> WebSocket binary 
 Three times are kept apart:
 
 1. **Stream position** (samples since Start) decides everything about the audio: hop boundaries are at
-   multiples of 441 from position 0 (after a jump, samples before the next boundary are discarded), and
+   multiples of 220 from position 0 (after a jump, samples before the next boundary are discarded), and
    **loss is counted from positions only**. When the next accepted hop starts at position `p` and the previous
-   pushed hop ended at `e`, the hop carries a discontinuity of `p - e` samples (a multiple of 441): the index
+   pushed hop ended at `e`, the hop carries a discontinuity of `p - e` samples (a multiple of 220): the index
    jump plus any discarded partial hop plus hops dropped from a full queue. Arrival
    times never count as loss, so a WiFi stall with intact audio gives no discontinuity.
 2. **Board show time** `t_end_us` passed to `push_hop` (and so to events and the show) maps stream positions
-   to the board clock: `t_end = origin + end_position * 1e6 / 44100`. `origin` is anchored at the first
+   to the board clock: `t_end = origin + end_position * 1e6 / 22000`. `origin` is anchored at the first
    frame (arrival time minus its position) and follows the minimum observed delay: on every frame
    `origin = min(origin, arrival - position)` (never dated in the future), plus a slow upward correction of
    at most 1 ms per second when every frame of the last 2 s arrived later than its mapping (clock drift
@@ -221,7 +226,7 @@ Three times are kept apart:
 - Page checks before Start: `window.isSecureContext`, `navigator.mediaDevices` and `audioWorklet`. If missing
   it shows the exact fix: open `chrome://flags/#unsafely-treat-insecure-origin-as-secure`, add
   `location.origin`, relaunch Chrome.
-- The page asks for a 44100 Hz `AudioContext`; another rate -> it refuses to start and says so.
+- The page asks for a 22000 Hz `AudioContext`; another rate -> it refuses to start and says so.
 - Boot allocation order: tracker back half, front half, the two consumers, hop queue, frame queue,
   telemetry buffers, receive and send buffers, back task, front task, all before `WiFi.begin`. Any failure: no server, warm white, a serial line saying what failed and the largest free
   block. httpd start failure: warm white, serial error, retry every 5 s.
@@ -233,11 +238,11 @@ Three times are kept apart:
 | Item | Bytes |
 |---|---|
 | Tracker back half (`TrackerBack`) / front half (`TrackerFront`), measured | 50 704 / 29 920 |
-| Hop queue, 8 x 912, measured | 7 296 |
+| Hop queue, 16 x 472 (22 kHz) | 7 552 |
 | Frame queue, 4 x 792, measured | 3 168 |
 | Front task stack / back task stack | 8 192 / 4 096 |
 | httpd task stack (JSON building runs there) | 6 144 |
-| Receive buffer (one frame) + send buffer (one JSON) | ~4 100 + ~3 000 |
+| Receive buffer (one frame) + send buffer (one JSON) | ~2 052 + ~3 000 |
 | Telemetry ring (~64 records) and snapshot | ~1 500 |
 | httpd sockets: `max_open_sockets` 3, `lru_purge_enable` | lwIP, dynamic |
 
@@ -259,8 +264,8 @@ latency). Size target: gzipped well under 20 KB of flash.
 ### Testing
 
 - Host (pytest, compiled C++ like `tests/test_music_3d.py`), on the host-compilable `net_audio` core:
-  - a clip fed in random-sized frames (1..2048) gives the same hops and the same beats as the clip in
-    441-sample hops;
+  - a clip fed in random-sized frames (1..1024) gives the same hops and the same beats as the clip in
+    220-sample hops;
   - a frame batch of two hops gets show times 10 ms apart; a delivery stall with intact positions gives no
     discontinuity, and the show times keep their spacing;
   - a position jump with a partial hop pending gives one discontinuity equal to the next accepted hop's start
@@ -292,9 +297,9 @@ latency). Size target: gzipped well under 20 KB of flash.
 - Live over lossless: backlog beyond ~250 ms is dropped (page) and stale audio over 1 s is dropped (board).
 - Loss counted from stream positions; show times mapped from positions to the board clock; arrival times for
   diagnostics only.
-- int16 frames of ~20 ms (max 2048 samples); stats at ~10 Hz; hop queue 8 hops (80 ms) plus the frame queue (4).
+- int16 frames of ~20 ms (max 1024 samples); stats at ~10 Hz; hop queue 16 hops (160 ms) plus the frame queue (4).
 - Newest client wins; the displaced page waits for its user.
-- No resampling; refuse non-44.1 kHz contexts.
+- No resampling; refuse contexts not at 22 kHz (was 44.1 kHz before the 22 kHz input stage).
 - Minimum free heap >= 20 KB over 10 minutes as the board acceptance mark.
 
 ## Left to the builder

@@ -35,7 +35,7 @@
 
 namespace {
 
-constexpr size_t kRxBytes = portal::kFrameHeaderBytes + 2 * portal::kMaxFrameSamples;  // 4100: one frame
+constexpr size_t kRxBytes = portal::kFrameHeaderBytes + 2 * portal::kMaxFrameSamples;  // 2052: one frame
 constexpr size_t kTxBytes = 3072;                                                      // one stats JSON
 constexpr size_t kDiscardMax = 65536;   // a rejected frame's payload up to this size is read and dropped
                                         // before the close, so the socket closes with FIN, not RST

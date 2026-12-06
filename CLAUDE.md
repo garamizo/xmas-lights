@@ -32,7 +32,8 @@ of every bulb, so the firmware can draw space-dependent patterns.
     (matplotlib + ffmpeg; default: playlist, 40 s, the `.ino`'s FRONT_DEG).
     Host tests (`tests/test_patterns_layered.py`) need the FastLED source: `pio pkg install -d Arduino/patterns_layered` once.
   - `music_3d/` — PlatformIO music-reactive show: INMP441 I2S mic (SCK 26, WS 25, SD 33, L/R to GND) ->
-    "madmom lite" beat tracker on core 0 (`audio_task.cpp`: IDF std I2S driver, 8 x 441-frame DMA, hops dated
+    "madmom lite" beat tracker on core 0 at 22 kHz (`audio_rate.h`: `kRate` 22000, `kHop` 220, 1024-sample frames; madmom's 22 kHz
+    filterbank, 74 bands into the network's 81 inputs; `audio_task.cpp`: IDF std I2S driver, 8 x 220-frame DMA, hops dated
     by `sample_clock.h` from DMA completion stamps, gaps -> `BeatTracker::discontinuity`, init retry every 5 s)
     -> beat events (queue, depth 16) and a one-slot `ShowStatus` mailbox -> the draw loop on core 1 (`wave.h`:
     wave show mixed with the calm show). Host-compilable core (no Arduino/IDF includes): `beat_tracker.h/.cpp`
@@ -45,7 +46,8 @@ of every bulb, so the firmware can draw space-dependent patterns.
     `-DSILENCE_DBFS` (-60), `-DMUSIC_DEBUG=1`, `-DMUSIC_FAKE_I2S_FAIL=N`. `just lights-music <port>`.
     Model CC BY-NC-SA 4.0 (non-commercial).
   - `music_portal/` — PlatformIO: a phone's Chrome streams its mic to the board over plain http (`/` page,
-    `/data` bulb positions, `/ws` WebSocket: binary frames in = LE u32 first-sample index + int16 mono 44.1 kHz,
+    `/data` bulb positions, `/ws` WebSocket: binary frames in = LE u32 first-sample index + int16 mono 22 kHz (1..1024 samples; the page connects to
+    `/ws?rate=22000`, another or no rate is closed with 4004 before a session starts),
     JSON stats out every 100 ms; one session at a time, a newer one takes over with close 4001) instead of
     the I2S mic. Runs `music_3d`'s tracker and show unchanged (`core.cpp` compiles `../music_3d/beat_tracker.cpp`;
     `-I ../music_3d`). Files: `stream_hops.h` (frames -> hops, board clock, stale drop), `portal_core.h/.cpp`
@@ -106,9 +108,12 @@ Legacy: static videos + `notebooks/bundle_adjust_tree.ipynb` (`core.py`, `ba.py`
   from git only, pinned to `music.MADMOM_COMMIT` (also in `model_data.h`); `just setup` installs it (`pip install
   cython numpy`, then `pip install --no-build-isolation "madmom @ git+https://github.com/CPJKU/madmom@<commit>"`).
   The library imports it lazily (`music.py`), and the tests that need it skip without it.
-- madmom framing: the tracker uses `origin='online'` (frame i ends at sample i*441; madmom's default centres
+- madmom framing: the tracker uses `origin='online'` (frame i ends at sample i*220; madmom's default centres
   frames and reads 23 ms of future audio). The C++ frame ends at the newest sample of each pushed hop, so
-  conformance drivers feed `zeros(440) ++ x` (whole hops only) to get madmom's frames of `x` frame for frame.
+  conformance drivers feed `zeros(219) ++ x` (whole hops only) to get madmom's frames of `x` frame for frame.
+  `RNNBeatProcessor`'s preprocessing is fixed at 44.1 kHz, so the reference (`music.reference_features`) builds
+  madmom's processors for 22 kHz explicitly, on `2 * x` (the window gain 2048/1024, folded into `fb_w`).
+  `spikes/music_beat/compare_rates.py --music DIR` compares the tracker with master's 44.1 kHz one on the spike tracks.
 
 ## Setup
 
