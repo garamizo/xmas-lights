@@ -1,0 +1,253 @@
+# music_layered: the layered playlist with beat explosions, Alexa and the phone portal
+
+Status: design, 2026-12-05. Branch `feat/music-layered` (from master 04e2847, which holds the 22 kHz portal).
+
+## Intent
+
+The owner likes `patterns_layered`'s look (warm glow, the 12-pattern playlist, the gold star) and wants the
+tree to react to music without giving that look up. Today's music firmware (`music_portal`) switches between
+two whole shows: the calm show (warm white, ~0.6) when it is quiet or unsure and the wave show (near-black
+base, coloured bursts and a rising downbeat band) on confident beats. With the phone mic streaming and no
+music playing, the tree visibly flickers. The suspected mechanism (not yet confirmed on the board) is the mix
+`m` dropping on stray beats from room noise and climbing back, which swings the whole tree between warm white
+and near-black. Weak beats also draw bursts directly.
+
+The new firmware keeps the layered playlist on all the time and adds the wave show's explosions (bursts) on
+top, only while the tracker is confident there is music. The background never changes because of audio, so
+silence can at worst lose an explosion, never make the tree jump.
+
+There is no I2S microphone yet: the audio comes from a phone's Chrome over the portal (`music_portal`'s
+WebSocket protocol, unchanged). Alexa (Sinric Pro) turns the tree on and off and sets its brightness, as on
+`patterns_layered`.
+
+## Goals
+
+- A new PlatformIO firmware `Arduino/music_layered/`, flashed with `just lights-music-layered <port> [-D flags]`.
+- The `patterns_layered` playlist (glow, 12 patterns, 30 s runs, 1.5 s crossfades, star) runs from boot,
+  whether or not anyone streams, unchanged in look and timing (same `Show`, `compose`, `PATTERNS`,
+  `FRONT_DEG`).
+- Explosions on top: the wave show's bursts (one per beat, centred on a hashed bulb, radius and brightness
+  scaled by the beat's strength, colour by bar: red, green, gold, ice blue), added to the composited frame
+  with saturating adds.
+- Explosions are gated by the existing `ShowMix`: drawn at gain `1 - m`. So none in silence, none while the
+  tracker is unsure (`calm`), a 0.25 s fade on a sudden stop, a 1.5 s fade when it goes quiet, a 0.3 s fade in
+  on confirmed beats. This reuses tested logic instead of a new gate.
+- The phone portal as in `music_portal`: `GET /` page, `GET /data`, `GET /log`, `/ws?rate=22000` audio,
+  stats JSON, one session at a time.
+- Alexa on/off and brightness through `common/alexa.h`, Alexa's 100 % = `LED_BRIGHTNESS`.
+- The board stays up on the tree's supply: dim boot and 3 s ramp, WiFi TX power 8.5 dBm, boot log at `/log`,
+  as in `music_portal`.
+
+## Non-goals
+
+- `music_portal` and its files are not modified (tracked files byte-identical). It stays the known-good
+  fallback during board tests. `music_3d` and `patterns_layered` behave exactly as today.
+- No downbeat band, no calm show, no breath: only the bursts. (The band is a horizontal sweep of the whole tree
+  and would fight the patterns.)
+- Patterns do not follow tempo or loudness.
+- The portal page is reused as is: its in-browser tree preview keeps drawing the wave show (its own JS twin),
+  which no longer matches what this tree shows. Its stats, level meter and beat indicators stay valid.
+- No I2S microphone path. When the mic arrives, swapping the audio source is a later change.
+- No https, no Tailscale (owner decisions recorded for `music_portal`).
+- `just preview` (the PC video renderer) does not gain explosions.
+
+## Anti-goals
+
+- Any brightness change of the background driven by audio level or tracker state (that is the flicker).
+- A firmware that resets or lock-ups on the tree's supply more than `music_portal` does at the same brightness.
+- WiFi receive starvation mid-stream (seen before when the free heap after server start fell to ~55 KB).
+
+## Constraints and facts
+
+- Heap (the main risk). `music_portal` measured 93.6 KB free after server start at 22 kHz. WiFi receive
+  buffers ran out mid-stream once the free heap after server start was ~55 KB (largest block 11.7 KB). The
+  additions:
+  - Sinric Pro: its task stack (16 KB today in `alexa.h`), the WebSockets client and ArduinoJson documents,
+    plus TLS: an mbedTLS handshake takes roughly 40-50 KB at its peak, which this firmware cannot afford.
+  - The layered show's static buffers (DRAM `.bss` comes out of the same heap): per-bulb `float` tables in
+    Stripes, Windmill, Splash, Rays (4 x 1.8 KB) and `CRGB` buffers in `show.h` (4 x 1.35 KB), ~12.6 KB.
+  - Removed: the portal's `float rgb[450][3]` (5.4 KB); bursts are drawn straight into `CRGB`.
+- Core 1 is shared: the tracker's back half (priority 3, ~5.1 ms per 10 ms hop) runs above the LED loop.
+  The wave show drew at 46-48 fps while streaming; the layered patterns cost more per frame (two patterns
+  plus a blend during crossfades, `sinf`/`fmodf`/noise per bulb), not yet measured next to the tracker.
+- Flash: `music_portal` 1.18 MB, `patterns_layered` 1.28 MB (with WiFi, Sinric, TLS). The combination fits in
+  `min_spiffs.csv`'s 1.875 MB app slot with room (estimate ~1.45 MB; the build reports the real number).
+- The tree browns out at brightness 255; it was reported working at 64.
+- `alexa.h` today owns WiFi (`WiFi.begin`, `setSleep`, `setAutoReconnect`), calls `Serial.begin`, and sets
+  `FastLED.setBrightness` from its callbacks. The portal sketch owns WiFi too (TX power must be set between
+  `WiFi.mode` and `WiFi.begin`) and sets the brightness every frame from its boot ramp.
+- `coordinates.h` has no include guard: once per translation unit. `geometry.h` includes it.
+- No flash writes while a session streams (a flash write stalls both cores' cache; the tracker reads its
+  tables from flash every hop). Sinric Pro's `restoreDeviceStates` asks the server for the state; it does not
+  write flash.
+
+## Approaches considered
+
+1. Turn `music_portal` into this show in place: smallest, one firmware to maintain, but the known-good portal
+   goes away during board testing.
+2. A new firmware next to it that compiles `music_portal`'s sources (chosen by the owner). `music_portal`
+   stays untouched as a fallback. Cost: a second sketch (~300 lines of setup: boot log, WiFi, ramp, stats) that
+   can drift from the portal's.
+3. Add the portal and tracker to `patterns_layered`: doubles that firmware, needs a new partition table, and
+   every tree without a phone would carry the music code. Dropped.
+
+## Design
+
+### Project layout
+
+`Arduino/music_layered/`:
+
+- `platformio.ini`: the portal's platform, board, `min_spiffs.csv`, 80 MHz DIO flash, `-O2` (as
+  `music_portal`); `lib_deps` FastLED 3.10.3 and the Sinric stack pinned as in `patterns_layered`
+  (ArduinoJson 7.4.3, WebSockets 2.7.3, SinricPro 3.5.2); `build_flags` `-O2 -DSINRICPRO_NOSSL`, include
+  paths for `../music_3d`, `../music_portal`, `../patterns_layered`.
+- `music_layered.ino`: the sketch (below).
+- One-line wrapper `.cpp` files that compile the shared sources into this firmware, the way
+  `music_portal/core.cpp` compiles `../music_3d/beat_tracker.cpp`: `beat_tracker.cpp`, and `music_portal`'s
+  `net_audio.cpp`, `portal_core.cpp`, `portal_server.cpp`, `boot_log.cpp`.
+- The page header: `portal_server.cpp` includes `"portal_page.h"`, which the compiler finds next to
+  `portal_server.cpp` first. So this project's pre-script regenerates `../music_portal/portal_page.h` (the
+  gitignored generated file) with `music_portal/gen_page.py`'s `generate()`, so a fresh clone builds and a
+  stale copy is never used.
+- A host-compilable header `layered_music.h` (no Arduino/IDF includes beyond what the `patterns_layered`
+  host stub provides) with the one frame function, so the composite is tested on the PC.
+
+### Explosions: `WaveShow::add_bursts` in `wave.h`
+
+A new public method on `music::WaveShow`:
+
+```cpp
+// Adds the bursts of the last 3 beats younger than kBurstS, times `gain` (0..1), to rgb (0..1 floats, not
+// clipped here). The same per-bulb term render() uses for its wave part.
+void add_bursts(int64_t now_us, const int8_t (*pos)[3], int n, float gain, float (*rgb)[3]) const;
+```
+
+`render()` is refactored to build its burst list and per-bulb term through the same private helper, so the two
+cannot drift. `render()`'s output stays bit-identical (the existing golden and conformance tests in
+`tests/test_music_3d.py` guard it). The burst colour is `0.6 * col + 0.4` with `col` the bar's hue at
+saturation 0.9, as today.
+
+Integer variant: the firmware path needs `CRGB`, not 450 x 3 floats (heap). The helper is written per bulb
+(`burst_at(i, ...) -> float g` plus the bar colour), so the firmware adds `g * gain * (0.6 col + 0.4) * 255`
+straight into each `CRGB` with saturation, without a float frame buffer. How the helper is split is left to the
+builder; the constraints are: one source for the burst geometry and timing, no 5.4 KB float frame buffer in the
+firmware, and `render()` unchanged.
+
+### The frame (`layered_music.h`, called from `loop()`)
+
+```
+compose(show, now_ms, leds)                 // patterns_layered: glow + playlist overlay + star (unchanged)
+gain = 1 - mix.m                            // ShowMix, stepped once per frame as in music_portal
+if gain > 0: for each bulb: leds[i] += burst colour * g_i * gain   (saturating, per channel, 0..255)
+```
+
+- Two clocks: the playlist uses `millis()` (uint32, as `patterns_layered`); beats, `ShowMix` and bursts use
+  `esp_timer_get_time()` (int64 us, the tracker's capture clock), as in `music_portal`. They are not mixed.
+- `ShowMix::update` gets the same inputs as in `music_portal` (the status mailbox, the last beat time). Its
+  `breath` output is unused.
+- Beat events are drained into `WaveShow::on_beat` every frame as in `music_portal`.
+- Alexa off (brightness 0): the frame is still computed and shown; FastLED's brightness does the dark.
+
+### Brightness
+
+- `LED_BRIGHTNESS` (default 64 in this firmware, not 255: the tree's supply) is Alexa's 100 %.
+- The final brightness each frame: `min(boot_ramp(now), alexa_level)`, where `boot_ramp` is `music_portal`'s
+  `portal::boot_brightness` (`BOOT_BRIGHTNESS` 8 until the server is up, then 3 s to `LED_BRIGHTNESS`) and
+  `alexa_level` is Alexa's power and percentage mapped to `0..LED_BRIGHTNESS`. The loop sets it every frame.
+- Optional power cap `-DPOWER_LIMIT_MA=N` (5 V, through FastLED's `setMaxPowerInVoltsAndMilliamps`); unset by
+  default, because FastLED's power model is for 5 V WS2812 and the tree's bulbs and supply rating are not
+  recorded. It is a lever for board tests, not a guarantee.
+
+### Alexa: changes to `common/alexa.h`
+
+Backward-compatible additions only; `patterns_3d`, `patterns_1d`, `patterns_layered`, `music_3d` keep calling
+`alexa_begin(max)` and behave as today.
+
+- A way to start Sinric Pro without touching WiFi or Serial (the portal sketch owns both), e.g.
+  `alexa_begin_sinric(uint8_t max, uint32_t stack_bytes)`; `alexa_begin(max)` becomes WiFi/Serial setup plus
+  that call with today's 16 KB stack.
+- A way for the sketch to own the brightness: the callbacks keep the state (power, level) and the sketch reads
+  it (e.g. `alexa_brightness()` -> 0..max). In the existing firmwares the callbacks still call
+  `FastLED.setBrightness` as today; in this firmware the loop's per-frame `setBrightness` makes that harmless
+  (at most one frame).
+- `SINRICPRO_NOSSL` is set in this firmware's `platformio.ini` only: Sinric Pro connects with a plain
+  WebSocket on port 80. Messages stay HMAC-signed with `APP_SECRET` (a forged command is rejected); an observer
+  on the path can see on/off and the level. The other firmwares keep TLS.
+- The Sinric task stays on core 0 at priority 1 (below the httpd task at 2 and the front audio task at 3).
+  Its stack size is a flag `-DSINRIC_STACK` (default to be measured on the board: start at 8 KB without TLS,
+  check the task's stack high-water mark, which the stats line prints).
+
+### The sketch (`music_layered.ino`)
+
+Starts from `music_portal.ino` and changes only what this design needs:
+
+- Boot order: `net_audio_reserve()`, `portal_reserve()`, the event queue and status mailbox,
+  `net_audio_begin()` first (contiguous blocks before anything fragments the heap), as today. Then FastLED,
+  Serial, the boot log, the WiFi setup (mode, TX power, sleep off, auto-reconnect, begin), then
+  `alexa_begin_sinric`. `geometry_init(FRONT_DEG)` and `random16_add_entropy(esp_random())` as in
+  `patterns_layered`.
+- On a boot allocation failure: no WiFi, no server, no Alexa, the playlist alone at `LED_BRIGHTNESS` (the
+  portal shows warm white in that case; here the playlist is the safe show).
+- The draw loop: drain beat events, peek the status, `mix.update`, the frame above, brightness, `FastLED.show()`.
+  Draw stats, the once-per-second serial line and `portal_set_draw_stats` as in `music_portal`; the serial line
+  adds the Sinric connection state and the Sinric task's stack high-water mark.
+- Boot log: as `music_portal`, in its own NVS namespace (`"mlayered"`) so a board that switches firmwares
+  does not mix the two logs. The `BootStage` list is reused; Sinric connected is not a stage.
+- `FRONT_DEG` as in `patterns_layered` (`#define` in the `.ino`, default 0, `-DFRONT_DEG=N`).
+- Flags: `LED_PIN`, `LED_BRIGHTNESS` (64), `BOOT_BRIGHTNESS` (8), `WIFI_TX_POWER` (8.5 dBm), `SILENCE_DBFS`,
+  `FRONT_DEG`, `SINRIC_STACK`, `POWER_LIMIT_MA`, and `-DNO_ALEXA` (builds without Sinric, to tell a heap or
+  supply problem from an Alexa one on the board).
+
+### Repo wiring
+
+- `justfile`: `lights-music-layered *args` (same shape as `lights-portal`).
+- `CLAUDE.md`: a `music_layered/` entry (what it is, files, flags, the reuse of `music_portal`'s sources, the
+  NOSSL note). `README` if it lists firmwares.
+- `.gitignore`: `Arduino/music_layered/.pio/` if not covered by an existing pattern.
+
+## Testing
+
+Host (pytest, `tests/test_music_layered.py`, plus additions to `tests/test_music_3d.py`):
+
+- `render()` unchanged: the existing golden and conformance tests pass without regenerating fixtures.
+- `add_bursts` agrees with `render()`: with no downbeat yet (no band) and `m = 0`, `render()` equals
+  `clip(base + bursts)`; checked over a beat sequence and many instants.
+- The composite (`layered_music.h`, compiled with `patterns_layered`'s FastLED host stub): with `m = 1` the
+  frame is byte-identical to `compose()` alone; with beats and `m = 0` bulbs near a burst centre get brighter
+  and none get darker; adds saturate at 255; a quiet status sequence (gate closed, then stray weak beats with
+  `calm` true) leaves the frame identical to `compose()` (the flicker regression).
+- `alexa.h`: the existing firmwares still build (`pio run` for `patterns_layered`, `patterns_3d`,
+  `patterns_1d`, `music_3d`).
+- Build: `pio run -d Arduino/music_layered` succeeds from a clean tree (the page header generated); the app
+  size is recorded. `music_portal` builds and its tracked files are unchanged (`git diff --stat master --
+  Arduino/music_portal` empty).
+- Full suite `.env/bin/pytest -q` green.
+
+Board (the owner, on the tree's supply, brightness 64, Android Chrome; the builder writes the checklist):
+
+- Boot: every allocation ok; dim boot, then the ramp; the playlist runs with no phone connected.
+- Heap: free heap and largest block after server start and after Sinric connects, recorded. A 10-minute
+  streaming session with Sinric connected: minimum free heap >= 20 KB, no WiFi stalls (the page's stats keep
+  arriving), no resets in `/log`.
+- Draw: fps while streaming, including during crossfades, recorded; target >= 30 fps. Event age p95 recorded.
+- Alexa: on, off, a level, "brighten" while streaming; the boot ramp is not overridden by a restored state
+  above `LED_BRIGHTNESS`.
+- Flicker: a session with the phone in a quiet room for 2 minutes: no explosions and no visible change from the
+  playlist alone. Then music: explosions on the beats within a few seconds.
+- If the heap fails: `-DNO_ALEXA` build to confirm, then shrink `SINRIC_STACK`.
+
+## Risks
+
+- Heap: the estimate lands near the old failure point (93.6 KB - ~16 KB Sinric stack - Sinric buffers -
+  ~7 KB net `.bss` ~ 65-70 KB). Levers: Sinric stack size, `NO_ALEXA`, sharing the patterns' per-bulb tables
+  (only two patterns are live at a time), dropping `show.h`'s separate star buffer.
+- Frame rate on core 1 next to the tracker's back half. Lever: cheaper patterns or a lower burst cost; the
+  measurement decides.
+- Power: explosions add light on top of bright patterns (fireworks, fill/drain) at 64.
+
+## Left to the builder
+
+- How `add_bursts` and `render()` share the burst helper, and the exact `alexa.h` function names.
+- The pre-script mechanics for the page header.
+- The default `SINRIC_STACK` (measured).
+- Splitting `layered_music.h` from the sketch as needed for the host test.
