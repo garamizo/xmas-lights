@@ -550,12 +550,11 @@ void BeatConfidence::score_beat(uint32_t c, uint32_t f, uint32_t f0) {
   periodicity_ = (float)(0.75 * periodicity_ + 0.25 * r);
   const double sc = (contrast_ - 0.15) / 0.40, sr = (periodicity_ - 0.10) / 0.50;
   strength_ = (float)std::min(1.0, std::max(0.0, std::max(sc, sr)));
-  // contrast 0.45 for network 7 (model_data.h; network 0 had 0.30): its contrast on speech reaches ~0.36
-  const bool low = contrast_ < 0.45f && periodicity_ < 0.35f;
+  const bool low = contrast_ < kCalmContrastMin && periodicity_ < kCalmPeriodicityMin;
   sure_ = low ? 0 : sure_ + 1;
   unsure_ = low ? unsure_ + 1 : 0;
-  if (unsure_ >= 8) calm_ = true;       // slow to lose confidence
-  else if (sure_ >= 2) calm_ = false;   // quick to regain it
+  if (unsure_ >= kCalmAfter) calm_ = true;       // slow to lose confidence
+  else if (sure_ >= kCalmLeave) calm_ = false;   // quick to regain it
 }
 
 void TrackerFront::step(const float* hop, int64_t t_end_us, FrontFrame* out) {

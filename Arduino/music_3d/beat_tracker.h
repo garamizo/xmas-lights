@@ -16,6 +16,14 @@ constexpr int kBands = 81;      // the network's spectrum inputs
 constexpr int kLiveBands = 74;  // the bands the 22 kHz filterbank fills; inputs kLiveBands..kBands-1 stay 0
 constexpr int kFeatures = 162;
 
+// Beat confidence -> calm show (BeatTracker; twins: music.Confidence and the live portal's Session, checked by
+// test_calm_thresholds_agree; the board page reads them from the stats' "th"): calm after kCalmAfter beats in a
+// row with contrast < kCalmContrastMin and periodicity < kCalmPeriodicityMin, out after kCalmLeave sure beats.
+constexpr float kCalmContrastMin = 0.45f;  // for network 7 (model_data.h): its contrast on speech reaches ~0.36
+constexpr float kCalmPeriodicityMin = 0.35f;
+constexpr int kCalmAfter = 8;
+constexpr int kCalmLeave = 2;
+
 // Audio hops -> features [log10(1 + filterbank spectrum)(81), positive difference(81)] (=madmom at 22 kHz;
 // the window gain 2 is in the filterbank weights). The frame ends at the newest sample of the last pushed
 // hop, so feeding zeros(kHop - 1) ++ x gives madmom's online frames of x, frame for frame.

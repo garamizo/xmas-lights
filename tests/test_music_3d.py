@@ -1244,3 +1244,23 @@ def test_bursts_expire(host):
     assert (first == 0).all() and (out[0] == 0).all()
     assert out[1].max() > 0.1 and out[2].max() > 0
     assert (out[3] == 0).all() and (out[4] == 0).all()
+
+
+def test_calm_thresholds_agree():
+    """The calm rule's limits are one set of numbers in three places: the C++ tracker (beat_tracker.h kCalm*, also
+    sent to the board page as "th"), its Python twin music.Confidence and the live portal's Session (for the
+    firmware's network). The golden traces never sit between two candidate limits, so only this catches drift."""
+    h = (ROOT / "Arduino" / "music_3d" / "beat_tracker.h").read_text()
+    c = {k: float(re.search(rf"constexpr \w+ {k} = ([0-9.]+)f?;", h).group(1))
+         for k in ("kCalmContrastMin", "kCalmPeriodicityMin", "kCalmAfter", "kCalmLeave")}
+    cpp = (c["kCalmContrastMin"], c["kCalmPeriodicityMin"], c["kCalmAfter"], c["kCalmLeave"])
+    py = music.Confidence
+    assert cpp == (py.CONTRAST_MIN, py.PERIODICITY_MIN, py.CALM_AFTER, py.CALM_LEAVE)
+    import sys
+    sys.path.insert(0, str(ROOT / "spikes" / "music_beat"))
+    try:
+        import live_server
+    finally:
+        sys.path.pop(0)
+    contrast = live_server.CONTRAST_MIN_OF_NET.get(music.MODEL_NET, live_server.CONTRAST_MIN)
+    assert cpp == (contrast, live_server.PERIODICITY_MIN, live_server.CALM_AFTER, live_server.CALM_LEAVE)

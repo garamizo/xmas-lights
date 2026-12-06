@@ -129,10 +129,11 @@ size_t stats_json(char* buf, size_t cap, const Snapshot& s, const Record* r, int
   const char* tf[2] = {"false", "true"};
   o.f("{\"gen\":%u,\"processed\":%u,\"level\":%.1f,\"gain\":%.1f,\"gate\":%s,\"calm\":%s,\"stopped\":%s,"
       "\"ended\":%s,\"contrast\":%.3f,\"periodicity\":%.3f,\"strength\":%.3f,\"meter\":%d,"
-      "\"discontinuities\":%u,\"full_resets\":%u,\"th\":[0.30,0.35,8,2],\"acts\":[",
+      "\"discontinuities\":%u,\"full_resets\":%u,\"th\":[%.2f,%.2f,%d,%d],\"acts\":[",
       (unsigned)s.gen, (unsigned)s.processed, fin(s.level_dbfs), fin(s.gain_db), tf[s.gate], tf[s.calm],
       tf[s.stopped], tf[s.ended], fin(s.contrast), fin(s.periodicity), fin(s.strength), s.meter,
-      (unsigned)s.discontinuities, (unsigned)s.full_resets);
+      (unsigned)s.discontinuities, (unsigned)s.full_resets, (double)music::kCalmContrastMin,
+      (double)music::kCalmPeriodicityMin, music::kCalmAfter, music::kCalmLeave);
   for (int i = 0; i < n; i++) o.f("%s[%u,%.3f]", i ? "," : "", (unsigned)r[i].end_pos, fin(r[i].act));
   o.f("],\"events\":[");
   bool first = true;

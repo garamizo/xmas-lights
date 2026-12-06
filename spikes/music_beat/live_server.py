@@ -24,6 +24,7 @@ firmware's C++ is tested against this `Session` (spec test 11, `music.portal_tra
 import argparse, json, math, os, ssl, subprocess, sys, threading, time, traceback, uuid, wave
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import unquote
 
 import numpy as np
 from scipy.signal import lfilter
@@ -150,20 +151,33 @@ class Session:
         self.down = Downbeat()
         self.lock = threading.Lock()
         self.seen = time.time()
-        # music_layered's draw loop (live_frames), started by the first /frame; its clock is this session's audio
-        # time (beats are dated on it), carried on by the wall clock between chunks
+        # music_layered's draw loop (live_frames), started by the first /frame. Its clock is this session's audio
+        # time plus clock_off (beats are dated on it too), carried on by the wall clock between chunks; after a
+        # delivery gap clock_off grows so the audio clock resumes where the frames are (sync_clock)
         self.rec = None             # (wave writer, file name) while recording
+        self.rec_file = None
         self.layered = None
         self.wall0 = time.monotonic()
         self.audio_wall = None      # wall time of the last chunk
+        self.clock_off = 0.0        # s added to the audio time on the show's clock
+        self.frame_wall = None      # wall time of the last /frame: beats go to live_frames only while it is pulled
         self.frame_us = 0           # the last frame's time: frames never go back
 
+    def sync_clock(self):
+        """A chunk arrived (call after counting its samples): from now on the show's clock is the audio time +
+        clock_off, never behind the last frame (a gap ran the frames on the wall clock; without this the show
+        would freeze until the audio time caught up)."""
+        self.audio_wall = time.monotonic()
+        self.clock_off = max(self.clock_off, self.frame_us / 1e6 - self.samples / self.rate)
+
     def layered_beats(self, events):
-        if self.layered is None:
+        # not while the page shows the wave (no frames pulled): they would queue up and fire at once later
+        if self.layered is None or self.frame_wall is None or time.monotonic() - self.frame_wall > 1.0:
             return
         try:
             for e in events:
-                self.layered.stdin.write(f"b {int(e['t'] * 1e6)} {int(e['down'])} {e['period']} {e['s']}\n".encode())
+                t = e['t'] + self.clock_off
+                self.layered.stdin.write(f"b {int(t * 1e6)} {int(e['down'])} {e['period']} {e['s']}\n".encode())
         except OSError:  # it died: the next /frame reports it and starts a new one
             pass
 
@@ -173,10 +187,11 @@ class Session:
             self.layered = subprocess.Popen([str(LIVE_FRAMES), f"seed={int.from_bytes(os.urandom(2), 'little')}"],
                                             stdin=subprocess.PIPE, stdout=subprocess.PIPE)
         now = time.monotonic()
+        self.frame_wall = now
         if self.audio_wall is None:
             t = now - self.wall0
         else:
-            t = self.samples / self.rate + (now - self.audio_wall)
+            t = self.samples / self.rate + self.clock_off + (now - self.audio_wall)
         self.frame_us = max(self.frame_us, int(t * 1e6))
         live = self.audio_wall is not None and now - self.audio_wall < 0.3
         flags = self.gate | self.calm << 1 | self.stopped << 2 | live << 3
@@ -188,8 +203,8 @@ class Session:
         rgb = self.layered.stdout.read(3 * N_BULBS)
         info = self.layered.stdout.readline().decode().strip()
         if len(rgb) != 3 * N_BULBS or not info:
-            code = self.layered.poll()
-            self.close()
+            self.layered.kill()  # only the process: the session (and a recording) goes on
+            code = self.layered.wait()
             self.layered = None  # the next frame starts a new one
             raise RuntimeError(f"live_frames exited (code {code})")
         return rgb, info
@@ -199,8 +214,18 @@ class Session:
         None. A recording that got no audio is deleted when it ends."""
         if on and self.rec is None:
             os.makedirs(RECORDINGS, exist_ok=True)
-            name = time.strftime("%Y-%m-%d_%H-%M-%S") + ".wav"
-            w = wave.open(os.path.join(RECORDINGS, name), "wb")
+            stamp = time.strftime("%Y-%m-%d_%H-%M-%S")
+            for k in range(100):  # another session (or checkout) may record in the same second: never overwrite
+                name = stamp + (f"_{k}" if k else "") + ".wav"
+                try:
+                    f = open(os.path.join(RECORDINGS, name), "xb")
+                    break
+                except FileExistsError:
+                    continue
+            else:
+                raise RuntimeError(f"no free recording name for {stamp}")
+            w = wave.open(f, "wb")  # closing the writer leaves f open
+            self.rec_file = f
             w.setnchannels(1)
             w.setsampwidth(2)
             w.setframerate(int(round(self.rate)))
@@ -209,7 +234,8 @@ class Session:
             w, name = self.rec
             empty = w.getnframes() == 0
             w.close()
-            self.rec = None
+            self.rec_file.close()
+            self.rec = self.rec_file = None
             if empty:  # no audio arrived: nothing to play back
                 os.remove(os.path.join(RECORDINGS, name))
             return None
@@ -220,6 +246,7 @@ class Session:
         if self.layered is not None:
             self.layered.kill()
             self.layered.wait()
+            self.layered = None
 
     def push(self, x):
         if self.rs is not None:
@@ -344,7 +371,19 @@ LOOK_AHEAD = 3                     # contrast window +-30 ms around the fired be
 
 SESSIONS = {}
 SLOCK = threading.Lock()
-LIVE_FRAMES = None  # built in main()
+LIVE_FRAMES = None  # built in the background by main(); /frame answers 503 until then (the page draws the wave)
+LIVE_FRAMES_STATE = "still building"
+
+
+def _build_live_frames():
+    global LIVE_FRAMES, LIVE_FRAMES_STATE
+    try:
+        LIVE_FRAMES = firmware_host.build_layered_live()
+        print("layered show ready", flush=True)
+    except Exception as e:  # e.g. no FastLED source yet: the wave show still works
+        LIVE_FRAMES_STATE = (f"building music_layered's live_frames failed ({type(e).__name__}: {e}); "
+                             "`pio pkg install -d Arduino/patterns_layered` installs the FastLED source")
+        print(f"live portal: {LIVE_FRAMES_STATE}", flush=True)
 def _songs_dir():
     """The spike's sample songs (gitignored, so only in the main checkout): here, else the main checkout's copy."""
     here = os.path.join(HERE, "music")
@@ -366,11 +405,11 @@ _song_seconds = {}  # name -> duration (ffprobe, once)
 
 def _duration(path):
     if path not in _song_seconds:
-        r = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", path],
-                           capture_output=True, text=True)
-        try:
+        try:  # no ffprobe: 0 s (the list must not fail)
+            r = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", path],
+                               capture_output=True, text=True)
             _song_seconds[path] = round(float(r.stdout.strip()), 1)
-        except ValueError:
+        except (OSError, ValueError):
             _song_seconds[path] = 0.0
     return _song_seconds[path]
 
@@ -385,7 +424,9 @@ def _reap():
         time.sleep(30)
         with SLOCK:
             for k in [k for k, s in SESSIONS.items() if time.time() - s.seen > 120]:
-                SESSIONS.pop(k).close()
+                s = SESSIONS.pop(k)
+                with s.lock:
+                    s.close()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -447,12 +488,12 @@ class Handler(BaseHTTPRequestHandler):
             out += [dict(name=n, seconds=_duration(os.path.join(SONGS, n)), song=True) for n in songs]
             self._send(200, out)
         elif path.startswith("/songs/"):
-            name = path[len("/songs/"):]
+            name = unquote(path[len("/songs/"):])  # the page encodes it; matched against the folder below
             if not SONGS or name not in os.listdir(SONGS) or os.path.splitext(name)[1] not in AUDIO_TYPES:  # never a path
                 return self._send(404, {"error": "no such song"})
             self._send(200, open(os.path.join(SONGS, name), "rb").read(), AUDIO_TYPES[os.path.splitext(name)[1]])
         elif path.startswith("/recordings/"):
-            name = path[len("/recordings/"):]
+            name = unquote(path[len("/recordings/"):])
             if name not in (os.listdir(RECORDINGS) if os.path.isdir(RECORDINGS) else []):  # never a path
                 return self._send(404, {"error": "no such recording"})
             self._send(200, open(os.path.join(RECORDINGS, name), "rb").read(), "audio/wav")
@@ -462,6 +503,8 @@ class Handler(BaseHTTPRequestHandler):
             s = SESSIONS.get(q.get("sid", ""))
             if s is None:
                 return self._send(410, {"error": "session expired"})
+            if LIVE_FRAMES is None:
+                return self._send(503, {"error": f"the layered show is not available: {LIVE_FRAMES_STATE}"})
             speed = min(400, max(1, int(q.get("speed", 100))))
             with s.lock:
                 s.seen = time.time()
@@ -484,6 +527,14 @@ class Handler(BaseHTTPRequestHandler):
             print(f"[{sid[:6]}] new session, network {net}, browser rate {q.get('rate')} Hz, agent {self.headers.get('User-Agent', '')[:60]}",
                   flush=True)
             return self._send(200, dict(sid=sid, net=net))
+        if self.path.startswith("/stop"):  # the page stopped: end the session (and its recording) now
+            with SLOCK:
+                s = SESSIONS.pop(q.get("sid", ""), None)
+            if s is not None:
+                with s.lock:
+                    s.close()
+                print(f"[{q.get('sid', '')[:6]}] session ended by the page", flush=True)
+            return self._send(200, {})
         if self.path.startswith("/record"):
             s = SESSIONS.get(q.get("sid", ""))
             if s is None:
@@ -501,11 +552,11 @@ class Handler(BaseHTTPRequestHandler):
                 s.seen = time.time()
                 s.chunks += 1
                 s.samples += len(x)
+                s.sync_clock()
                 peak = float(np.abs(x).max()) if len(x) else 0.0
                 t0 = time.perf_counter()
                 s.acts = []
                 ev = s.push(x)
-                s.audio_wall = time.monotonic()
                 if s.rec:
                     s.rec[0].writeframes((np.clip(x, -1, 1) * 32767).astype("<i2").tobytes())
                 s.layered_beats(ev)
@@ -540,11 +591,7 @@ def main():
     except Exception as e:
         traceback.print_exc()
         sys.exit(f"live portal: building a tracker session failed: {type(e).__name__}: {e}")
-    global LIVE_FRAMES
-    try:
-        LIVE_FRAMES = firmware_host.build_layered_live()
-    except Exception as e:
-        sys.exit(f"live portal: building music_layered's live_frames failed: {type(e).__name__}: {e}")
+    threading.Thread(target=_build_live_frames, daemon=True).start()
     srv = ThreadingHTTPServer((a.host, a.port), Handler)
     if a.cert:
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)

@@ -198,7 +198,7 @@ function spectrum() {
 // confidence meter: the two measures with their thresholds (white tick); the tree is calm while both are
 // below them for CALM_AFTER beats in a row, and back to beats after CALM_LEAVE sure beats
 function confMeter() {
-  const [cmin, pmin, after, leave] = info.th || [0.3, 0.35, 8, 2], sure = !(info.contrast < cmin && info.periodicity < pmin)
+  const [cmin, pmin, after, leave] = info.th || [0.45, 0.35, 8, 2], sure = !(info.contrast < cmin && info.periodicity < pmin)
   const bar = (f, t, v, min) => {
     $(f).style.width = Math.max(0, Math.min(1, v)) * 100 + '%'
     $(f).style.background = v >= min ? '#3c9' : '#a84'
@@ -246,7 +246,7 @@ async function api(path, opts = {}) {
   if (!r.ok) {
     let msg = r.statusText
     try { msg = (await r.json()).error || msg } catch {}
-    throw new Error(`portal server error on ${path.split('?')[0]} (HTTP ${r.status}): ${msg}`)
+    throw Object.assign(new Error(`portal server error on ${path.split('?')[0]} (HTTP ${r.status}): ${msg}`), { status: r.status })
   }
   return r
 }
@@ -255,13 +255,19 @@ let ac, stream, node, sid, t0 = null, queue = [], queued = 0, busy = false, rtt 
 // source: null = the microphone, else a recording's name (played from the server's copy, also to the speakers)
 let sessNet = null  // the running session's beat network
 let playing = null, recording = null, lastAudio = null  // lastAudio: when the source last delivered samples
+// Every await below can outlive a stop() (and a new start()): gone() then drops this call's work instead of
+// wiring it into the newer context.
 async function start(source = null) {
   try { ac = new AudioContext({ sampleRate: 22000 }) } catch { ac = new AudioContext() }
+  const ctx = ac, gone = () => ac !== ctx
   let src
   if (source) {
-    const [kind, name] = source.split(':')  // "rec:<file>" or "song:<file>"
+    const i = source.indexOf(':'), kind = source.slice(0, i), name = source.slice(i + 1)  // "rec:<file>", "song:<file>"
     const buf = await (await api(`${kind === 'song' ? 'songs' : 'recordings'}/${encodeURIComponent(name)}`)).arrayBuffer()
-    src = ac.createBufferSource(); src.buffer = await ac.decodeAudioData(buf)
+    if (gone()) return
+    const decoded = await ctx.decodeAudioData(buf)
+    if (gone()) return
+    src = ac.createBufferSource(); src.buffer = decoded
     src.connect(ac.destination)
     playing = src
     src.onended = () => { if (playing === src) stop() }
@@ -269,13 +275,18 @@ async function start(source = null) {
     const dev = $('dev').value
     const audio = { echoCancellation: false, noiseSuppression: false, autoGainControl: false, channelCount: 1 }
     if (dev) audio.deviceId = { exact: dev }
-    try { stream = await navigator.mediaDevices.getUserMedia({ audio }) } catch (e) {
+    let st
+    try { st = await navigator.mediaDevices.getUserMedia({ audio }) } catch (e) {
       throw new Error(`microphone: ${e.name}: ${e.message}`)
     }
+    if (gone()) { st.getTracks().forEach(t => t.stop()); return }
+    stream = st
     await listDevices()
+    if (gone()) return
     src = ac.createMediaStreamSource(stream)
   }
   await ac.audioWorklet.addModule(URL.createObjectURL(new Blob([WORKLET], { type: 'text/javascript' })))
+  if (gone()) return
   // a node only runs when it feeds the output: route the tap through a muted gain to the speakers
   node = new AudioWorkletNode(ac, 'tap', { numberOfInputs: 1, numberOfOutputs: 1 })
   const mute = ac.createGain(); mute.gain.value = 0
@@ -284,10 +295,10 @@ async function start(source = null) {
   src.connect(analyser); specBuf = new Float32Array(analyser.frequencyBinCount)
   hops = 0; acts.length = 0
   const st0 = await (await api(`start?rate=${ac.sampleRate}&net=${$('net').value}`, { method: 'POST' })).json()
+  if (gone()) { endSession(st0.sid); return }
   sid = st0.sid; sessNet = st0.net
   t0 = null; queue = []; queued = 0
   lastAudio = performance.now()
-  const ctx = ac
   node.port.onmessage = e => {
     if (ac !== ctx) return  // a message from a context stop() already closed
     lastAudio = performance.now()
@@ -298,9 +309,15 @@ async function start(source = null) {
   if (playing) { playing.start(); $('play').textContent = 'Stop'; $('play').classList.add('on'); $('go').disabled = true }
   else { $('go').textContent = 'Stop'; $('go').classList.add('on'); $('rec').disabled = false; $('play').disabled = true }
 }
+let recBusy = false
 async function toggleRecord() {
-  const on = !recording, prev = recording
-  const name = (await (await api(`record?sid=${sid}&on=${on ? 1 : 0}`, { method: 'POST' })).json()).name
+  if (recBusy || !sid) return
+  const on = !recording, prev = recording, mine = sid
+  recBusy = true
+  let name
+  try { name = (await (await api(`record?sid=${mine}&on=${on ? 1 : 0}`, { method: 'POST' })).json()).name }
+  finally { recBusy = false }
+  if (sid !== mine) return  // stopped meanwhile: the server ended the session and its recording
   recording = on ? { name, t: performance.now(), chunks: 0 } : null
   $('rec').classList.toggle('on', on)
   if (!on) {
@@ -350,11 +367,13 @@ async function send() {
   busy = false
   if (ac && queued >= ac.sampleRate * 0.05) send()
 }
+// ends a server session now (its live_frames process and recording) instead of at the 2-minute reaper
+function endSession(id, then = () => {}) {
+  if (id) api(`stop?sid=${id}`, { method: 'POST' }).then(then).catch(() => {})
+}
 function stop() {
-  if (recording && sid) {  // end it, then list it
-    const name = recording.name
-    api(`record?sid=${sid}&on=0`, { method: 'POST' }).then(() => listRecordings(name)).catch(() => {})
-  }
+  const name = recording ? recording.name : null  // the session's end also ends the recording: then list it
+  endSession(sid, () => { if (name) listRecordings(name) })
   lastAudio = null
   recording = null
   if (stream) stream.getTracks().forEach(t => t.stop())
@@ -376,20 +395,26 @@ async function listDevices() {
 // ---- layered show: frames of music_layered's draw loop from the server, one request in flight
 let lay = null, layInfo = '', layBusy = false
 const layered = () => $('show').value === 'layered'
+let layRetry = 0, layNote = ''  // after a 503 (show not built, or failed): the wave and why, retry in 2 s
 async function pullFrame() {
-  if (layBusy || !sid || !layered()) return
+  if (layBusy || !sid || !layered() || performance.now() < layRetry) return
   layBusy = true
+  const mine = sid
   try {
-    const r = await api(`frame?sid=${sid}&speed=${$('speed').value}`)
-    if (r.status !== 410) {
+    const r = await api(`frame?sid=${mine}&speed=${$('speed').value}`)
+    if (r.status !== 410 && sid === mine) {  // not from a stopped session
       const b = new Uint8Array(await r.arrayBuffer()), f = new Float32Array(b.length)
       for (let i = 0; i < b.length; i++) f[i] = b[i] / 255
-      lay = f; layInfo = r.headers.get('X-Show') || ''
+      lay = f; layInfo = r.headers.get('X-Show') || ''; layNote = ''
     }
-  } catch (err) { $('stats').textContent = err.message }
+  } catch (err) {
+    $('stats').textContent = err.message
+    if (err.status === 503) { layRetry = performance.now() + 2000; layNote = err.message.replace(/^.*: (?=the layered)/, '') }
+  }
   layBusy = false
 }
 function showInfo() {  // "<pattern> <incoming|-> <held> <music>"
+  if (layNote) return ` · ${layNote}`
   const [p, inc, held, mus] = layInfo.split(' ')
   return p ? ` · pattern ${p}${inc !== '-' ? ' -> ' + inc : ''}${held === '1' ? ' (held: song)' : ''}${mus === '1' ? ' · music' : ''}` : ''
 }

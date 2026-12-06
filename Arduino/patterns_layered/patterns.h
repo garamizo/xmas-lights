@@ -1,9 +1,9 @@
 // Pattern list. No Arduino/ESP32 API: compiles on the host too. Randomness: FastLED random8/random16 in start()
 // only; particle patterns spawn from their own Rng (seeded in start()), so the playlist's other patterns and the
 // frame rate cannot change which numbers a spawn gets.
-// Time: patterns get animation ms since their own start (Show::set_speed scales it; music_layered runs slower
-// than real time): <= ~31.5 s in the playlist, minutes while music_layered holds a pattern for a song (its cap:
-// 4 min + the 1.5 s fade out). The arithmetic stays fine there: (float)ms is exact,
+// Time: patterns get animation ms since their own start, scaled by Show::set_speed (music_layered runs at 50 %;
+// up to 400 % allowed): <= ~31.5 s x the speed in the playlist, minutes while music_layered holds a pattern for a
+// song (its cap: 4 min + the 1.5 s fade out, x the speed). The arithmetic stays fine there: (float)ms is exact,
 // phases stay small enough for float, schedules use wrap-safe uint32 differences, colour cycles repeat.
 // Never multiply raw millis().
 #pragma once

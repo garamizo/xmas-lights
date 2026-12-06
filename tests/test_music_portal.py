@@ -355,7 +355,7 @@ def test_stats_json_roundtrip(portal_host):
     assert (j["gate"], j["calm"], j["stopped"], j["ended"]) == (True, False, True, False)
     assert (j["contrast"], j["periodicity"], j["strength"], j["meter"]) == (0.4, 0.5, 0.75, 3)
     assert (j["discontinuities"], j["full_resets"]) == (7, 2)
-    assert j["th"] == [0.30, 0.35, 8, 2]
+    assert j["th"] == [0.45, 0.35, 8, 2]  # beat_tracker.h kCalm*
     assert j["acts"] == [[H, 0.125], [2 * H, 0.5], [3 * H, 0.999]]
     assert j["events"] == [{"pos": 2 * H, "down": True, "period": 0.4688, "s": 0.8},
                            {"pos": 3 * H, "down": False, "period": 0.4688, "s": 0.5}]

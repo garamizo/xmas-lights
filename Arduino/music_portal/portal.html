@@ -315,7 +315,7 @@ function spectrum() {
 // confidence meter: the two measures with their thresholds (white tick); the tree is calm while both are
 // below them for CALM_AFTER beats in a row, and back to beats after CALM_LEAVE sure beats
 function confMeter() {
-  const [cmin, pmin, after, leave] = info.th || [0.3, 0.35, 8, 2], sure = !(info.contrast < cmin && info.periodicity < pmin)
+  const [cmin, pmin, after, leave] = info.th || [0.45, 0.35, 8, 2], sure = !(info.contrast < cmin && info.periodicity < pmin)
   const bar = (f, t, v, min) => {
     $(f).style.width = Math.max(0, Math.min(1, v)) * 100 + '%'
     $(f).style.background = v >= min ? '#3c9' : '#a84'
