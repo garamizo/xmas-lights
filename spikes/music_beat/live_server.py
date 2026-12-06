@@ -7,6 +7,8 @@ browser rates are resampled) -> numpy front end
 (madmom filterbank tables from model_data.h) -> madmom's int8 beat network, stepped frame by frame ->
 madmom's online DBN -> causal downbeat vote. The reply carries the beats found in that chunk (time since the
 session's first sample, downbeat flag, beat period) and the level/gain/gate; the page draws the wave show.
+Sample songs: GET /recordings also lists the spike's songs (song: true; spikes/music_beat/music, gitignored: the
+main checkout's copy when this checkout has none), served at GET /songs/<name>; the page plays them like recordings.
 Recordings: POST /record?sid=..&on=1 saves the session's audio as it arrives (16-bit WAV at the browser's rate) in
 RECORDINGS until on=0; GET /recordings lists them, GET /recordings/<name> serves one; the page plays one back
 through the same pipeline (a session fed from the file instead of the mic), for repeatable tests.
@@ -343,6 +345,36 @@ LOOK_AHEAD = 3                     # contrast window +-30 ms around the fired be
 SESSIONS = {}
 SLOCK = threading.Lock()
 LIVE_FRAMES = None  # built in main()
+def _songs_dir():
+    """The spike's sample songs (gitignored, so only in the main checkout): here, else the main checkout's copy."""
+    here = os.path.join(HERE, "music")
+    if os.path.isdir(here):
+        return here
+    try:
+        common = subprocess.run(["git", "-C", HERE, "rev-parse", "--path-format=absolute", "--git-common-dir"],
+                                capture_output=True, text=True, check=True).stdout.strip()
+    except (OSError, subprocess.CalledProcessError):
+        return None
+    main = os.path.join(os.path.dirname(common), "spikes", "music_beat", "music")
+    return main if os.path.isdir(main) else None
+
+
+SONGS = _songs_dir()
+AUDIO_TYPES = {".wav": "audio/wav", ".ogg": "audio/ogg", ".mp3": "audio/mpeg", ".flac": "audio/flac"}
+_song_seconds = {}  # name -> duration (ffprobe, once)
+
+
+def _duration(path):
+    if path not in _song_seconds:
+        r = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", path],
+                           capture_output=True, text=True)
+        try:
+            _song_seconds[path] = round(float(r.stdout.strip()), 1)
+        except ValueError:
+            _song_seconds[path] = 0.0
+    return _song_seconds[path]
+
+
 RECORDINGS = os.path.join(os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share"), "xmas-lights",
                           "recordings")  # outside the repo: shared by every checkout, kept when a worktree goes
 N_BULBS = len(music.coordinates())
@@ -411,7 +443,14 @@ class Handler(BaseHTTPRequestHandler):
                         out.append(dict(name=n, seconds=round(w.getnframes() / w.getframerate(), 1)))
                 except (wave.Error, EOFError):
                     pass  # one being written (header not final) or broken
+            songs = sorted(n for n in os.listdir(SONGS) if os.path.splitext(n)[1] in AUDIO_TYPES) if SONGS else []
+            out += [dict(name=n, seconds=_duration(os.path.join(SONGS, n)), song=True) for n in songs]
             self._send(200, out)
+        elif path.startswith("/songs/"):
+            name = path[len("/songs/"):]
+            if not SONGS or name not in os.listdir(SONGS) or os.path.splitext(name)[1] not in AUDIO_TYPES:  # never a path
+                return self._send(404, {"error": "no such song"})
+            self._send(200, open(os.path.join(SONGS, name), "rb").read(), AUDIO_TYPES[os.path.splitext(name)[1]])
         elif path.startswith("/recordings/"):
             name = path[len("/recordings/"):]
             if name not in (os.listdir(RECORDINGS) if os.path.isdir(RECORDINGS) else []):  # never a path

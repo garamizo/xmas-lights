@@ -259,7 +259,8 @@ async function start(source = null) {
   try { ac = new AudioContext({ sampleRate: 22000 }) } catch { ac = new AudioContext() }
   let src
   if (source) {
-    const buf = await (await api(`recordings/${encodeURIComponent(source)}`)).arrayBuffer()
+    const [kind, name] = source.split(':')  // "rec:<file>" or "song:<file>"
+    const buf = await (await api(`${kind === 'song' ? 'songs' : 'recordings'}/${encodeURIComponent(name)}`)).arrayBuffer()
     src = ac.createBufferSource(); src.buffer = await ac.decodeAudioData(buf)
     src.connect(ac.destination)
     playing = src
@@ -308,12 +309,23 @@ async function toggleRecord() {
     if (!prev.chunks) $('stats').textContent = 'nothing was recorded: no audio reached the server (see the level bar)'
   }
 }
+// option values: "rec:<file>" (made here) or "song:<file>" (the spike's sample songs); select: a new recording's file
 async function listRecordings(select) {
-  const sel = $('recs'), cur = select || sel.value
+  const sel = $('recs'), cur = select ? 'rec:' + select : sel.value
   const rs = await (await api('recordings', { cache: 'no-store' })).json()
   sel.length = 1
-  for (const r of rs) sel.add(new Option(`${r.name.replace('.wav', '')} (${r.seconds.toFixed(0)} s)`, r.name))
-  sel.value = rs.some(r => r.name === cur) ? cur : (rs[0] ? rs[0].name : '')
+  for (const g of sel.querySelectorAll('optgroup')) g.remove()
+  const vals = []
+  for (const [label, song] of [['Recordings', false], ['Sample songs', true]]) {
+    const items = rs.filter(r => !!r.song === song)
+    if (!items.length) continue
+    const g = document.createElement('optgroup'); g.label = label; sel.appendChild(g)
+    for (const r of items) {
+      const v = (song ? 'song:' : 'rec:') + r.name
+      g.appendChild(new Option(`${r.name.replace(/\.(wav|ogg|mp3|flac)$/, '')} (${r.seconds.toFixed(0)} s)`, v)); vals.push(v)
+    }
+  }
+  sel.value = vals.includes(cur) ? cur : (vals[0] || '')
 }
 async function send() {
   busy = true
