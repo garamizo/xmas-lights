@@ -38,7 +38,7 @@ def test_frames_never_exceed_2048_and_positions_are_contiguous():
 const s = new Sender(), input = new Float32Array(44100), frames = []
 for (let i = 0; i < input.length; i++) input[i] = Math.sin(i * 0.01) * 0.9
 for (let i = 0; i < input.length; i += 128) {
-  s.push(input.subarray(i, i + 128), i, i / 44.1)
+  s.push(input.subarray(i, i + 128), i / 44100, i / 44.1)
   if ((i / 128) % 7 === 6) drain(s, frames)
 }
 drain(s, frames)
@@ -71,11 +71,11 @@ def test_sender_sheds_oldest_above_250ms():
 const s = new Sender(), frames = []
 s.push(new Float32Array(1000).fill(0.1), 0, 0)
 drain(s, frames)                       // 1000 sent, position 1000
-s.push(new Float32Array(1000).fill(0.2), 1000, 1000 / 44.1)
+s.push(new Float32Array(1000).fill(0.2), 1000 / 44100, 1000 / 44.1)
 assert.strictEqual(s.next(30000), null)  // 15000 buffered samples: everything queued is dropped
 assert.strictEqual(s.shed, 1000)
 assert.strictEqual(s.position, 2000)
-s.push(new Float32Array(100).fill(0.3), 2000, 2000 / 44.1)
+s.push(new Float32Array(100).fill(0.3), 2000 / 44100, 2000 / 44.1)
 const f = s.next(0)
 assert.strictEqual(f.first, 2000)
 assert.strictEqual(f.data[0], q16(0.3))
@@ -95,15 +95,15 @@ const s = new Sender(), frames = []
 const ms = n => n / 44.1
 let i = 0
 for (; i < 44100; i += 128) {
-  s.push(new Float32Array(128).fill(0.1), i, ms(i))
+  s.push(new Float32Array(128).fill(0.1), i / 44100, ms(i))
   if ((i / 128) % 10 === 9) drain(s, frames)
 }
 // whatever is still queued is what the stall will shed
 const queued = s.end - s.position
 assert(queued > 0, 'nothing left queued')
 const sentEnd = s.position
-// 1 s of wall clock passes, the capture clock does not: the next chunk arrives on the context's next frame
-s.push(new Float32Array(128).fill(0.7), i, ms(i) + 1000)
+// 1 s of wall clock passes, the context clock does not: the next output timestamp is 1 s further on the wall
+s.push(new Float32Array(128).fill(0.7), i / 44100, ms(i) + 1000)
 assert.strictEqual(s.shed, queued)
 const f = s.next(0)
 assert(Math.abs(f.first - (sentEnd + queued + 44100)) <= 1, f.first + ' vs ' + (sentEnd + queued + 44100))
@@ -112,9 +112,107 @@ assert.strictEqual(f.data[0], q16(0.7))
 // a further on-time push does not advance again
 i += 128
 const before = s.end
-s.push(new Float32Array(128).fill(0.7), i, ms(i) + 1000)
+s.push(new Float32Array(128).fill(0.7), i / 44100, ms(i) + 1000)
 assert.strictEqual(s.end, before + 128)
 assert.strictEqual(s.shed, queued)
+""")
+
+
+CLOCKS = """
+// A 128-sample chunk per render quantum; push() gets the output timestamp the page samples when it handles the
+// chunk's message (contextTime in s and performanceTime in ms, sampled together), here with an output latency.
+const Q = 128, LAT = 23, chunk = v => new Float32Array(Q).fill(v)
+function contiguous(frames, from) {
+  let p = from
+  for (const f of frames) { assert.strictEqual(f.first, p, 'gap at ' + p); p += f.data.length }
+  return p
+}
+"""
+
+
+def test_late_but_contiguous_chunks_give_no_jump():
+    run_js(CLOCKS + """
+// The AudioContext never stops (context time = wall time); the main thread stalls 300 ms, then handles the
+// late chunks in one burst: every message then reads the same, current, output timestamp.
+const s = new Sender(), frames = []
+let k = 0
+for (; k < 344; k++) {  // 1 s on time
+  const wall = k * Q / 44.1
+  s.push(chunk(0.1), wall / 1000, wall + LAT)
+  if (k % 8 === 7) drain(s, frames)
+}
+const late = Math.ceil(300 * 44.1 / Q), handled = (k + late) * Q / 44.1
+for (let j = 0; j < late; j++, k++) {  // the send timer runs between the messages (no backlog shedding here)
+  s.push(chunk(0.2), handled / 1000, handled + LAT)
+  if (j % 8 === 7) drain(s, frames)
+}
+drain(s, frames)
+assert.strictEqual(s.shed, 0)
+assert.strictEqual(contiguous(frames, 0), k * Q)
+assert.strictEqual(s.end, k * Q)
+""")
+
+
+def test_later_real_suspension_is_still_detected():
+    run_js(CLOCKS + """
+// After a 300 ms main-thread stall (no jump), the context itself stops 400 ms while the wall clock runs:
+// the position must jump by 400 ms and the audio queued before the stop is shed.
+const s = new Sender(), frames = []
+let k = 0, off = 0  // off: wall ms the context clock lost
+const ts = (kk, extra = 0) => { const ctx = kk * Q / 44100; return [ctx, ctx * 1000 + off + extra + LAT] }
+for (; k < 344; k++) { s.push(chunk(0.1), ...ts(k)); if (k % 8 === 7) drain(s, frames) }
+const late = Math.ceil(300 * 44.1 / Q)
+for (let j = 0; j < late; j++, k++) {  // handled late, each with a fresh timestamp
+  s.push(chunk(0.2), ...ts(k + late - j))
+  if (j % 8 === 7) drain(s, frames)
+}
+for (let j = 0; j < 172; j++, k++) { s.push(chunk(0.3), ...ts(k)); if (j % 8 === 7) drain(s, frames) }
+assert.strictEqual(s.shed, 0)
+s.push(chunk(0.3), ...ts(k)); k++  // queued, not sent: lost in the stop below
+const sentEnd = contiguous(frames, 0), queued = s.end - s.position
+assert.strictEqual(sentEnd, s.position)
+off += 400  // the context stops for 400 ms
+s.push(chunk(0.9), ...ts(k)); k++
+assert.strictEqual(s.shed, queued)
+const f = s.next(0)
+assert(Math.abs(f.first - (sentEnd + queued + 17640)) <= 1, f.first + ' vs ' + (sentEnd + queued + 17640))
+assert.strictEqual(f.data[0], q16(0.9))
+""")
+
+
+def test_stall_reference_follows_the_smallest_offset():
+    run_js(CLOCKS + """
+// The first timestamp reads 100 ms late (wall ahead of the context); later ones are exact. The reference
+// re-bases on the negative deficit, so a later 300 ms stop is measured as 300 ms, not 200 ms (and missed).
+const s = new Sender(), frames = []
+s.push(chunk(0.1), 0, 100 + LAT)
+let k = 1
+for (; k < 344; k++) { s.push(chunk(0.1), k * Q / 44100, k * Q / 44.1 + LAT); if (k % 8 === 7) drain(s, frames) }
+drain(s, frames)
+assert.strictEqual(s.shed, 0)
+const end = s.end
+s.push(chunk(0.5), k * Q / 44100, k * Q / 44.1 + 300 + LAT)
+const f = s.next(0)
+assert(Math.abs(f.first - (end + 13230)) <= 1, f.first + ' vs ' + (end + 13230))
+// no timestamp (null wall time): no stall check, the audio is queued as is
+const t = new Sender()
+t.push(chunk(0.1), 0, null); t.push(chunk(0.1), 5, null)
+assert.strictEqual(t.end, 2 * Q)
+""")
+
+
+def test_reconnect_backoff_resets_only_after_stats():
+    run_js("""
+// A board that accepts the socket and then closes it (4002/4003 loops, or a lost 4001 seen as 1006) must back
+// off: opening the socket is not success, the first stats message is.
+const r = new Reconnect()
+assert.deepStrictEqual([4002, 4003, 1006, 4002].map(c => r.closed(c).delayMs), [1000, 2000, 4000, 8000])
+r.live()
+assert.deepStrictEqual(r.closed(1006), { retry: true, delayMs: 1000 })
+assert.strictEqual(r.closed(1006).delayMs, 2000)
+r.live()
+assert.strictEqual(r.closed(4001).retry, false)
+assert.strictEqual(r.closed(1006).delayMs, 1000)  // a takeover is no failed attempt
 """)
 
 

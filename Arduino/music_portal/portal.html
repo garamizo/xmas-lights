@@ -68,9 +68,11 @@ function quant(x) {
 }
 
 // Queues captured audio as contiguous int16 at stream positions; next() emits frames of at most maxFrame
-// samples. Backlog above shedSamples (sent-but-unflushed bytes + queued) drops the oldest audio, and a capture
+// samples. Backlog above shedSamples (sent-but-unflushed bytes + queued) drops the oldest audio, and a context
 // clock more than 250 ms behind the wall clock (tab backgrounded, phone locked) jumps the position, so audio
-// from before the pause is never stitched to audio after it.
+// from before the pause is never stitched to audio after it. The clocks come from the AudioContext's output
+// timestamp (contextTime and performanceTime, sampled together), not from when the chunk's message is
+// handled: a busy main thread delivers chunks late, but the context did not stop.
 class Sender {
   constructor(rate = 44100, maxFrame = 2048, shedSamples = 11025) {
     this.rate = rate; this.maxFrame = maxFrame; this.shedSamples = shedSamples
@@ -87,15 +89,19 @@ class Sender {
       if (c.length <= n) { n -= c.length; this.q.shift() } else { this.q[0] = c.subarray(n); n = 0 }
     }
   }
-  push(f32, ctxFrame, wallMs) {
-    const ctx = ctxFrame / this.rate, wall = wallMs / 1000
-    if (!this.ref) this.ref = { ctx, wall }
-    else {
-      const deficit = (wall - this.ref.wall) - (ctx - this.ref.ctx)
-      if (deficit > 0.25) {
-        this.drop(this.queued)
-        this.pos += Math.round(deficit * this.rate)
-        this.ref = { ctx, wall }
+  // ctxSec, wallMs: one output timestamp (contextTime s, performanceTime ms); wallMs null: none yet, no check
+  push(f32, ctxSec, wallMs) {
+    if (wallMs != null) {
+      const ctx = ctxSec, wall = wallMs / 1000
+      if (!this.ref) this.ref = { ctx, wall }
+      else {
+        const deficit = (wall - this.ref.wall) - (ctx - this.ref.ctx)
+        if (deficit > 0.25) {
+          this.drop(this.queued)
+          this.pos += Math.round(deficit * this.rate)
+        }
+        // the reference keeps the smallest wall-minus-context offset seen (timestamp jitter, clock drift)
+        if (deficit > 0.25 || deficit < 0) this.ref = { ctx, wall }
       }
     }
     const c = new Int16Array(f32.length)
@@ -139,6 +145,18 @@ function rateOk(rate) { return rate === 44100 }
 function reconnectPolicy(closeCode, attempt) {
   if (closeCode === 4001) return { retry: false, delayMs: 0 }
   return { retry: true, delayMs: Math.min(1000 * 2 ** attempt, 30000) }
+}
+
+// Backoff across sessions: an open socket is not success (a board can accept and then close: 4002/4003 loops,
+// or a lost 4001 seen as 1006); the session's first stats message is. live() starts the backoff over.
+class Reconnect {
+  constructor() { this.attempt = 0 }
+  live() { this.attempt = 0 }
+  closed(code) {
+    const p = reconnectPolicy(code, this.attempt)
+    this.attempt = p.retry ? this.attempt + 1 : 0
+    return p
+  }
 }
 </script>
 <script>
@@ -320,7 +338,8 @@ const WORKLET = `class Tap extends AudioWorkletProcessor {
 registerProcessor('tap', Tap)`
 let analyser, specBuf, hops = 0
 const acts = []  // [context time, beat probability] of the last frames
-let ac, stream, node, ws, sender = null, sendTimer = 0, retryTimer = 0, attempt = 0, running = false
+let ac, stream, node, ws, sender = null, sendTimer = 0, retryTimer = 0, rc = new Reconnect(), running = false
+let startToken = 0  // bumped by every start() and stop(): a start() whose token changed was cancelled
 let info = { calm: true, stopped: false, gate: false, level: -120, gain: 0, contrast: 0, periodicity: 0, strength: 0, meter: 0, processed: 0 }
 let shedTotal = 0, anchors = [], lastEnd = -1
 
@@ -333,13 +352,16 @@ function tOf(pos) {
 }
 function onChunk(x, f) {
   if (!sender) return
-  sender.push(x, f, performance.now())
+  // the context and wall clocks sampled together (not performance.now() here: this message may be late)
+  // (no getOutputTimestamp, or no output yet: no stall check)
+  const ts = ac.getOutputTimestamp ? ac.getOutputTimestamp() : {}
+  sender.push(x, ts.contextTime, ts.performanceTime > 0 ? ts.performanceTime : null)
   const startPos = sender.end - x.length
   if (startPos !== lastEnd) { anchors.push([startPos, f / RATE]); if (anchors.length > 200) anchors.shift() }
   lastEnd = sender.end
 }
 function openSocket() {
-  conn(attempt ? 'reconnecting...' : 'connecting...')
+  conn(rc.attempt ? 'reconnecting...' : 'connecting...')
   const s = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws')
   ws = s; s.binaryType = 'arraybuffer'
   s.onopen = () => {
@@ -347,11 +369,12 @@ function openSocket() {
     shedTotal += sender ? sender.shed : 0
     sender = new Sender(); anchors = []; lastEnd = -1; hops = 0; acts.length = 0
     ev.t.length = ev.down.length = ev.period.length = ev.s.length = ev.bars.length = 0; ev.lastDown = -1
-    attempt = 0; conn('live')
+    conn('live')
   }
   s.onmessage = e => {
     if (ws !== s || typeof e.data !== 'string') return
     try { info = JSON.parse(e.data) } catch { return }
+    rc.live()  // the session works: the next failure starts the backoff over
     setGate(info.gate, ac.currentTime)
     for (const v of info.events) addEvent(tOf(v.pos), v.down, v.period, v.s)
     for (const [p, a] of info.acts) { hops++; acts.push([tOf(p), a]) }
@@ -362,9 +385,8 @@ function openSocket() {
     shedTotal += sender ? sender.shed : 0
     ws = null; sender = null
     if (!running) return
-    const pol = reconnectPolicy(e.code, attempt)
-    if (!pol.retry) { stop(); conn('another browser took over: press Start to take it back'); return }
-    attempt++
+    const pol = rc.closed(e.code)
+    if (!pol.retry) { stop(); conn('another browser took over: press Start microphone to take it back'); return }
     let left = Math.ceil(pol.delayMs / 1000)
     const tick = () => {
       conn(`reconnecting in ${left} s`)
@@ -378,21 +400,36 @@ async function start() {
     typeof AudioWorkletNode !== 'undefined', location.origin)
   if (help) { $('help').textContent = help; $('help').style.display = 'block'; $('stats').textContent = help; return }
   $('help').style.display = 'none'
-  try { ac = new AudioContext({ sampleRate: 44100 }) } catch { ac = new AudioContext() }
-  if (!rateOk(ac.sampleRate)) {
-    const r = ac.sampleRate; stop()
+  const my = ++startToken, cancelled = () => my !== startToken
+  // the context and the microphone stay local until the start succeeds; a cancelled start releases them
+  let ctx, mic
+  try { ctx = new AudioContext({ sampleRate: 44100 }) } catch { ctx = new AudioContext() }
+  const release = () => { if (mic) mic.getTracks().forEach(t => t.stop()); ctx.close() }
+  if (!rateOk(ctx.sampleRate)) {
+    const r = ctx.sampleRate; release()
     $('stats').textContent = `this browser runs audio at ${r} Hz; the board needs 44100 Hz. Use Chrome.`
     return
   }
-  running = true; attempt = 0; shedTotal = 0
-  const dev = $('dev').value
-  const audio = { echoCancellation: false, noiseSuppression: false, autoGainControl: false, channelCount: 1 }
-  if (dev) audio.deviceId = { exact: dev }
-  try { stream = await navigator.mediaDevices.getUserMedia({ audio }) } catch (e) {
-    throw new Error(`microphone: ${e.name}: ${e.message}`)
+  running = true; rc = new Reconnect(); shedTotal = 0
+  $('go').textContent = 'Stop'; $('go').classList.add('on')  // Stop also cancels a start still waiting here
+  try {
+    const dev = $('dev').value
+    const audio = { echoCancellation: false, noiseSuppression: false, autoGainControl: false, channelCount: 1 }
+    if (dev) audio.deviceId = { exact: dev }
+    try { mic = await navigator.mediaDevices.getUserMedia({ audio }) } catch (e) {
+      throw new Error(`microphone: ${e.name}: ${e.message}`)
+    }
+    if (cancelled()) return release()
+    await listDevices()
+    if (cancelled()) return release()
+    await ctx.audioWorklet.addModule(URL.createObjectURL(new Blob([WORKLET], { type: 'text/javascript' })))
+    if (cancelled()) return release()
+  } catch (e) {
+    release()
+    if (!cancelled()) { stop(); $('stats').textContent = 'could not start: ' + e.message }
+    return
   }
-  await listDevices()
-  await ac.audioWorklet.addModule(URL.createObjectURL(new Blob([WORKLET], { type: 'text/javascript' })))
+  ac = ctx; stream = mic
   const src = ac.createMediaStreamSource(stream)
   // a node only runs when it feeds the output: route the tap through a muted gain to the speakers
   node = new AudioWorkletNode(ac, 'tap', { numberOfInputs: 1, numberOfOutputs: 1 })
@@ -403,14 +440,13 @@ async function start() {
   node.port.onmessage = e => onChunk(e.data.x, e.data.f)
   sendTimer = setInterval(() => {
     if (!ws || ws.readyState !== 1 || !sender) return
-    const f = sender.next(ws.bufferedAmount)
-    if (f) ws.send(encodeFrame(f.first, f.data))
+    // every frame that is due: a late (throttled) tick sends several; bufferedAmount grows with each send()
+    for (let f; (f = sender.next(ws.bufferedAmount)); ) ws.send(encodeFrame(f.first, f.data))
   }, 20)
-  $('go').textContent = 'Stop'; $('go').classList.add('on')
   openSocket()
 }
 function stop() {
-  running = false
+  startToken++; running = false
   clearInterval(sendTimer); clearTimeout(retryTimer)
   if (ws) { const s = ws; ws = null; s.close() }
   sender = null
@@ -449,6 +485,7 @@ function boardPanel(wall) {
 
 let lastFrame = performance.now()
 function loop() {
+  requestAnimationFrame(loop)  // first: an exception below must not stop the drawing
   const t = ac ? ac.currentTime : 0, wall = performance.now(), dt = (wall - lastFrame) / 1000
   lastFrame = wall
   if (ac) idleStep(t, dt); else idle.v = Math.min(1, idle.v + dt / 1.5)
@@ -463,7 +500,6 @@ function loop() {
     $('lvl').style.background = info.gate ? '#3c9' : '#555'
     boardPanel(wall)
   }
-  requestAnimationFrame(loop)
 }
 
 (async () => {
@@ -477,8 +513,9 @@ function loop() {
   if (D.xmas_hues && D.xmas_hues.length) XMAS = D.xmas_hues
   const zmax = Math.max(...P.map(p => p[2])); zn = P.map(p => p[2] / zmax)
   layout()
-  $('go').onclick = () => (ac ? stop() : start().catch(e => { stop(); $('stats').textContent = 'could not start: ' + e.message }))
-  $('dev').onchange = () => { if (ac) { stop(); start().catch(e => { stop(); $('stats').textContent = 'could not start: ' + e.message }) } }
+  const go = () => start().catch(e => { stop(); $('stats').textContent = 'could not start: ' + e.message })
+  $('go').onclick = () => (running ? stop() : go())
+  $('dev').onchange = () => { if (running) { stop(); go() } }
   requestAnimationFrame(loop)
 })()
 </script>
