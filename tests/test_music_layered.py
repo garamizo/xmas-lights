@@ -737,3 +737,12 @@ def test_glue_no_music_rotates(exe):
     g = glue(exe, s)
     assert g.changes == [] and g.lines == [] and not g.held.any()
     assert len(set(g.cur.tolist())) == 4             # 0, 30, 60, 90 s
+
+
+def test_firmware_build_leaves_out_host_programs():
+    """music_layered's src_dir is the sketch folder, so host/ (PC programs such as live_frames.cpp) must be
+    filtered out of the firmware build: compiled in, its second copy of the patterns' static state took 15 KB
+    of RAM and the board's web server could not start its task."""
+    ini = (Path(__file__).resolve().parents[1] / "Arduino" / "music_layered" / "platformio.ini").read_text()
+    line = next(l for l in ini.splitlines() if l.startswith("build_src_filter"))
+    assert "-<host/>" in line, line
