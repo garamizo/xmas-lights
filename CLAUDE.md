@@ -32,7 +32,8 @@ of every bulb, so the firmware can draw space-dependent patterns.
     (matplotlib + ffmpeg; default: playlist, 40 s, the `.ino`'s FRONT_DEG).
     Host tests (`tests/test_patterns_layered.py`) need the FastLED source: `pio pkg install -d Arduino/patterns_layered` once.
   - `music_3d/` — PlatformIO music-reactive show: INMP441 I2S mic (SCK 26, WS 25, SD 33, L/R to GND) ->
-    "madmom lite" beat tracker on core 0 at 22 kHz (`audio_rate.h`: `kRate` 22000, `kHop` 220, 1024-sample frames; madmom's 22 kHz
+    "madmom lite" beat tracker on core 0 at 22 kHz (madmom's online network 7 of 8, `music.MODEL_NET`, since 2026-12-06: it
+    held the beat where network 0 slid onto a 3:2 grid; calm below beat contrast 0.45) (`audio_rate.h`: `kRate` 22000, `kHop` 220, 1024-sample frames; madmom's 22 kHz
     filterbank, 74 bands into the network's 81 inputs; `audio_task.cpp`: IDF std I2S driver, 8 x 220-frame DMA, hops dated
     by `sample_clock.h` from DMA completion stamps, gaps -> `BeatTracker::discontinuity`, init retry every 5 s)
     -> beat events (queue, depth 16) and a one-slot `ShowStatus` mailbox -> the draw loop on core 1 (`wave.h`:

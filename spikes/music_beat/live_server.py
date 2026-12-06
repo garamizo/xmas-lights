@@ -102,15 +102,14 @@ class Downbeat:
         return j >= 4 and j % self.meter == int(np.argmax(self.acc[self.meter]))
 
 
-# madmom beat network (BEATS_LSTM index) a portal session runs unless the page picks another (0..7). The firmware's
-# model_data.h has network 0, and so has Session() by default (the firmware's C++ is tested against Session's
-# traces, music.portal_traces). On madmom's offline tracker as reference, network 7 scored best of the 8 on the
-# spike tracks and a busy mic recording (mean F 0.88 vs 0.82, worst 0.70 vs 0.59), so the portal tries it first.
-DEFAULT_NET = 7
+# madmom beat network (BEATS_LSTM index) a portal session runs unless the page picks another (0..7): the
+# firmware's (music.MODEL_NET, in model_data.h), as Session() by default (the firmware's C++ is tested against
+# Session's traces, music.portal_traces).
+DEFAULT_NET = music.MODEL_NET
 
 
 class Session:
-    def __init__(self, rate, net=0):
+    def __init__(self, rate, net=DEFAULT_NET):
         self.rate = rate
         self.net_index = net
         self.contrast_min = CONTRAST_MIN_OF_NET.get(net, CONTRAST_MIN)
@@ -328,11 +327,12 @@ class Session:
 
 
 # beat confidence -> calm pattern (tuned on the spike's clips; see _confidence)
-CONTRAST_MIN, PERIODICITY_MIN = 0.30, 0.35
-# Network 7 gives speech more beat contrast (up to 0.36 on talk.wav; network 0: 0.27): at 0.30 it flashed on speech
-# alone. Replaying its confidence inputs on the spike tracks, the busy mic recording and talk.wav, 0.45 keeps speech
-# dark with margin; music coverage 0.79 (0.82 at 0.30; network 0 at 0.30: 0.69). The other thresholds stay.
-CONTRAST_MIN_OF_NET = {7: 0.45}
+# Contrast 0.45 for network 7 (the firmware's): it gives speech more beat contrast (up to 0.36 on talk.wav;
+# network 0: 0.27) and at 0.30 flashed on speech alone. Replaying its confidence inputs on the spike tracks, a
+# busy mic recording and talk.wav, 0.45 keeps speech dark with margin; music coverage 0.79 (0.82 at 0.30;
+# network 0 at 0.30: 0.69). Network 0 keeps its 0.30; the other thresholds are shared.
+CONTRAST_MIN, PERIODICITY_MIN = 0.45, 0.35
+CONTRAST_MIN_OF_NET = {0: 0.30}
 CALM_AFTER, CALM_LEAVE = 8, 2      # unsure beats in a row to go calm; sure beats in a row to leave it
 BEATS_STOP_S = 4.0                 # no beat for this long: calm
 # sudden-stop gate (see _hop): 100 ms level STOP_DROP_DB below its peak hold (decaying STOP_DECAY_DB/s) for more

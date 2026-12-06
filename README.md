@@ -156,7 +156,7 @@ https, which the recipe fetches into the gitignored `spikes/music_beat/certs/` (
 `https://<machine>.ts.net:8767/` URL and allow the microphone.
 
 Beat tracking is "madmom lite": one of [madmom](https://github.com/CPJKU/madmom)'s online beat networks
-(`beats_lstm_1`, weights rounded to 8 bits) and its online DBN beat tracker, ported to C++
+(`beats_lstm_8`, weights rounded to 8 bits) and its online DBN beat tracker, ported to C++
 (`Arduino/music_3d/beat_tracker.cpp`); host tests compare every stage with madmom.
 
 **Licence:** madmom's models are CC BY-NC-SA 4.0. The weights and tables in

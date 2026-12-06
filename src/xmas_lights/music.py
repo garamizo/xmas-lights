@@ -1,6 +1,6 @@
 """madmom lite for the `music_3d` firmware: exporter, golden fixture and synthetic test clip.
 
-`export_tables()` reads madmom's online beat tracker (one network, `BEATS_LSTM[0]`, weights rounded to
+`export_tables()` reads madmom's online beat tracker (one network, `BEATS_LSTM[MODEL_NET]`, weights rounded to
 int8 with one symmetric scale per matrix, as the spike's `madmom_lite`) and returns every table the
 firmware needs: the logarithmic filterbank, the chroma map, the LSTM tensors and the online DBN's
 transition and observation tables. `write_header` turns them into `Arduino/music_3d/model_data.h`
@@ -34,6 +34,10 @@ NUNITS = 25  # LSTM units per layer
 FPS = 100
 
 MADMOM_COMMIT = "27f032e8947204902c675e5e341a3faf5dc86dae"
+# Which of madmom's 8 online beat networks (BEATS_LSTM index) the firmware runs. 7 since 2026-12-06 (was 0):
+# against madmom's offline tracker on the spike tracks and a busy mic recording, mean beat F 0.88 vs 0.82, worst
+# track 0.70 vs 0.59 (network 0 slid onto a 3:2 grid on the busy one); int8 and 22 kHz cost nothing either way.
+MODEL_NET = 7
 EXPORTER_VERSION = 3  # 2: compact DBN tables (tempo blocks); 3: 22 kHz, 74 live bands, window gain in fb_w
 SEED = 2026
 
@@ -299,7 +303,7 @@ class Confidence:
     `_confidence`; C++ `BeatTracker`). Call `step(act, reported, hop_ms)` once per hop with the network's
     activation, whether the DBN reported a beat and the hop's mean square (high-passed, pre-gain); times
     are in frames. float64 throughout."""
-    CONTRAST_MIN, PERIODICITY_MIN = 0.30, 0.35
+    CONTRAST_MIN, PERIODICITY_MIN = 0.45, 0.35  # contrast 0.30 with network 0; network 7 rates speech up to 0.36
     CALM_AFTER, CALM_LEAVE = 8, 2
     BEATS_STOP_FRAMES = 400
     STOP_DROP_DB, STOP_RELEASE_DB, STOP_HOLD, STOP_END_FRAMES = 18.0, 6.0, 100, 200
@@ -579,9 +583,9 @@ def _quantize(nn, bits=8):
     return q
 
 
-def _madmom_lite(net: int = 0):
+def _madmom_lite(net: int = MODEL_NET):
     """madmom's online beat activation processor with one of its 8 networks (`BEATS_LSTM[net]`; the firmware's
-    is 0) rounded to int8 (as the spike's `madmom_lite`, origin 'online'), the network and its quantised
+    is MODEL_NET) rounded to int8 (as the spike's `madmom_lite`, origin 'online'), the network and its quantised
     tensors."""
     from madmom.features.beats import RNNBeatProcessor
     from madmom.models import BEATS_LSTM
@@ -809,7 +813,7 @@ def write_header(tables: dict, path):
         "// online DBN beat tracker. Regenerate: xmas-music-export --header Arduino/music_3d/model_data.h",
         "//",
         "// Model and algorithms: madmom, CPJKU, CC BY-NC-SA 4.0 (non-commercial use only),",
-        "//   https://github.com/CPJKU/madmom -- models/beats/2016/beats_lstm_1.pkl (BEATS_LSTM[0]),",
+        f"//   https://github.com/CPJKU/madmom -- models/beats/2016/beats_lstm_{MODEL_NET + 1}.pkl (BEATS_LSTM[{MODEL_NET}]),",
         "//   weights rounded to int8 with one symmetric scale per matrix (max|w| / 127).",
         f"// Model SHA-256: {t['model_sha256']}",
         f"// madmom commit: {t['madmom_commit']}",
