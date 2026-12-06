@@ -64,7 +64,7 @@ std::atomic<uint32_t> s_live_gen{0};  // written by the httpd task, read by both
 // read and partly reset by net_audio_board_stats (draw loop).
 portMUX_TYPE s_mux = portMUX_INITIALIZER_UNLOCKED;
 uint32_t s_hops_done = 0;         // per interval
-uint64_t s_hop_sum_us = 0;        // per interval (front + back)
+uint64_t s_hop_sum_us = 0;        // per interval (the slower half of each hop)
 uint64_t s_front_sum_us = 0;      // per interval
 uint64_t s_back_sum_us = 0;       // per interval
 uint32_t s_hop_max_us = 0;        // per interval
@@ -112,6 +112,10 @@ void back_task(void*) {
       publish_safe(esp_timer_get_time());
     }
     if (!c.processed) continue;
+    // The http task (core 0) may have started a newer session while this frame ran (core 1): publish
+    // nothing of the old phone. Its records and snapshot would be filtered by the sender anyway; this also
+    // keeps its beat and status from the draw loop.
+    if (s_frame_rx.gen != s_live_gen.load()) continue;
 
     if (c.emitted) send_event(PortalEvent{c.ev, s_frame_rx.arrival_us});
     const music::ShowStatus st = {s_frame_rx.level_dbfs, s_frame_rx.gate, s_back->confidence().calm(),

@@ -5,6 +5,7 @@
 // the whole tracker next to WiFi or the LEDs (~8 ms per 10 ms hop on the board).
 //
 // Ownership: each tracker half and its consumer are touched by its own task only (after net_audio_begin).
+// Exactly one TrackerBack steps, on one task: the LSTM's scratch buffers are static (beat_tracker.cpp).
 // Everything else crosses tasks through FreeRTOS queues (hops, frames, events, status, telemetry, snapshot
 // mailbox), one atomic (the live generation) or the s_mux-guarded counters in net_audio.cpp.
 #pragma once
@@ -64,7 +65,7 @@ uint32_t net_audio_live_gen();
 int net_audio_drain(portal::Record* out, int max);
 // The tracker state after the last processed hop (any task).
 portal::Snapshot net_audio_snapshot();
-// Fills the audio-side fields of `b` (hop_mean_ms, hop_max_ms: front + back half; stack_free: the tighter
+// Fills the audio-side fields of `b` (hop_mean_ms, hop_max_ms: the slower half of each hop; stack_free: the tighter
 // task; overruns, queue_peak, ring_overflow, uptime_s) and, when given, the mean time of each half; resets
 // the per-interval ones (hop times, queue peak). One caller only: the draw loop's once-per-second tick,
 // which hands the result to portal_set_draw_stats.

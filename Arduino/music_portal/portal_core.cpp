@@ -62,7 +62,7 @@ Consumed BackConsumer::consume(const Frame& fr, uint32_t live_gen) {
   c.emitted = back_->step(fr.f, &c.ev);
   c.back_us = (uint32_t)(now_us_() - t0);
   c.front_us = fr.front_us;
-  c.push_us = c.front_us + c.back_us;
+  c.push_us = c.front_us > c.back_us ? c.front_us : c.back_us;  // the halves run in parallel on two cores
   c.processed = true;
   last_end_pos_ = fr.end_pos;
   level_dbfs_ = fr.level_dbfs;

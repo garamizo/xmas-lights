@@ -22,7 +22,7 @@ benefit (handoff): most of Task 10's timing and heap numbers before the micropho
    `music_3d` wave/calm show on the real tree on core 1.
 2. The page shows the tracker's stats as the PC portal does (level, gain, gate, contrast, regularity,
    strength, mode BEATS/CALM/QUIET/STOPPED, bpm, meter, beat-probability trace, the simulated tree) **plus the
-   board's own numbers**: hop time mean/max, free heap now/min/largest block, audio task stack free, draw-loop
+   board's own numbers**: hop time mean/max, free heap now/min/largest block, tracker task stack free (the tighter of the two), draw-loop
    fps/p99/max, event age p95, hop-queue overruns and peak depth, discontinuities/full resets, WiFi RSSI, and
    the board backlog seen by the browser (capture position minus board processed position; see The page).
 3. The tracker core (`beat_tracker.h/.cpp`, `fft.h`, `model_data.h`, `wave.h`) is shared with `music_3d`, not
@@ -43,7 +43,7 @@ benefit (handoff): most of Task 10's timing and heap numbers before the micropho
 
 - A forked copy of the tracker or the show that can drift from `music_3d`.
 - Portal overhead hidden inside the numbers it reports: JSON building, socket I/O and page serving must not run
-  on the audio task, so its hop time stays comparable with `music_3d`'s.
+  on the tracker tasks, so their hop times stay comparable with `music_3d`'s.
 - A page that fails silently on the insecure-origin problem: it must say what to do.
 
 ## Constraints
@@ -87,11 +87,11 @@ benefit (handoff): most of Task 10's timing and heap numbers before the micropho
 `Arduino/music_portal/` (PlatformIO, `src_dir = .`, same platform/board/flash settings as `music_3d`, no
 SinricPro dependency):
 
-- `music_portal.ino` — setup (tracker reserve first, FastLED, WiFi, web server, audio task), the draw loop.
+- `music_portal.ino` — setup (tracker reserve first, FastLED, WiFi, web server, the two tracker tasks), the draw loop.
   The draw loop is `music_3d`'s (events -> `WaveShow::on_beat`, status mailbox -> `ShowMix`, render, show);
   builder's call whether to factor it into a shared header or keep a thin copy of the ~15-line loop body, but
   the show and the tracker are never copied.
-- `net_audio.h/.cpp` — the network audio source and the audio task (core 0, priority 3, as `audio_task.cpp`).
+- `net_audio.h/.cpp` — the network audio source and the two tracker tasks (front half on core 0, back half on core 1, priority 3; see the task table).
 - `portal_server.h/.cpp` — `esp_http_server` handlers and the stats sender.
 - `portal.html` — the page (source of truth); gzipped into a generated `portal_page.h` at build time by a
   PlatformIO `extra_scripts` pre-build script (generated file gitignored).
@@ -119,8 +119,9 @@ went from 16 to 8 hops and the back stack is 4 KB, to pay for the frame queue an
 ~12 KB less heap, WiFi receive buffers exhausted it mid-stream).
 
 Network stack tasks (lwIP, WiFi) keep their framework priorities, as in production. Hop time is the wall time
-of `push_hop`, as in `music_3d`; only tasks above priority 3 and ISRs can inflate it, the same set as in
-production minus Sinric (which ran at priority 1 and could not inflate it either).
+of the slower half (`step` of `TrackerFront` or of `TrackerBack`): each half has its own core and the same
+10 ms per hop, so the slower one is what must stay under budget (serial prints both). Only tasks above
+priority 3 and ISRs can inflate it, the same set as in production minus Sinric (which ran at priority 1).
 
 ### Data flow
 
@@ -186,7 +187,7 @@ Three times are kept apart:
   main thread delivers chunks late although the context never stopped. The reference re-bases whenever the
   deficit goes negative.
 - **Board:** the receive handler waits up to 50 ms for room in the hop queue (back-pressure into TCP, which
-  makes the page shed); after that the hop is dropped and counted in `overruns` (the audio task is behind:
+  makes the page shed); after that the hop is dropped and counted in `overruns` (the tracker is behind:
   the comparable meaning to `music_3d`'s overruns, pass mark 0). Socket receive/send timeouts are 1 s, not the
   IDF default 5 s.
 - **Board, stale stream:** a hop whose lateness exceeds 1 s is dropped (counted as loss); 2 s of such hops
@@ -195,10 +196,13 @@ Three times are kept apart:
 ### Sessions (one at a time, newest wins)
 
 - Each WebSocket connection gets a session generation number. Hops carry it into the queue. On a new
-  generation the httpd handler bumps a shared atomic generation; the audio task, before each hop, compares the
-  hop's generation with the last it served: on a change it rebuilds the tracker in its reserved storage (a fresh
-  tracker: the previous phone's level, AGC and DC state must not carry over; no allocation), empties the events queue, clears the telemetry ring, resets the position/clock
-  mapping, and publishes the safe status; hops of an older generation are discarded. Telemetry records carry
+  generation the httpd handler bumps a shared atomic generation; the front task, before each hop, compares the
+  hop's generation with the last it served: on a change it rebuilds the front half in its reserved storage (a fresh
+  tracker: the previous phone's level, AGC and DC state must not carry over; no allocation) and marks the frame
+  as a new session; the back task rebuilds the back half on that frame, empties the events queue, clears the
+  telemetry ring, resets the position/clock mapping, and publishes the safe status. Hops of an older generation
+  are discarded by the front task, frames of one by the back task, and a frame whose session was taken over
+  while it ran publishes nothing. Telemetry records carry
   the generation; the sender drops records that do not match the live session.
 - The previous socket is closed with `taken over` (close frame, then `shutdown(fd, SHUT_RDWR)` on the httpd task;
   httpd's select loop then closes the session; never a queued slot close such as `httpd_sess_trigger_close`,
@@ -218,8 +222,8 @@ Three times are kept apart:
   it shows the exact fix: open `chrome://flags/#unsafely-treat-insecure-origin-as-secure`, add
   `location.origin`, relaunch Chrome.
 - The page asks for a 44100 Hz `AudioContext`; another rate -> it refuses to start and says so.
-- Boot allocation order: tracker, hop queue, telemetry buffers, receive and send buffers, audio task, all
-  before `WiFi.begin`. Any failure: no server, warm white, a serial line saying what failed and the largest free
+- Boot allocation order: tracker back half, front half, the two consumers, hop queue, frame queue,
+  telemetry buffers, receive and send buffers, back task, front task, all before `WiFi.begin`. Any failure: no server, warm white, a serial line saying what failed and the largest free
   block. httpd start failure: warm white, serial error, retry every 5 s.
 - Serial: boot report (heap, largest block, partition, allocations, IP and URL), session start/end with close
   reason, and the `MUSIC_DEBUG`-style line once per second (always on in this firmware).
@@ -228,9 +232,10 @@ Three times are kept apart:
 
 | Item | Bytes |
 |---|---|
-| BeatTracker | ~80 000 |
-| Hop queue, 16 x (441 x 2 + 16 metadata) | ~14 400 |
-| Audio task stack | 8 192 |
+| Tracker back half (`TrackerBack`) / front half (`TrackerFront`), measured | 50 704 / 29 920 |
+| Hop queue, 8 x 912, measured | 7 296 |
+| Frame queue, 4 x 792, measured | 3 168 |
+| Front task stack / back task stack | 8 192 / 4 096 |
 | httpd task stack (JSON building runs there) | 6 144 |
 | Receive buffer (one frame) + send buffer (one JSON) | ~4 100 + ~3 000 |
 | Telemetry ring (~64 records) and snapshot | ~1 500 |
@@ -283,7 +288,7 @@ latency). Size target: gzipped well under 20 KB of flash.
 
 - Separate firmware directory `music_portal`, not a build flag inside `music_3d` (keeps `music_3d`'s build and
   its I2S task untouched).
-- `esp_http_server` with WebSocket (one port for page and audio), httpd on core 0 below the audio task.
+- `esp_http_server` with WebSocket (one port for page and audio), httpd on core 0 below the front tracker task.
 - Live over lossless: backlog beyond ~250 ms is dropped (page) and stale audio over 1 s is dropped (board).
 - Loss counted from stream positions; show times mapped from positions to the board clock; arrival times for
   diagnostics only.

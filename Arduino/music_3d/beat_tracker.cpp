@@ -95,7 +95,7 @@ inline float sigmoidf(float x) { return 1.0f / (1.0f + expf(-x)); }
 
 // pre[g][j] += ws[g] * sum_i v[i] * m[g][i][j] for the 4 gates; m: [4][n][kUnits] int8.
 void add_dot(const float* v, int n, const int8_t* m, const float* ws, float (*pre)[kUnits]) {
-  static int idx[kFeatures];  // static, not on the audio task's stack (one tracker steps at a time)
+  static int idx[kFeatures];  // static, not on the audio task's stack: one tracker steps at a time
   static float val[kFeatures];
   int nz = 0;
   for (int i = 0; i < n; i++)
@@ -137,7 +137,8 @@ void lstm_step(const float* x, int n_in, const int8_t* w, const float* ws, const
   // Hot loop (~29k multiply-adds per frame). The non-zero inputs are gathered once (many positive-difference
   // features are 0), then each gate's 25 sums are built 5 at a time in local accumulators that stay in
   // registers (writing pre[][] directly forces a reload per step: an int8_t* may alias the floats). The
-  // per-gate scale is applied once to each sum. This only reorders float operations.
+  // per-gate scale is applied once to each sum instead of to each product: ULP-level differences from the
+  // straightforward loop, within the golden tolerances.
   static_assert(kUnits % 5 == 0, "accumulator blocks of 5");
   add_dot(x, n_in, w, ws, pre);
   add_dot(h, kUnits, r, rs, pre);
@@ -232,7 +233,8 @@ bool BeatDBN::step(float act) {
     sum += acc;
     // The rest of the block shifts by one state: beat states [first+1, beat_end), then the others. Two
     // straight runs instead of a per-state test; the same products, summed in the same order.
-    const int split = beat_end > first + 1 ? beat_end : first + 1;
+    int split = beat_end > first + 1 ? beat_end : first + 1;
+    if (split > end) split = end;  // the exported blocks have fewer beats than states; never trust it
     for (int s = first + 1; s < split; s++) {
       const float v = fwd_[s - 1] * obs_beat;
       tmp_[s] = v;

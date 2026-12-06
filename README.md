@@ -199,10 +199,11 @@ do not apply). Uses the same `min_spiffs` partition table and non-commercial mod
    again. When the stream stops the tree fades to warm white.
 
 The "board" panel under the spectrum shows the board's numbers, refreshed about 4 times a second: hop mean
-and max ms (tracker time per 10 ms of audio; the mean must stay well under 10; it includes the network
+and max ms (tracker time per 10 ms of audio, of the slower of its two halves, which run on the two cores;
+the mean must stay well under 10; it includes the network
 load, since lwIP's tcpip and WiFi tasks on core 0 pre-empt the tracker while ~90 KB/s of audio arrive, so
 it is an upper bound when compared with the music show's), heap free, minimum and largest block, free
-stack of the audio task, discontinuities and full resets (gaps in the stream and tracker restarts
+stack (the tighter of the two tracker tasks), discontinuities and full resets (gaps in the stream and tracker restarts
 after them), fps and draw p99/max ms (the LED loop), event age p95 (a beat's age when first shown), overruns
 (hops dropped because the tracker fell behind; expect 0), queue peak, stale hops (more than 1 s late, dropped),
 sends skipped (stats the board had no time to send), ring overflow (telemetry records lost), RSSI, lateness

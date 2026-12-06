@@ -421,3 +421,18 @@ def test_two_stages_takeover_drops_frames_in_flight(portal_host, fix):
     assert len(got) == len(want) == 700
     assert want[:300, 0].all() and got[:296, 0].all() and not got[296:300, 0].any()  # 4 in flight: dropped
     assert got[300, 1] == 1 and np.array_equal(got[300:], want[300:])
+
+
+@needs_cxx
+def test_two_stages_takeover_drops_new_session_frame(portal_host, fix):
+    """Two takeovers within the frames in flight: the second phone's only frame (its new-session frame) is
+    dropped at the back stage, and the third phone's first frame rebuilds the back half: its session is the
+    sequential one's, row for row."""
+    x = _quantised(fix)
+    script = [("live", 1)] + [("hop", 1, 0)] * 300 + [("live", 2), ("seek", 0), ("hop", 2, 0)]
+    script += [("live", 3), ("seek", 0)] + [("hop", 3, 0)] * 400
+    want = _consume(portal_host, x, script)
+    got = _consume(portal_host, x, script, lag=4)
+    assert len(got) == len(want) == 701
+    assert want[300, 0] and want[300, 1] == 1 and not got[300, 0]  # phone 2's frame: never processed
+    assert got[301, 1] == 1 and np.array_equal(got[301:], want[301:])

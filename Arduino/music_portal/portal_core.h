@@ -34,7 +34,7 @@ struct Consumed {
   bool emitted;      // ev holds a beat event
   music::BeatEvent ev;
   Record rec;
-  uint32_t push_us;            // tracker time for this hop: front half + back half (the hop-time definition)
+  uint32_t push_us;            // hop time: the slower half (each has its own core and 10 ms per hop)
   uint32_t front_us, back_us;  // the two halves (they run on two cores on the board)
 };
 
