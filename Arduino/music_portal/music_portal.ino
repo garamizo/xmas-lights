@@ -16,7 +16,7 @@
 #include <algorithm>
 
 #include "../common/credentials.h"
-#include "../patterns_3d/coordinates.h"  // NUM_LEDS, cartesian (no include guard: include it once only)
+#include "../patterns_3d/coordinates.h"  // NUM_LEDS, cartesian (no include guard: once per translation unit)
 #include "net_audio.h"
 #include "portal_server.h"
 #include "wave.h"

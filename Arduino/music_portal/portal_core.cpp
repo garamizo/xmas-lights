@@ -28,10 +28,9 @@ Consumed HopConsumer::consume(const Hop& h, uint32_t live_gen) {
   }
   prev_t_end_ = h.t_end_us;
 
-  float x[kHop];
-  for (int i = 0; i < kHop; i++) x[i] = h.x[i] / 32768.0f;
+  for (int i = 0; i < kHop; i++) x_[i] = h.x[i] / 32768.0f;
   const int64_t t0 = now_us_();
-  c.emitted = trk_->push_hop(x, h.t_end_us, &c.ev);
+  c.emitted = trk_->push_hop(x_, h.t_end_us, &c.ev);
   c.push_us = (uint32_t)(now_us_() - t0);
   c.processed = true;
   last_end_pos_ = h.end_pos;

@@ -67,6 +67,7 @@ class HopConsumer {
   int64_t prev_t_end_ = 0;
   uint32_t last_end_pos_ = 0, sessions_reset_ = 0;
   uint32_t disc_total_ = 0, resets_total_ = 0;  // of the sessions already rebuilt away
+  float x_[kHop];  // the hop as float: a member, not 1.7 kB on the audio task's stack
 };
 
 // Writes the JSON for GET /stats and the WebSocket telemetry. Returns the length (NUL-terminated), or 0 when
