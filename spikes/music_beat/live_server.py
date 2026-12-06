@@ -111,6 +111,7 @@ class Session:
     def __init__(self, rate, net=0):
         self.rate = rate
         self.net_index = net
+        self.contrast_min = CONTRAST_MIN_OF_NET.get(net, CONTRAST_MIN)
         from madmom.features.beats import DBNBeatTrackingProcessor
         _, self.net, _, _ = music._madmom_lite(net)
         self.net.reset()
@@ -315,7 +316,7 @@ class Session:
         # strength: 0 for speech (contrast ~0.19, regularity ~0.1), ~0.4-0.5 at the thresholds, 1 for clear beats
         # (contrast 0.55 or regularity 0.6)
         self.strength = float(np.clip(max((self.contrast - 0.15) / 0.40, (self.periodicity - 0.10) / 0.50), 0, 1))
-        low = self.contrast < CONTRAST_MIN and self.periodicity < PERIODICITY_MIN
+        low = self.contrast < self.contrast_min and self.periodicity < PERIODICITY_MIN
         self.conf_beats = 0 if low else self.conf_beats + 1
         self.low_beats = self.low_beats + 1 if low else 0
         if self.low_beats >= CALM_AFTER:       # slow to lose confidence: ~4 s of unsure beats
@@ -326,6 +327,10 @@ class Session:
 
 # beat confidence -> calm pattern (tuned on the spike's clips; see _confidence)
 CONTRAST_MIN, PERIODICITY_MIN = 0.30, 0.35
+# Network 7 gives speech more beat contrast (up to 0.36 on talk.wav; network 0: 0.27): at 0.30 it flashed on speech
+# alone. Replaying its confidence inputs on the spike tracks, the busy mic recording and talk.wav, 0.45 keeps speech
+# dark with margin; music coverage 0.79 (0.82 at 0.30; network 0 at 0.30: 0.69). The other thresholds stay.
+CONTRAST_MIN_OF_NET = {7: 0.45}
 CALM_AFTER, CALM_LEAVE = 8, 2      # unsure beats in a row to go calm; sure beats in a row to leave it
 BEATS_STOP_S = 4.0                 # no beat for this long: calm
 # sudden-stop gate (see _hop): 100 ms level STOP_DROP_DB below its peak hold (decaying STOP_DECAY_DB/s) for more
@@ -476,7 +481,7 @@ class Handler(BaseHTTPRequestHandler):
                                             peak=round(20 * math.log10(max(peak, 1e-9)), 1), calm=s.calm,
                                             contrast=round(s.contrast, 2), periodicity=round(s.periodicity, 2),
                                             stopped=s.stopped, ended=s.ended, low_beats=s.low_beats, strength=round(s.strength, 2), conf_beats=s.conf_beats,
-                                            th=[CONTRAST_MIN, PERIODICITY_MIN, CALM_AFTER, CALM_LEAVE]))
+                                            th=[s.contrast_min, PERIODICITY_MIN, CALM_AFTER, CALM_LEAVE]))
         self._send(404, {"error": "not found"})
 
 
