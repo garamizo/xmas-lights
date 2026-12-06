@@ -339,4 +339,45 @@ Not automatable; record results in a "Board results" note at the end of this pla
 
 ## Review record
 
-(filled during execution)
+Executed 2026-12-05 (subagent-driven): Tasks 1-5, each with a task review; whole-branch review (code review + Codex)
+and one fix wave (13 findings, all addressed, re-reviewed). Final head: full suite 328 passed, 0 skipped;
+`pio run` music_portal (RAM 80316 B static, flash 58.6 %) and music_3d SUCCESS. Nothing has run on a board.
+
+Rulings made during execution (each: decision - reason - cost if wrong):
+- T1 stall test scripts stay shorter than one 2 s drift window before the stall ends (or assert against show_time() of the live origin) — the grid assertion is about spacing/no loss, not drift — cost if wrong: a flaky/over-specified test.
+- T2 meter test kept as specified (weak: default is 4); the JSON roundtrip test pins the field — cost: a broken accessor returning 4 constantly would pass.
+- drift window reopens after every close (not only after a correction) — matches the constraint's "then a new window opens with the next frame"; the first-window reading would never correct — cost: none known.
+- fast-phone drift test asserts bounded steps (<= 2000 us) and a lower final origin, not "no upward step" — jitter can produce bounded upward steps legitimately — cost: a weaker assertion.
+- portal_set_draw_stats takes const BoardStats& (audio-side + draw stats from the 1 s tick) instead of 4 floats — the brief's own stats-owner rule needs the whole struct stored — cost: none (one caller).
+- bad-frame/stale closes send the close frame then return ESP_FAIL from the handler (httpd deletes the session at once) instead of httpd_sess_trigger_close — a queued trigger from inside the handler can act on a freed/reused slot — cost: relies on IDF ESP_FAIL semantics; board smoke test checks it.
+- event/act positions map to context time with per-run anchors (re-anchored at each shed/stall jump) instead of plain t0 + pos/44100 — plain mapping misplaces events after a position jump — cost: an extra Sender getter.
+- stats line omits proc_ms/peak/conf_beats/low_beats (not in the board JSON contract) — cost: fewer PC-portal fields.
+- closes no longer queue httpd_sess_trigger_close; send the close frame then shutdown(fd, SHUT_RDWR) synchronously on the httpd task — a queued slot close can delete a replacement session — cost: relies on httpd's select loop noticing the shutdown (board smoke test checks takeover).
+- Final: parked — lost 4001 on takeover (no TCP_NODELAY; shutdown with unread data -> RST) can still produce a reconnect fight because rc.live() resets backoff on each fighting session's first stats — Ruling: real, board-confirmable via smoke `takeover`; mitigation if seen: TCP_NODELAY on the WS socket or SHUT_WR first — cost if wrong: two phones alternate ~1 s on the board test.
+
+Parked for the board session: a lost 4001 on takeover (no TCP_NODELAY; shutdown with unread data sends RST) can still
+make two phones take each other over about every second, because each fighting session's first stats message resets
+the page's backoff. The smoke `takeover` check shows it; mitigation: TCP_NODELAY on the WS socket, or SHUT_WR first.
+
+Deferred minors (triaged "can stay" by the final review):
+- Task 1: drift test (a) weak (200 ppm over 60 s < jitter; step size not pinned; no on-time-phone no-step check)
+- Task 1: min-anchor downward steps can make t_end non-monotonic (benign; comment at stream_hops.h:75)
+- Task 1: portal_host track returns 1 on non-OK push without a stderr message
+- Task 2: duplicated quantisation helper / dead aliases in test_music_portal.py; fin(), exact-fit cap and push_us untested; %.4f half-even reliance in json test; now_us not null-checked
+- Task 2: full_resets carry-over across rebuild untested (only discontinuities checked)
+- Task 3: no events-queue flush when a discontinuity causes a tracker full reset (music_3d parity)
+- Task 3: smoke test never closes (takeover/stale) while the client is still streaming (RST could lose 4001/4003)
+- Task 3: records dropped silently when stats_json fallback overflows
+- Task 3: queued trigger_close (takeover, send-failed) can hit a reused slot (mandated, small window)
+- Task 3: sender builds its own placeholder snapshot for an older generation (belongs in portal_core / document in JSON contract)
+- Task 3: contradictory "include once" comment on coordinates.h in two files
+- Task 3: /data chunk writer has no committed regression test (scratch harness only)
+- Task 4: attempt reset in onopen -> no backoff when the board accepts then closes repeatedly (4002/4003 loop)
+- Task 4: requestAnimationFrame(loop) last in loop -> one exception stops drawing forever
+- Task 4: tOf/anchor mapping untested; main script parse not tested
+- Task 4: worklet blob URL never revoked; ac set before await getUserMedia (click race -> confusing error)
+- Task 4: frames sent from a 20 ms setInterval -> background-tab timer throttling could shed most audio on a locked/backgrounded phone (board checklist item)
+- Task 5: README says "press Start" (button is "Start microphone"); "Sinric keys unused" should say present but unused; CLAUDE.md entry 10 lines vs 4-6
+- Final: stall tests check the contract, not the onChunk getOutputTimestamp wiring; plan text stale at Task 4 test line and Task 3 smoke list; 100 ppm context-clock drift could cause a false stall jump ~every 40 min.
+
+Board-only checks: board-checklist items (⚠️): handshake/control-frame dispatch; httpd_socket_recv in discard(); audio stack with 1.7 KB float x[441] on 8 KB stack; httpd stack 6144; close codes under streaming; min heap >= 20 KB
