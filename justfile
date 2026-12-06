@@ -99,6 +99,7 @@ pio *args:
       echo "  -DMUSIC_FAKE_I2S_FAIL=N  music_3d: the first N microphone inits fail (bring-up test)"
       echo "  -DSINRIC_STACK=N    music_layered: Sinric Pro task stack in bytes (default 8192)"
       echo "  -DNO_ALEXA          music_layered: build without Sinric Pro (diagnostic)"
+      echo "  -DLED_DITHER=0      music_layered: FastLED temporal dithering off (diagnostic; default 1: on)"
       echo "  -DFAKE_SINRIC_FAIL  music_layered: skip the Sinric start and report it failed (bring-up test)"
       echo "  -DPOWER_LIMIT_MA=N  music_layered: FastLED 5 V power cap in mA (default: none)"
       echo "  -DBURST_GAIN=X      music_layered: explosions' brightness scale (default 1.0)"
@@ -153,6 +154,26 @@ lights-music-layered *args:
     if [[ $# -eq 0 ]]; then exec {{just_executable()}} pio; fi
     port="$1"; shift
     exec {{just_executable()}} pio "$port" music_layered "$@"
+
+# Builds, then POSTs firmware.bin to http://<ip>/update (the board must already run a music_layered with OTA; the
+# first one goes over USB). The board restarts into the new image; an image that dies before its web server is up
+# is rolled back on the next boot. OTA_PASSWORD in Arduino/common/credentials.h (optional) is sent as X-OTA-Key.
+# Flash music_layered over WiFi: `just ota-music-layered <board-ip> [-D flags]`
+ota-music-layered ip *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    PLATFORMIO_BUILD_FLAGS="{{args}}" pio run -d Arduino/music_layered
+    key=$(sed -n 's/^#define[[:space:]]*OTA_PASSWORD[[:space:]]*"\(.*\)".*/\1/p' Arduino/common/credentials.h)
+    # About half the uploads stop dead after 64 KB (cause unknown, see ota.cpp); the board drops a stalled one
+    # after 5 s. A good upload takes ~6-15 s: abort a stalled one after 10 s and try again.
+    for try in 1 2 3 4; do
+      echo "uploading to {{ip}} (try $try of 4) ..."
+      if curl -sS --fail-with-body --max-time 120 --speed-limit 10000 --speed-time 10 -H "X-OTA-Key: $key" \
+           -H "Expect:" --data-binary @Arduino/music_layered/.pio/build/nodemcu-32s/firmware.bin "http://{{ip}}/update"
+      then exit 0; fi
+      [[ $try -lt 4 ]] && sleep 8
+    done
+    exit 1
 
 # Live portal: a phone or laptop mic drives the simulated tree in the browser (the music_3d show, run in Python).
 # `just live-portal up [port]` starts it in the background (https on the tailnet, browsers open the mic only on https), `down` stops it. `up` runs `just setup` first if .env is missing or stale.

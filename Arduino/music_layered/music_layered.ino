@@ -38,6 +38,7 @@
 #endif
 #include "net_audio.h"
 #include "portal_server.h"
+#include "ota.h"
 
 #ifndef LED_PIN
 #define LED_PIN 13  // LED strip control pin; override with -DLED_PIN=N
@@ -173,6 +174,10 @@ static void network_tick(int64_t now) {
   if (!server_up && now >= next_server_try_us) {
     server_up = portal_begin();  // prints its own error
     next_server_try_us = now + kServerRetryUs;
+    if (server_up) {
+      ota_begin(portal_http_handle());  // POST firmware.bin to /update (ota.h)
+      ota_mark_good();                  // the server is reachable, so a later OTA can replace this image
+    }
     if (server_up && ramp_start_us < 0) {
       ramp_start_us = now;
       boot_stage(portal::BootStage::kServerUp, now);
