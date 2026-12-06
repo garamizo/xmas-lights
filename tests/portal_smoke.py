@@ -5,7 +5,7 @@
     python tests/portal_smoke.py --self-test            # the WebSocket codec against RFC 6455's examples
 
 Each check prints `ok <name>` or `FAIL <name>: <why>`; the exit status is 1 if any check failed.
-Checks: page, data, stream, text_frame, fragment, oversize, backwards, takeover, reconnect.
+Checks: page, data, plain_get_ws, stream, text_frame, fragment, oversize, backwards, takeover, reconnect.
 """
 import base64
 import gzip
@@ -225,6 +225,25 @@ def check_data(url):
     assert d["xmas_hues"] == [0.0, 0.33, 0.12, 0.58], f"xmas_hues {d['xmas_hues']}"
 
 
+def check_plain_get_ws(url, track):
+    """A plain GET /ws (no Upgrade) is answered 400 and does not end the live session."""
+    a = WS(url)
+    t = threading.Thread(target=a.stream, args=(track,), kwargs={"seconds": 2.0}, daemon=True)
+    t.start()
+    time.sleep(0.5)
+    u = urlparse(url)
+    c = http.client.HTTPConnection(u.hostname, u.port or 80, timeout=5)
+    c.request("GET", "/ws")
+    r = c.getresponse()
+    r.read()
+    c.close()
+    t.join(3.0)
+    ended, info = a.closed.is_set(), a.close_info
+    a.close()
+    assert r.status == 400, f"status {r.status}"
+    assert not ended, f"the live session ended: {info}"
+
+
 def check_stream(url, track):
     ws = WS(url)
     t0 = time.monotonic()
@@ -233,7 +252,8 @@ def check_stream(url, track):
     time.sleep(0.3)
     stats = ws.snapshot()
     ws.close()
-    assert ws.close_info is None or ws.close_info[0] == 1000, f"closed by the board: {ws.close_info}"
+    # our close echoed with code 1000, or with an empty payload (None, ""): both are a normal close
+    assert ws.close_info is None or ws.close_info[0] in (None, 1000), f"closed by the board: {ws.close_info}"
     inside = [s for t, s in stats if t0 + 1.0 <= t <= t1]
     rate = len(inside) / (t1 - t0 - 1.0)
     assert 8 <= rate <= 12, f"stats at {rate:.1f} Hz"
@@ -282,10 +302,15 @@ def check_backwards(url, track):
 
 def check_takeover(url, track):
     a = WS(url)
-    a.stream(track, seconds=1.0)
+    end_a = a.stream(track, seconds=1.0)
     gen_a = max((s["gen"] for _, s in a.snapshot()), default=None)
+    # A keeps streaming, as a phone does, while B connects: A must still get the close frame (not a reset)
+    t = threading.Thread(target=a.stream, args=(track,), kwargs={"first": end_a, "seconds": 4.0}, daemon=True)
+    t.start()
+    time.sleep(0.3)
     b = WS(url)
     info = a.wait_close(3.0)
+    t.join(4.0)
     a.sock.close()
     assert info == (4001, "taken over"), f"first client got {info}"
     b.stream(track, seconds=2.0)
@@ -315,6 +340,7 @@ def check_reconnect(url, track):
 def run(url) -> int:
     track = click_track(10.0)
     checks = [("page", lambda: check_page(url)), ("data", lambda: check_data(url)),
+              ("plain_get_ws", lambda: check_plain_get_ws(url, track)),
               ("stream", lambda: check_stream(url, track)), ("text_frame", lambda: check_text_frame(url, track)),
               ("fragment", lambda: check_fragment(url, track)), ("oversize", lambda: check_oversize(url, track)),
               ("backwards", lambda: check_backwards(url, track)), ("takeover", lambda: check_takeover(url, track)),
