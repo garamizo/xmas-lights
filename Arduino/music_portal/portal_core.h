@@ -71,7 +71,7 @@ class FrontConsumer {
   bool have_gen_ = false;
   int64_t prev_t_end_ = 0;
   uint32_t disc_total_ = 0, resets_total_ = 0;  // of the sessions already rebuilt away
-  float x_[kHop];  // the hop as float: a member, not 1.7 kB on the task's stack
+  float x_[kHop];  // the hop as float: a member, not 880 B on the task's stack
 };
 
 // Back stage: rebuilds the back half on a new session, applies the frame's gap, runs the back half,

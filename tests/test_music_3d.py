@@ -258,7 +258,7 @@ def host(tmp_path_factory):
 
 
 def _conformance_audio(x):
-    """What the C++ is fed so its frames equal madmom's frames of `x` (440 zeros, whole hops only)."""
+    """What the C++ is fed so its frames equal madmom's frames of `x` (HOP - 1 zeros, whole hops only)."""
     y = np.concatenate([np.zeros(music.HOP - 1, np.float32), x])
     return y[: len(y) // music.HOP * music.HOP]
 

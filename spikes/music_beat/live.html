@@ -282,7 +282,7 @@ async function send() {
     const now = ac.currentTime
     setGate(info.gate, now)
     for (const e of info.events) addEvent(t0 + e.t, e.down, e.period, e.s)
-    for (const a of info.acts) { hops++; acts.push([t0 + hops / 100, a])  // one activation per 10 ms frame }
+    for (const a of info.acts) { hops++; acts.push([t0 + hops / 100, a]) }  // one activation per 10 ms frame
     while (acts.length > 700) acts.shift()
   } catch (err) { $('stats').textContent = err.message }
   busy = false

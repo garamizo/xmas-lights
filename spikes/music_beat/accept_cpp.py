@@ -17,7 +17,7 @@ MUSIC7 = [s for s in B.SONGS if s != "talk"]
 PORTAL_CALM = {"choice": 0.00, "vibeace": 0.09, "fishin": 0.00, "nutcracker": 0.25, "sweetwaltz": 0.00,
                "vibeace_talk": 0.70, "nutcracker_talk": 0.60, "talk": 1.00}
 CUT = ["choice", "vibeace", "nutcracker"]
-SR = 44100
+SR = music.SR  # the firmware tracker's input rate
 fails = []
 
 
@@ -52,7 +52,7 @@ int main(int, char** argv) {
     fw = os.path.join(B.REPO, "Arduino", "music_3d")
     subprocess.run(["c++", "-std=c++17", "-O2", "-I", fw, src, os.path.join(fw, "beat_tracker.cpp"), "-o", exe], check=True)
     raw = os.path.join(exe_dir, "x.f32")
-    x[:len(x) // 441 * 441].astype("<f4").tofile(raw)
+    x[:len(x) // music.HOP * music.HOP].astype("<f4").tofile(raw)
     a, b = subprocess.check_output([exe, raw]).split()
     return float(a), float(b)
 
@@ -98,7 +98,7 @@ def main():
         else:
             check(not len(st) or first >= end3, f"{s}: no stop before its last 3 s (first {first:.2f}, bound {end3:.2f})")
         a, b = timing(work, x)
-        tot_us += a * (len(x) // 441); tot_hops += len(x) // 441; max_us = max(max_us, b)
+        tot_us += a * (len(x) // music.HOP); tot_hops += len(x) // music.HOP; max_us = max(max_us, b)
     noise = (np.random.default_rng(0).normal(0.0, 1.0, 6 * SR) * 10 ** (-50 / 20)).astype(np.float32)
     for s in CUT:
         x = np.concatenate([B.load(s, SR)[:15 * SR], noise])

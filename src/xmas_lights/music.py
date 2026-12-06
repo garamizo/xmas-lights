@@ -51,7 +51,7 @@ def _midi_hz(m):
 
 
 def synth_clip(seed: int = SEED) -> np.ndarray:
-    """12 s of float32 audio at 44.1 kHz: 10 s of 128 bpm 4/4 (kick on 1 and 3, snare on 2 and 4, hats
+    """12 s of float32 audio at SR (22 kHz): 10 s of 128 bpm 4/4 (kick on 1 and 3, snare on 2 and 4, hats
     on eighths, a bass line on eighths and one chord per bar: C, Am, F, G), mixed to about -20 dBFS RMS,
     then 2 s of uniform noise at -70 dBFS RMS. Deterministic: noise from numpy's PCG64 (uniform draws
     only), the rest closed-form, computed in float64."""
@@ -117,7 +117,7 @@ def frontend(x, tables):
     """numpy twin of the C++ `FrontEnd` on the audio `x` (float, [-1, 1)), madmom online framing:
     frame i holds samples i*220-1023 .. i*220 (zeros before the start), `ceil(len/220)` frames. The window
     gain is in the filterbank weights; bands NBANDS_LIVE.. stay 0.
-    Returns (features (T, 162) float32, magnitudes (T, 1024) float32). `tables` is `parse_header(...)`."""
+    Returns (features (T, 162) float32, magnitudes (T, NBINS) float32). `tables` is `parse_header(...)`."""
     x = np.asarray(x, np.float64)
     t = -(-len(x) // HOP)
     pad = np.concatenate([np.zeros(FRAME - 1), x])
@@ -139,7 +139,7 @@ BASS_ACC_DECAY = 0.85  # per bar, spread over the meter: 0.85 ** (1 / m) per bea
 
 def downbeat_vote(feats, mag, beat_frames, tables, meter="auto") -> np.ndarray:
     """numpy twin of the C++ `DownbeatVote` (spec "Downbeat"), run offline on whole-clip arrays.
-    `feats` (T, 162) and `mag` (T, 1024) come from `frontend`; `beat_frames` are the DBN's reported beat
+    `feats` (T, 162) and `mag` (T, NBINS) come from `frontend`; `beat_frames` are the DBN's reported beat
     frames. `meter` is "auto" (3 or 4 from the 8th beat) or 3 / 4. Returns one bool per beat."""
     if meter not in ("auto", 3, 4):
         raise ValueError(f"meter must be 'auto', 3 or 4, not {meter!r}")

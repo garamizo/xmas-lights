@@ -153,8 +153,6 @@ function reconnectPolicy(closeCode, attempt) {
   return { retry: true, delayMs: Math.min(1000 * 2 ** attempt, 30000) }
 }
 
-// Backoff across sessions: an open socket is not success (a board can accept and then close: 4002/4003 loops,
-// or a lost 4001 seen as 1006); the session's first stats message is. live() starts the backoff over.
 function closeMessage(code) {
   return code === 4004 ? 'the board runs another sample rate than this page: reload the page'
     : 'another browser took over: press Start microphone to take it back'
@@ -165,6 +163,8 @@ function specTop(sampleRate) { return Math.min(16000, sampleRate / 2) }
 // audio sent but not yet processed by the board, in ms
 function backlogMs(samples) { return samples / (RATE / 1000) }
 
+// Backoff across sessions: an open socket is not success (a board can accept and then close: 4002/4003 loops,
+// or a lost 4001 seen as 1006); the session's first stats message is. live() starts the backoff over.
 class Reconnect {
   constructor() { this.attempt = 0 }
   live() { this.attempt = 0 }

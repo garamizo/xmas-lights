@@ -346,9 +346,9 @@ def madmom_lite(name, net=0, bits=8, meter="auto", origin="online"):
 
 def madmom_cpp(name):
     """The firmware's C++ tracker (Arduino/music_3d/beat_tracker.cpp) through the host driver, with the board
-    defaults (AGC, DC filter, silence gate -60 dBFS, stop gate), fed as the board is: whole 441-sample hops, no
-    leading zeros. The event of DBN frame f is timed at the end of that frame, (f + 1) / 100 s (the conformance
-    runs prepend 440 zeros, which makes frame f end at f / 100 s: the same audio instant). Downbeat: the causal
+    defaults (AGC, DC filter, silence gate -60 dBFS, stop gate), fed as the board is: audio at the firmware's
+    rate (`music.SR`), whole `music.HOP`-sample hops, no leading zeros. The event of DBN frame f is timed at the
+    end of that frame, (f + 1) / 100 s (the conformance runs prepend HOP - 1 zeros, which makes frame f end at f / 100 s: the same audio instant). Downbeat: the causal
     vote of the spec. Never cached (it depends on the C++ and the vote constants)."""
     import sys, tempfile
     sys.path.insert(0, os.path.join(REPO, "src"))
@@ -356,8 +356,8 @@ def madmom_cpp(name):
     global _HOST
     if _HOST is None:
         _HOST = music.build_host(tempfile.mkdtemp(prefix="music_host_"))
-    x = load(name, 44100)
-    x = x[:len(x) // 441 * 441]
+    x = load(name, music.SR)
+    x = x[:len(x) // music.HOP * music.HOP]
     r = music.run_host(_HOST, "track", x, cols=3)
     t = (r[:, 0].astype(float) + 1) / 100
     return _ev(t, r[:, 1] > 0.5, None, t[1:], 60 / np.maximum(np.diff(t), 1e-3))
