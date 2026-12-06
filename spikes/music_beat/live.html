@@ -250,7 +250,7 @@ async function api(path, opts = {}) {
 const acts = []  // [context time, beat probability] of the last frames
 let ac, stream, node, sid, t0 = null, queue = [], queued = 0, busy = false, rtt = 0, info = { calm: true }
 // source: null = the microphone, else a recording's name (played from the server's copy, also to the speakers)
-let playing = null, recording = null
+let playing = null, recording = null, lastAudio = null  // lastAudio: when the source last delivered samples
 async function start(source = null) {
   try { ac = new AudioContext({ sampleRate: 22000 }) } catch { ac = new AudioContext() }
   let src
@@ -280,7 +280,11 @@ async function start(source = null) {
   hops = 0; acts.length = 0
   sid = (await (await api(`start?rate=${ac.sampleRate}`, { method: 'POST' })).json()).sid
   t0 = null; queue = []; queued = 0
+  lastAudio = performance.now()
+  const ctx = ac
   node.port.onmessage = e => {
+    if (ac !== ctx) return  // a message from a context stop() already closed
+    lastAudio = performance.now()
     if (t0 === null) t0 = e.data.f / ac.sampleRate  // context time of the session's first sample
     queue.push(e.data.x); queued += e.data.x.length
     if (!busy && queued >= ac.sampleRate * 0.05) send()
@@ -289,11 +293,15 @@ async function start(source = null) {
   else { $('go').textContent = 'Stop'; $('go').classList.add('on'); $('rec').disabled = false; $('play').disabled = true }
 }
 async function toggleRecord() {
-  const on = !recording
+  const on = !recording, prev = recording
   const name = (await (await api(`record?sid=${sid}&on=${on ? 1 : 0}`, { method: 'POST' })).json()).name
-  recording = on ? { name, t: performance.now() } : null
+  recording = on ? { name, t: performance.now(), chunks: 0 } : null
   $('rec').classList.toggle('on', on)
-  if (!on) await listRecordings(name)
+  if (!on) {
+    $('rec').textContent = 'Record'
+    await listRecordings(prev.name)
+    if (!prev.chunks) $('stats').textContent = 'nothing was recorded: no audio reached the server (see the level bar)'
+  }
 }
 async function listRecordings(select) {
   const sel = $('recs'), cur = select || sel.value
@@ -309,9 +317,13 @@ async function send() {
   queue = []; queued = 0
   const ts = performance.now()
   try {
-    const r = await api(`audio?sid=${sid}`, { method: 'POST', body: buf.buffer })
-    if (r.status === 410) { stop(); $('stats').textContent = 'session expired: press Start again'; return }
-    info = await r.json(); rtt = performance.now() - ts
+    const mine = sid
+    const r = await api(`audio?sid=${mine}`, { method: 'POST', body: buf.buffer })
+    if (r.status === 410 && mine === sid) { busy = false; stop(); $('stats').textContent = 'session expired: press Start again'; return }
+    const reply = await r.json()
+    if (mine !== sid || !ac) { busy = false; return }  // stopped (or restarted) meanwhile: drop the reply
+    if (recording) recording.chunks++
+    info = reply; rtt = performance.now() - ts
     const now = ac.currentTime
     setGate(info.gate, now)
     for (const e of info.events) addEvent(t0 + e.t, e.down, e.period, e.s)
@@ -326,6 +338,7 @@ function stop() {
     const name = recording.name
     api(`record?sid=${sid}&on=0`, { method: 'POST' }).then(() => listRecordings(name)).catch(() => {})
   }
+  lastAudio = null
   recording = null
   if (stream) stream.getTracks().forEach(t => t.stop())
   if (playing) { const p = playing; playing = null; try { p.stop() } catch {} }
@@ -371,8 +384,12 @@ function loop() {
   if (ac) idleStep(t, dt); else idle.v = Math.min(1, idle.v + dt / 1.5)
   pullFrame()
   if (recording) $('rec').textContent = `Stop recording (${((performance.now() - recording.t) / 1000).toFixed(0)} s)`
+  const silent = ac && lastAudio !== null && performance.now() - lastAudio > 2000
   draw(ac && layered() && lay ? lay : colors(t)); strip(t); spectrum(); trace(t)
-  if (ac && info.level !== undefined) {
+  if (silent) {
+    $('stats').textContent = playing ? 'no audio from the recording' :
+      'no audio from the microphone for 2 s: pick another one under Mic, or close other tabs using it'
+  } else if (ac && info.level !== undefined) {
     const n = ev.t.length, bpm = n > 1 ? 60 / ev.period[n - 1] : 0
     $('stats').textContent = `level ${info.level.toFixed(0)} dBFS · gain ${info.gain >= 0 ? '+' : ''}${info.gain.toFixed(0)} dB · ` +
       `${!info.gate ? 'quiet (gate closed)' : info.calm ? 'calm (low beat confidence)' : 'beats'} · ` +
@@ -401,7 +418,7 @@ function loop() {
   }
   $('rec').onclick = () => toggleRecord().catch(e => { $('stats').textContent = 'recording: ' + e.message })
   listRecordings().catch(e => { $('stats').textContent = e.message })
-  $('dev').onchange = () => { if (ac) { stop(); start() } }
+  $('dev').onchange = () => { if (ac && !playing) { stop(); start().catch(e => { stop(); $('stats').textContent = 'could not start: ' + e.message }) } }
   const sp = () => { $('speedv').textContent = $('speed').value + ' %'; $('speedbox').style.display = layered() ? '' : 'none' }
   $('speed').oninput = sp; $('show').onchange = sp; sp()
   requestAnimationFrame(loop)

@@ -167,6 +167,7 @@ live-portal action="up" port="8767":
     case "{{action}}" in
       up)
         if alive; then echo "already up (pid $(cat $run/pid)): https://$host:$(cat $run/port)/"; exit 0; fi
+        : > "$run/log"  # clear the previous run's "serving on" before waiting for this one
         mkdir -p "$d/certs"
         [[ -s "$d/certs/cert.pem" ]] && openssl x509 -checkend 86400 -noout -in "$d/certs/cert.pem" >/dev/null \
           || tailscale cert --cert-file "$d/certs/cert.pem" --key-file "$d/certs/key.pem" "$host"

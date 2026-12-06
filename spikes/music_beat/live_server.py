@@ -185,7 +185,8 @@ class Session:
         return rgb, info
 
     def record(self, on):
-        """Start (on) or end the recording of this session's audio; returns the file name, or None."""
+        """Start (on) or end the recording of this session's audio; returns the file name while recording, else
+        None. A recording that got no audio is deleted when it ends."""
         if on and self.rec is None:
             os.makedirs(RECORDINGS, exist_ok=True)
             name = time.strftime("%Y-%m-%d_%H-%M-%S") + ".wav"
@@ -195,8 +196,12 @@ class Session:
             w.setframerate(int(round(self.rate)))
             self.rec = (w, name)
         elif not on and self.rec is not None:
-            self.rec[0].close()
+            w, name = self.rec
+            empty = w.getnframes() == 0
+            w.close()
             self.rec = None
+            if empty:  # no audio arrived: nothing to play back
+                os.remove(os.path.join(RECORDINGS, name))
             return None
         return self.rec[1] if self.rec else None
 
