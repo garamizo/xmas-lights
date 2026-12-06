@@ -95,7 +95,70 @@ static void stats_tick(int64_t now) {
 
 static inline uint8_t to8(float v) { return (uint8_t)(v * 255.f + 0.5f); }  // v is 0..1
 
+#ifdef TRACKER_PROFILE
+// Timing test (-DTRACKER_PROFILE): 10 s of synthetic music (noise kicks at 120 bpm over quiet noise)
+// through a temporary tracker before WiFi starts, so nothing else competes for the CPU.
+namespace music { extern int64_t g_prof_us[5]; }
+static void tracker_bench() {
+  printf("bench: CPU %u MHz, free heap %u, largest block %u\n", (unsigned)getCpuFrequencyMhz(),
+         (unsigned)ESP.getFreeHeap(), (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
+  music::TrackerConfig cfg;
+  auto* trk = new (std::nothrow) music::BeatTracker(cfg);
+  if (!trk) { printf("bench: tracker allocation failed\n"); return; }
+  static float x[music::kHop];
+  uint32_t rng = 1;
+  const int kHops = 1000;
+  int64_t total = 0, worst = 0;
+  memset(music::g_prof_us, 0, sizeof music::g_prof_us);
+  music::BeatEvent ev;
+  int beats = 0;
+  for (int h = 0; h < kHops; h++) {
+    for (int i = 0; i < music::kHop; i++) {
+      rng = rng * 1664525u + 1013904223u;
+      const float n = ((int32_t)rng >> 8) * (1.0f / 8388608.0f);
+      const int s = (h * music::kHop + i) % 22050;  // 0.5 s beat period
+      x[i] = n * (s < 2205 ? 0.6f * (1.0f - s / 2205.0f) + 0.02f : 0.02f);
+    }
+    const int64_t t0 = esp_timer_get_time();
+    if (trk->push_hop(x, t0, &ev)) beats++;
+    const int64_t dt = esp_timer_get_time() - t0;
+    total += dt;
+    if (dt > worst) worst = dt;
+    if (h % 100 == 99) delay(1);  // let the idle task feed the watchdog
+  }
+  const char* names[5] = {"pre", "front end", "LSTM", "DBN", "vote+conf"};
+  printf("bench: %d hops, push_hop mean %.2f ms, max %.2f ms, %d beats\n", kHops, total / 1000.0 / kHops,
+         worst / 1000.0, beats);
+  for (int i = 0; i < 5; i++) printf("bench:   %-10s %.2f ms/hop\n", names[i], music::g_prof_us[i] / 1000.0 / kHops);
+  delete trk;
+  // ESP-DSP FFT (board path) against the portable reference on the same noise frame.
+  static float fx[fft::kN], m_dsp[fft::kM], m_ref[fft::kM];
+  for (int i = 0; i < fft::kN; i++) {
+    rng = rng * 1664525u + 1013904223u;
+    fx[i] = ((int32_t)rng >> 8) * (1.0f / 8388608.0f);
+  }
+  fft::rfft_mag(fx, m_dsp);  // first call builds the tables
+  int64_t t0 = esp_timer_get_time();
+  for (int r = 0; r < 20; r++) fft::rfft_mag(fx, m_dsp);
+  const int64_t t_dsp = esp_timer_get_time() - t0;
+  fft::rfft_mag_portable(fx, m_ref);
+  t0 = esp_timer_get_time();
+  for (int r = 0; r < 20; r++) fft::rfft_mag_portable(fx, m_ref);
+  const int64_t t_ref = esp_timer_get_time() - t0;
+  float peak = 0, err = 0;
+  for (int k = 0; k < fft::kM; k++) {
+    peak = fmaxf(peak, m_ref[k]);
+    err = fmaxf(err, fabsf(m_dsp[k] - m_ref[k]));
+  }
+  printf("bench: FFT esp-dsp %.3f ms, portable %.3f ms, max diff %.2e of peak %.2f (rel %.1e)\n",
+         t_dsp / 20000.0, t_ref / 20000.0, err, peak, err / peak);
+}
+#endif
+
 void setup() {
+#ifdef TRACKER_PROFILE
+  tracker_bench();
+#endif
   // Boot allocations first, in this order, before anything (Serial, WiFi) can fragment the heap: tracker
   // (~80 kB contiguous), hop queue, telemetry queue, receive buffer, send buffer, audio task.
   const unsigned free_before = ESP.getFreeHeap();

@@ -146,7 +146,7 @@ bool net_audio_begin(QueueHandle_t events, QueueHandle_t status) {
   publish_safe(esp_timer_get_time());  // before the first hop
   const portal::Snapshot snap = s_consumer->snapshot();  // the task does not run yet: no race on the tracker
   xQueueOverwrite(s_snapshot, &snap);
-  const bool ok = xTaskCreatePinnedToCore(audio_task, "audio", kStackBytes, nullptr, 3, &s_task, 0) == pdPASS;
+  const bool ok = xTaskCreatePinnedToCore(audio_task, "audio", kStackBytes, nullptr, 3, &s_task, AUDIO_CORE) == pdPASS;
   boot_alloc_record("audio task stack", kStackBytes, ok);
   return ok;
 }

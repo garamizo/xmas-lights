@@ -14,6 +14,9 @@
 #include "stream_hops.h"
 #include "wave.h"
 
+#ifndef AUDIO_CORE
+#define AUDIO_CORE 0  // core of the audio (tracker) task; WiFi, lwIP and the http server stay on core 0
+#endif
 #ifndef SILENCE_DBFS
 #define SILENCE_DBFS -60  // silence gate: no beats below this level (dBFS, pre-gain)
 #endif
