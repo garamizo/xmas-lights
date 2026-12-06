@@ -12,6 +12,7 @@
 #include <esp_heap_caps.h>
 #include <esp_ota_ops.h>
 #include <esp_timer.h>
+#include <esp_wifi.h>
 
 #include <algorithm>
 
@@ -29,6 +30,9 @@
 #endif
 #ifndef BOOT_BRIGHTNESS
 #define BOOT_BRIGHTNESS 8  // until the web server is up (WiFi powering up under a bright tree browns out)
+#endif
+#ifndef WIFI_TX_POWER
+#define WIFI_TX_POWER WIFI_POWER_8_5dBm  // wifi_power_t (default 19.5 dBm): lower peak current on the tree's supply
 #endif
 constexpr int64_t kRampUs = 3000000;  // then BOOT_BRIGHTNESS -> LED_BRIGHTNESS over 3 s
 static int64_t ramp_start_us = -1;    // -1: the server is not up yet
@@ -61,6 +65,11 @@ static float percentile(float* v, int n, float p) {  // nearest rank; sorts v
   return v[k < 0 ? 0 : k];
 }
 
+static float tx_dbm() {
+  int8_t q = 0;
+  return esp_wifi_get_max_tx_power(&q) == ESP_OK ? q / 4.0f : -1.0f;
+}
+
 static void network_tick(int64_t now) {
   if (!boot_ok || WiFi.status() != WL_CONNECTED) return;
   const IPAddress ip = WiFi.localIP();
@@ -68,6 +77,7 @@ static void network_tick(int64_t now) {
     shown_ip = (uint32_t)ip;
     Serial.printf("music_portal: open http://%s/ (Chrome flag: chrome://flags/#unsafely-treat-insecure-origin-as-secure)\n",
                   ip.toString().c_str());
+    Serial.printf("music_portal: connected, WiFi transmit power %.1f dBm\n", tx_dbm());
   }
   if (!server_up && now >= next_server_try_us) {
     server_up = portal_begin();  // prints its own error
@@ -231,6 +241,11 @@ void setup() {
                   "warm white only\n", what, (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
     ramp_start_us = esp_timer_get_time();  // no WiFi will start: nothing to protect
   } else {
+    WiFi.mode(WIFI_STA);  // starts the radio, so the transmit power below holds from the first association
+    // IDF call, not WiFi.setTxPower: that one waits for the asynchronous STA_START event and refuses here
+    const esp_err_t e = esp_wifi_set_max_tx_power(WIFI_TX_POWER);  // units of 0.25 dBm, as wifi_power_t
+    if (e != ESP_OK) Serial.printf("music_portal: setting the WiFi transmit power failed (%s)\n", esp_err_to_name(e));
+    Serial.printf("music_portal: WiFi transmit power %.1f dBm\n", tx_dbm());
     WiFi.setSleep(false);  // modem sleep adds 100+ ms receive stalls
     WiFi.setAutoReconnect(true);
     WiFi.begin(WIFI_SSID, WIFI_PASS);  // no wait: the URL is printed when an address arrives
