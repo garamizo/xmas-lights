@@ -8,6 +8,7 @@
 // chrome://flags/#unsafely-treat-insecure-origin-as-secure with the board's address (location.origin) added,
 // then a relaunch. WiFi credentials: ../common/credentials.h (WIFI_SSID, WIFI_PASS; the Sinric keys are unused).
 #include <FastLED.h>
+#include <Preferences.h>
 #include <WiFi.h>
 #include <esp_heap_caps.h>
 #include <esp_ota_ops.h>
@@ -36,6 +37,27 @@
 #endif
 constexpr int64_t kRampUs = 3000000;  // then BOOT_BRIGHTNESS -> LED_BRIGHTNESS over 3 s
 static int64_t ramp_start_us = -1;    // -1: the server is not up yet
+
+// Boot log in NVS (survives power loss): reason, furthest stage and uptime of the last 16 boots. Saved at each
+// stage and once a minute for the first 10 min, but never once a session has streamed: a flash write stalls
+// both cores' flash cache, and the tracker reads its tables from flash every hop.
+portal::BootLog g_boot_log = {};
+static portal::BootRecord* boot_rec = nullptr;
+static Preferences prefs;
+static bool streamed = false, full_bright = false;
+static int64_t next_log_save_us = 60000000;
+
+static void boot_log_save(int64_t now) {
+  if (!boot_rec) return;
+  boot_rec->up_s = (uint16_t)std::min<int64_t>(now / 1000000, 65535);
+  prefs.putBytes("boots", &g_boot_log, sizeof g_boot_log);
+}
+
+static void boot_stage(portal::BootStage s, int64_t now) {
+  if (!boot_rec || (uint8_t)s <= boot_rec->stage) return;
+  boot_rec->stage = (uint8_t)s;
+  boot_log_save(now);
+}
 
 constexpr int64_t kServerRetryUs = 5000000;
 
@@ -78,15 +100,28 @@ static void network_tick(int64_t now) {
     Serial.printf("music_portal: open http://%s/ (Chrome flag: chrome://flags/#unsafely-treat-insecure-origin-as-secure)\n",
                   ip.toString().c_str());
     Serial.printf("music_portal: connected, WiFi transmit power %.1f dBm\n", tx_dbm());
+    boot_stage(portal::BootStage::kWifiConnected, now);
   }
   if (!server_up && now >= next_server_try_us) {
     server_up = portal_begin();  // prints its own error
     next_server_try_us = now + kServerRetryUs;
     if (server_up && ramp_start_us < 0) {
       ramp_start_us = now;
+      boot_stage(portal::BootStage::kServerUp, now);
       Serial.printf("music_portal: server up: brightness %d -> %d over %d s\n", BOOT_BRIGHTNESS, LED_BRIGHTNESS,
                     (int)(kRampUs / 1000000));
     }
+  }
+}
+
+static void boot_log_tick(int64_t now) {  // once per second (draw loop)
+  if (!streamed && net_audio_live_gen() != 0) {
+    streamed = true;
+    boot_stage(portal::BootStage::kStreaming, now);
+  }
+  if (!streamed && now >= next_log_save_us && now < 600000000) {
+    boot_log_save(now);
+    next_log_save_us += 60000000;
   }
 }
 
@@ -179,21 +214,6 @@ static void tracker_bench() {
 }
 #endif
 
-static const char* reset_reason_name(esp_reset_reason_t r) {
-  switch (r) {
-    case ESP_RST_POWERON: return "power on";
-    case ESP_RST_BROWNOUT: return "BROWNOUT (supply voltage dropped)";
-    case ESP_RST_PANIC: return "PANIC (crash)";
-    case ESP_RST_INT_WDT: return "interrupt watchdog";
-    case ESP_RST_TASK_WDT: return "task watchdog";
-    case ESP_RST_WDT: return "other watchdog";
-    case ESP_RST_SW: return "software restart";
-    case ESP_RST_EXT: return "external pin";
-    case ESP_RST_DEEPSLEEP: return "deep sleep";
-    default: return "unknown";
-  }
-}
-
 void setup() {
 #ifdef TRACKER_PROFILE
   tracker_bench();
@@ -222,7 +242,21 @@ void setup() {
   FastLED.setBrightness(portal::boot_brightness(0, -1, BOOT_BRIGHTNESS, LED_BRIGHTNESS, kRampUs));
   Serial.setTxBufferSize(1024);  // before Serial.begin: prints must not stall the draw loop
   Serial.begin(115200);
-  Serial.printf("music_portal: reset reason: %s\n", reset_reason_name(esp_reset_reason()));
+  static_assert(ESP_RST_POWERON == 1 && ESP_RST_PANIC == 4 && ESP_RST_BROWNOUT == 9, "boot_log.cpp's reason names");
+  const esp_reset_reason_t reason = esp_reset_reason();
+  Serial.printf("music_portal: reset reason: %s\n", portal::reset_reason_name((uint8_t)reason));
+  if (prefs.begin("portal", false)) {
+    if (prefs.getBytesLength("boots") != sizeof g_boot_log ||
+        prefs.getBytes("boots", &g_boot_log, sizeof g_boot_log) != sizeof g_boot_log)
+      g_boot_log = {};  // none yet, or another layout: start over
+    boot_rec = &portal::boot_log_start(g_boot_log, (uint8_t)reason);
+    boot_log_save(esp_timer_get_time());
+    static char text[16 * 96];
+    portal::boot_log_format(g_boot_log, text, sizeof text);
+    Serial.printf("music_portal: boot log (oldest first; also at /log):\n%s", text);
+  } else {
+    Serial.println("music_portal: NVS unavailable: no boot log");
+  }
 
   const esp_partition_t* part = esp_ota_get_running_partition();
   Serial.printf("music_portal: free heap %u bytes, largest block %u bytes at boot; partition %s (%u KB)\n",
@@ -241,6 +275,7 @@ void setup() {
                   "warm white only\n", what, (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
     ramp_start_us = esp_timer_get_time();  // no WiFi will start: nothing to protect
   } else {
+    boot_stage(portal::BootStage::kWifiStarting, esp_timer_get_time());
     WiFi.mode(WIFI_STA);  // starts the radio, so the transmit power below holds from the first association
     // IDF call, not WiFi.setTxPower: that one waits for the asynchronous STA_START event and refuses here
     const esp_err_t e = esp_wifi_set_max_tx_power(WIFI_TX_POWER);  // units of 0.25 dBm, as wifi_power_t
@@ -270,11 +305,18 @@ void loop() {
   for (int i = 0; i < NUM_LEDS; i++) leds[i] = CRGB(to8(rgb[i][0]), to8(rgb[i][1]), to8(rgb[i][2]));
   FastLED.setBrightness(portal::boot_brightness(now, ramp_start_us, BOOT_BRIGHTNESS, LED_BRIGHTNESS, kRampUs));
   FastLED.show();
+  if (!full_bright && ramp_start_us >= 0 && now - ramp_start_us >= kRampUs) {
+    full_bright = true;
+    boot_stage(portal::BootStage::kFullBrightness, now);
+  }
 
   const int64_t shown = esp_timer_get_time();
   if (n_frames < kMaxSamples) frame_ms[n_frames++] = (float)(shown - prev_shown_us) * 1e-3f;
   prev_shown_us = shown;
   for (int i = 0; i < n_fresh && n_ages < kMaxSamples; i++) age_ms[n_ages++] = (float)(shown - fresh[i]) * 1e-3f;
-  if (shown - stats_us >= 1000000) stats_tick(shown);
+  if (shown - stats_us >= 1000000) {
+    boot_log_tick(shown);
+    stats_tick(shown);
+  }
   yield();
 }

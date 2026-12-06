@@ -2,9 +2,13 @@
 // positions), the /ws WebSocket (audio in, one session at a time, newest wins) and the stats sender
 // (every 100 ms, JSON text frames). The handlers and the sender run in the httpd task (core 0, priority 2).
 #pragma once
+#include "boot_log.h"
 #include "portal_core.h"
 
-// Allocates the receive buffer (4100 B, one frame) and the send buffer (3072 B, one JSON). Call in setup()
+// The boot log (defined and saved by the sketch); GET /log prints it.
+extern portal::BootLog g_boot_log;
+
+// Allocates the receive buffer (2052 B, one frame) and the send buffer (3072 B, one JSON). Call in setup()
 // after net_audio_reserve(), before the audio task and WiFi.
 bool portal_reserve();
 // Starts httpd and the 100 ms sender timer. Returns false on failure (printed); the caller retries every 5 s.

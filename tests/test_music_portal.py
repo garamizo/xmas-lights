@@ -35,6 +35,7 @@ def portal_host(tmp_path_factory):
     subprocess.run(["c++", "-std=c++17", "-O2", "-Wall", "-Wextra",
                     "-I", str(ROOT / "Arduino" / "music_3d"), "-I", str(ROOT / "Arduino" / "music_portal"),
                     str(ROOT / "tests" / "portal_host.cpp"), str(ROOT / "Arduino" / "music_portal" / "portal_core.cpp"),
+                    str(ROOT / "Arduino" / "music_portal" / "boot_log.cpp"),
                     str(ROOT / "Arduino" / "music_3d" / "beat_tracker.cpp"),
                     "-o", str(exe)], check=True)
     return exe
@@ -471,3 +472,36 @@ def test_boot_brightness_holds_low_until_the_server_then_ramps(portal_host):
             (4e6, 5e6, 8, 64, R),                               # before the start (clock read early)
             (0, -1, 8, 4, R), (7e6, 5e6, 8, 4, R)]              # a target below the boot level: never above it
     assert _ramp(portal_host, rows) == [8, 8, 8, 36, 64, 64, 8, 4, 4]
+
+
+def _bootlog(exe, ops, tmp_path):
+    """ops: lines "start <reason>", "stage <n>", "up <seconds>", "scribble <slot>"; returns the formatted log."""
+    fi, fo = tmp_path / "ops.txt", tmp_path / "log.txt"
+    fi.write_text("".join(o + "\n" for o in ops))
+    subprocess.run([str(exe), "bootlog", str(fi), str(fo)], check=True)
+    return fo.read_text().splitlines()
+
+
+@needs_cxx
+def test_boot_log_records_reason_stage_and_uptime(portal_host, tmp_path):
+    # reasons are esp_reset_reason_t values: 1 power on, 9 brownout, 4 panic
+    got = _bootlog(portal_host, ["start 1", "stage 1", "stage 2", "up 3",
+                                 "start 9", "stage 4", "up 37",
+                                 "start 4", "stage 5", "up 125",
+                                 "start 1"], tmp_path)
+    assert got == ["boot 1: reset power on, reached WiFi connected, ran 3 s",
+                   "boot 2: reset BROWNOUT, reached full brightness, ran 37 s",
+                   "boot 3: reset PANIC (crash), reached streaming, ran 125 s",
+                   "boot 4: reset power on, reached booted, ran 0 s (this boot)"]
+
+
+@needs_cxx
+def test_boot_log_keeps_the_last_16_and_skips_damaged_records(portal_host, tmp_path):
+    ops = []
+    for k in range(20):
+        ops += ["start 1", f"up {k}"]
+    got = _bootlog(portal_host, ops, tmp_path)
+    assert len(got) == 16 and got[0].startswith("boot 5:") and got[-1].startswith("boot 20:")
+    # a record whose sequence number does not match its slot (damaged blob) is skipped, not printed as garbage
+    got = _bootlog(portal_host, ops + ["scribble 7"], tmp_path)
+    assert len(got) == 15 and not any(l.startswith("boot 7:") for l in got)

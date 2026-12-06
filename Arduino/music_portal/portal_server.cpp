@@ -249,6 +249,14 @@ struct ChunkWriter {
 };
 
 // {"bulbs": [[x,y,z],...], "xmas_hues": [...]}, streamed in chunks (no buffer for the whole ~10 kB).
+esp_err_t on_log(httpd_req_t* req) {  // the boot log (a diagnostic: read while the loop task may update it)
+  static char text[16 * 96];
+  const size_t n = portal::boot_log_format(g_boot_log, text, sizeof text);
+  httpd_resp_set_type(req, "text/plain");
+  httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+  return httpd_resp_send(req, text, n);
+}
+
 esp_err_t on_data(httpd_req_t* req) {
   httpd_resp_set_type(req, "application/json");
   httpd_resp_set_hdr(req, "Cache-Control", "no-store");
@@ -361,6 +369,9 @@ bool portal_begin() {
   httpd_uri_t data = page;
   data.uri = "/data";
   data.handler = on_data;
+  httpd_uri_t log = page;
+  log.uri = "/log";
+  log.handler = on_log;
   httpd_uri_t ws = page;
   ws.uri = "/ws";
   ws.handler = on_ws;
@@ -371,6 +382,10 @@ bool portal_begin() {
   if (e == ESP_OK) {
     step = "register /data";
     e = httpd_register_uri_handler(hd, &data);
+  }
+  if (e == ESP_OK) {
+    step = "register /log";
+    e = httpd_register_uri_handler(hd, &log);
   }
   if (e == ESP_OK) {
     step = "register /ws";
@@ -395,7 +410,7 @@ bool portal_begin() {
     httpd_stop(hd);
     return false;
   }
-  Serial.println("music_portal: http server started (/, /data, /ws)");
+  Serial.println("music_portal: http server started (/, /data, /log, /ws)");
   return true;
 }
 

@@ -4,6 +4,7 @@
 // Modes:
 //   framelen  in: byte counts           out: 1 / 0 per count (frame_len_ok)
 //   rateq     in: text, one WebSocket query per line   out: 1 / 0 per line (ws_rate_ok)
+//   bootlog   in: text ops (start R | stage S | up N | scribble SLOT)   out: boot_log_format text
 //   ramp      in: rows (now_us, start_us, lo, hi, ramp_us)   out: boot_brightness per row
 //   frames    in: records of 5 floats (first, n, arrival_hi, arrival_lo, accept); the samples are
 //             int16(position & 0x7fff); accept = 0 makes the sink refuse every hop completed in that frame.
@@ -37,6 +38,7 @@
 #include <vector>
 
 #include "beat_tracker.h"
+#include "boot_log.h"
 #include "portal_core.h"
 #include "stream_hops.h"
 
@@ -89,6 +91,28 @@ int main(int argc, char** argv) {
     else { fprintf(stderr, "unknown option %s\n", argv[i]); return 2; }
   }
   if (max_len < 1 || max_len > portal::kMaxFrameSamples) { fprintf(stderr, "max out of range\n"); return 2; }
+  if (!strcmp(mode, "bootlog")) {  // text ops in, the formatted log out
+    FILE* f = fopen(argv[2], "r");
+    if (!f) return 1;
+    static portal::BootLog log = {};
+    portal::BootRecord* cur = nullptr;
+    char op[32];
+    long v;
+    while (fscanf(f, "%31s %ld", op, &v) == 2) {
+      if (!strcmp(op, "start")) cur = &portal::boot_log_start(log, (uint8_t)v);
+      else if (!strcmp(op, "stage") && cur) cur->stage = (uint8_t)v;
+      else if (!strcmp(op, "up") && cur) cur->up_s = (uint16_t)v;
+      else if (!strcmp(op, "scribble")) log.rec[v % portal::kBootLogDepth].seq = 12345;
+    }
+    fclose(f);
+    char buf[4096];
+    const size_t n = portal::boot_log_format(log, buf, sizeof buf);
+    FILE* o = fopen(argv[3], "wb");
+    if (!o) return 1;
+    fwrite(buf, 1, n, o);
+    fclose(o);
+    return 0;
+  }
   if (!strcmp(mode, "rateq")) {  // text lines in, not floats
     FILE* f = fopen(argv[2], "r");
     if (!f) return 1;

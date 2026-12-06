@@ -46,7 +46,7 @@ of every bulb, so the firmware can draw space-dependent patterns.
     `-DSILENCE_DBFS` (-60), `-DMUSIC_DEBUG=1`, `-DMUSIC_FAKE_I2S_FAIL=N`. `just lights-music <port>`.
     Model CC BY-NC-SA 4.0 (non-commercial).
   - `music_portal/` — PlatformIO: a phone's Chrome streams its mic to the board over plain http (`/` page,
-    `/data` bulb positions, `/ws` WebSocket: binary frames in = LE u32 first-sample index + int16 mono 22 kHz (1..1024 samples; the page connects to
+    `/data` bulb positions, `/log` boot log, `/ws` WebSocket: binary frames in = LE u32 first-sample index + int16 mono 22 kHz (1..1024 samples; the page connects to
     `/ws?rate=22000`, another or no rate is closed with 4004 before a session starts),
     JSON stats out every 100 ms; one session at a time, a newer one takes over with close 4001) instead of
     the I2S mic. Runs `music_3d`'s tracker and show unchanged (`core.cpp` compiles `../music_3d/beat_tracker.cpp`;
@@ -54,7 +54,10 @@ of every bulb, so the firmware can draw space-dependent patterns.
     (session fence, telemetry, stats JSON; host-compilable), `net_audio.*` (hop queue; the tracker in two halves, `TrackerFront` on a core-0 task and `TrackerBack` on a core-1 task, joined by a frame queue),
     `portal_server.*` (esp_http_server), `portal.html` (gzipped into the generated, gitignored `portal_page.h`
     by `gen_page.py`). Tests: `test_music_portal.py` (+ `portal_host.cpp`), `test_portal_page.py` (node),
-    `tests/portal_smoke.py URL` (board protocol check). Flags `-DLED_PIN`, `-DLED_BRIGHTNESS` (64 on the tree's supply: 255 browns out), `-DSILENCE_DBFS`, `-DTRACKER_PROFILE` (timing build: per-stage bench at boot, then halts);
+    `tests/portal_smoke.py URL` (board protocol check). Flags `-DLED_PIN`, `-DLED_BRIGHTNESS` (64 on the tree's supply: 255 browns out), `-DSILENCE_DBFS`, `-DTRACKER_PROFILE` (timing build: per-stage bench at boot, then halts),
+    `-DBOOT_BRIGHTNESS` (8: dim until the server is up, then a 3 s ramp), `-DWIFI_TX_POWER` (`wifi_power_t`, default
+    `WIFI_POWER_8_5dBm`; both against brownouts on the tree's supply). `boot_log.h/.cpp` (host-tested): reset reason,
+    furthest stage and uptime of the last 16 boots, kept in NVS (`Preferences`), printed at boot and at `/log`;
     no Alexa/Sinric; WiFi from `common/credentials.h`. `just lights-portal <port>`.
   - `common/` — shared by `patterns_3d`, `patterns_layered`, `patterns_1d` and `music_3d` (`music_portal` uses only `credentials.h`): `alexa.h` (Alexa on/off + brightness,
     background WiFi, Sinric Pro in its own core-0 task; patterns run without WiFi) and
