@@ -194,13 +194,15 @@ do not apply). Uses the same `min_spiffs` partition table and non-commercial mod
    in Chrome, open `chrome://flags/#unsafely-treat-insecure-origin-as-secure`, add `http://<board ip>`
    (the address as in the serial line), set the flag to Enabled and relaunch Chrome. Do this once; it only
    holds while the board's address stays the same.
-4. Open `http://<board ip>/` and press Start. One browser streams at a time: a second one takes the board
-   over, and the first shows "another browser took over" until you press Start there again. When the stream
-   stops the tree fades to warm white.
+4. Open `http://<board ip>/` and press "Start microphone". One browser streams at a time: a second one takes
+   the board over, and the first shows "another browser took over" until you press "Start microphone" there
+   again. When the stream stops the tree fades to warm white.
 
 The "board" panel under the spectrum shows the board's numbers, refreshed about 4 times a second: hop mean
-and max ms (tracker time per 10 ms of audio; the mean must stay well under 10), heap free, minimum and largest
-block, free stack of the audio task, discontinuities and full resets (gaps in the stream and tracker restarts
+and max ms (tracker time per 10 ms of audio; the mean must stay well under 10; it includes the network
+load, since lwIP's tcpip and WiFi tasks on core 0 pre-empt the tracker while ~90 KB/s of audio arrive, so
+it is an upper bound when compared with the music show's), heap free, minimum and largest block, free
+stack of the audio task, discontinuities and full resets (gaps in the stream and tracker restarts
 after them), fps and draw p99/max ms (the LED loop), event age p95 (a beat's age when first shown), overruns
 (hops dropped because the tracker fell behind; expect 0), queue peak, stale hops (more than 1 s late, dropped),
 sends skipped (stats the board had no time to send), ring overflow (telemetry records lost), RSSI, lateness

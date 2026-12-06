@@ -169,9 +169,12 @@ Three times are kept apart:
 - **Page:** before sending, if `ws.bufferedAmount` is above ~250 ms of audio, it drops its oldest unsent
   samples and the next frame's `first_sample` jumps past them (the board sees a clean gap). The page counts
   shed samples and shows them.
-- **Page, suspended capture:** the worklet stamps frames with `currentFrame`; when the AudioContext's clock
-  falls more than 250 ms behind the wall clock (context suspended, tab throttled), the page advances its
-  stream position by the deficit, so the board sees a gap instead of seamless old audio.
+- **Page, suspended capture:** when the AudioContext's clock falls more than 250 ms behind the wall clock
+  (context suspended, tab throttled), the page advances its stream position by the deficit, so the board sees
+  a gap instead of seamless old audio. Both clocks come from `AudioContext.getOutputTimestamp()`
+  (`contextTime` and `performanceTime`, sampled together), not from when a chunk's message is handled: a busy
+  main thread delivers chunks late although the context never stopped. The reference re-bases whenever the
+  deficit goes negative.
 - **Board:** the receive handler waits up to 50 ms for room in the hop queue (back-pressure into TCP, which
   makes the page shed); after that the hop is dropped and counted in `overruns` (the audio task is behind:
   the comparable meaning to `music_3d`'s overruns, pass mark 0). Socket receive/send timeouts are 1 s, not the
@@ -187,9 +190,11 @@ Three times are kept apart:
   tracker: the previous phone's level, AGC and DC state must not carry over; no allocation), empties the events queue, clears the telemetry ring, resets the position/clock
   mapping, and publishes the safe status; hops of an older generation are discarded. Telemetry records carry
   the generation; the sender drops records that do not match the live session.
-- The previous socket is closed with `taken over`; the page then stops, shows "another browser took over" and
+- The previous socket is closed with `taken over` (close frame, then `shutdown(fd, SHUT_RDWR)` on the httpd task;
+  httpd's select loop then closes the session; never a queued slot close such as `httpd_sess_trigger_close`,
+  which can hit a new connection that took the slot); the page then stops, shows "another browser took over" and
   does **not** reconnect until its user presses Start. Unexpected closes reconnect automatically with backoff
-  (1, 2, 4 ... 30 s) as a new session.
+  (1, 2, 4 ... 30 s) as a new session; the backoff starts over only after a session's first stats message.
 - Stop on the page closes the WebSocket (session over). Start opens a new one.
 - Sends: the sender runs only inside httpd (queued work), owns one static send buffer (one pending send at a
   time; a tick that finds the previous send still pending is skipped and counted), and checks the session
