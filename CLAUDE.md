@@ -93,7 +93,7 @@ of every bulb, so the firmware can draw space-dependent patterns.
     `OTA_PASSWORD`, required in `credentials.h` to build) on the portal's server takes a firmware.bin into the other app
     slot and restarts; `GET /version` gives the app ELF SHA-256 and the image state. A new image is kept 30 s after its
     server is up (`verifyRollbackLater` + `ota_tick`), else the bootloader rolls back on the next boot; a failed heap
-    gate rolls back at once. `just ota-music-layered <ip> [-D flags]` checks the key, uploads with retries (~half the
+    gate rolls back at once, and one not kept 2 min after boot (a hang) restarts into the previous image. `just ota-music-layered <ip> [-D flags]` checks the key, uploads with retries (~half the
     uploads stall after a few KB, possibly the router, unconfirmed; the board drops a stalled one after 5 s) and waits for /version to
     show the new build kept (`OTA_KEY=...` overrides the key). OTA'ing a build without `ota.cpp` locks OTA out (USB to
     recover). The first OTA build goes over USB; opening the serial port resets this board.
