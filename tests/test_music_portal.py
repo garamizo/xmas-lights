@@ -455,3 +455,19 @@ def test_two_stages_takeover_drops_new_session_frame(portal_host, fix):
     assert len(got) == len(want) == 701
     assert want[300, 0] and want[300, 1] == 1 and not got[300, 0]  # phone 2's frame: never processed
     assert got[301, 1] == 1 and np.array_equal(got[301:], want[301:])
+
+
+def _ramp(exe, rows):
+    return [int(v) for v in music.run_host(exe, "ramp", np.array(rows, np.float32))]
+
+
+@needs_cxx
+def test_boot_brightness_holds_low_until_the_server_then_ramps(portal_host):
+    # (now_us, start_us, lo, hi, ramp_us); start -1: the server is not up yet
+    R = 3_000_000
+    rows = [(0, -1, 8, 64, R), (9e6, -1, 8, 64, R),            # dim while WiFi and the server come up
+            (5e6, 5e6, 8, 64, R), (6.5e6, 5e6, 8, 64, R),       # ramp start, halfway
+            (8e6, 5e6, 8, 64, R), (60e6, 5e6, 8, 64, R),        # end of the ramp, long after
+            (4e6, 5e6, 8, 64, R),                               # before the start (clock read early)
+            (0, -1, 8, 4, R), (7e6, 5e6, 8, 4, R)]              # a target below the boot level: never above it
+    assert _ramp(portal_host, rows) == [8, 8, 8, 36, 64, 64, 8, 4, 4]

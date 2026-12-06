@@ -135,4 +135,9 @@ size_t stats_json(char* buf, size_t cap, const Snapshot& s, const Record* r, int
 // one that sends none) is refused before its session starts: its audio would be tracked at the wrong speed.
 bool ws_rate_ok(const char* query);
 
+// LED brightness while the board boots: min(lo, hi) until `start_us` (when the web server is up; -1: not yet),
+// then a linear ramp to `hi` over `ramp_us`. The tree's supply browns out when WiFi powers up (RF calibration,
+// association) under a bright strip, so the strip stays dim until the network is up.
+uint8_t boot_brightness(int64_t now_us, int64_t start_us, uint8_t lo, uint8_t hi, int64_t ramp_us);
+
 }  // namespace portal

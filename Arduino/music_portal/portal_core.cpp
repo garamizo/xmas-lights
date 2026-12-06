@@ -158,6 +158,13 @@ size_t stats_json(char* buf, size_t cap, const Snapshot& s, const Record* r, int
   return o.n;
 }
 
+uint8_t boot_brightness(int64_t now_us, int64_t start_us, uint8_t lo, uint8_t hi, int64_t ramp_us) {
+  if (lo > hi) lo = hi;
+  if (start_us < 0 || now_us <= start_us) return lo;
+  if (ramp_us <= 0 || now_us - start_us >= ramp_us) return hi;
+  return (uint8_t)(lo + ((int64_t)(hi - lo) * (now_us - start_us) + ramp_us / 2) / ramp_us);
+}
+
 bool ws_rate_ok(const char* query) {
   char want[24];
   const int wn = snprintf(want, sizeof want, "rate=%d", music::kRate);

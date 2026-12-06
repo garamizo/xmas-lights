@@ -4,6 +4,7 @@
 // Modes:
 //   framelen  in: byte counts           out: 1 / 0 per count (frame_len_ok)
 //   rateq     in: text, one WebSocket query per line   out: 1 / 0 per line (ws_rate_ok)
+//   ramp      in: rows (now_us, start_us, lo, hi, ramp_us)   out: boot_brightness per row
 //   frames    in: records of 5 floats (first, n, arrival_hi, arrival_lo, accept); the samples are
 //             int16(position & 0x7fff); accept = 0 makes the sink refuse every hop completed in that frame.
 //             out: per accepted hop a row of 9 floats (1, end_pos, lost, t_hi, t_lo, arr_hi, arr_lo, x[0],
@@ -231,6 +232,10 @@ int main(int argc, char** argv) {
     drain(0);
     delete front;
     delete back;
+  } else if (!strcmp(mode, "ramp")) {
+    for (size_t i = 0; i + 5 <= in.size(); i += 5)
+      out.push_back((float)portal::boot_brightness((int64_t)in[i], (int64_t)in[i + 1], (uint8_t)in[i + 2],
+                                                   (uint8_t)in[i + 3], (int64_t)in[i + 4]));
   } else if (!strcmp(mode, "json")) {
     portal::Snapshot s = {};
     s.gen = 3; s.processed = 1234; s.level_dbfs = -23.5f; s.gain_db = 6.f;

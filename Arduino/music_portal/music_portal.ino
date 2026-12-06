@@ -27,6 +27,11 @@
 #ifndef LED_BRIGHTNESS
 #define LED_BRIGHTNESS 255
 #endif
+#ifndef BOOT_BRIGHTNESS
+#define BOOT_BRIGHTNESS 8  // until the web server is up (WiFi powering up under a bright tree browns out)
+#endif
+constexpr int64_t kRampUs = 3000000;  // then BOOT_BRIGHTNESS -> LED_BRIGHTNESS over 3 s
+static int64_t ramp_start_us = -1;    // -1: the server is not up yet
 
 constexpr int64_t kServerRetryUs = 5000000;
 
@@ -67,6 +72,11 @@ static void network_tick(int64_t now) {
   if (!server_up && now >= next_server_try_us) {
     server_up = portal_begin();  // prints its own error
     next_server_try_us = now + kServerRetryUs;
+    if (server_up && ramp_start_us < 0) {
+      ramp_start_us = now;
+      Serial.printf("music_portal: server up: brightness %d -> %d over %d s\n", BOOT_BRIGHTNESS, LED_BRIGHTNESS,
+                    (int)(kRampUs / 1000000));
+    }
   }
 }
 
@@ -159,6 +169,21 @@ static void tracker_bench() {
 }
 #endif
 
+static const char* reset_reason_name(esp_reset_reason_t r) {
+  switch (r) {
+    case ESP_RST_POWERON: return "power on";
+    case ESP_RST_BROWNOUT: return "BROWNOUT (supply voltage dropped)";
+    case ESP_RST_PANIC: return "PANIC (crash)";
+    case ESP_RST_INT_WDT: return "interrupt watchdog";
+    case ESP_RST_TASK_WDT: return "task watchdog";
+    case ESP_RST_WDT: return "other watchdog";
+    case ESP_RST_SW: return "software restart";
+    case ESP_RST_EXT: return "external pin";
+    case ESP_RST_DEEPSLEEP: return "deep sleep";
+    default: return "unknown";
+  }
+}
+
 void setup() {
 #ifdef TRACKER_PROFILE
   tracker_bench();
@@ -184,9 +209,10 @@ void setup() {
   st = music::safe_status(esp_timer_get_time());  // warm white until a session streams (or forever on failure)
 
   FastLED.addLeds<WS2811, LED_PIN, RGB>(leds, NUM_LEDS).setCorrection(TypicalLEDStrip);
-  FastLED.setBrightness(LED_BRIGHTNESS);
+  FastLED.setBrightness(portal::boot_brightness(0, -1, BOOT_BRIGHTNESS, LED_BRIGHTNESS, kRampUs));
   Serial.setTxBufferSize(1024);  // before Serial.begin: prints must not stall the draw loop
   Serial.begin(115200);
+  Serial.printf("music_portal: reset reason: %s\n", reset_reason_name(esp_reset_reason()));
 
   const esp_partition_t* part = esp_ota_get_running_partition();
   Serial.printf("music_portal: free heap %u bytes, largest block %u bytes at boot; partition %s (%u KB)\n",
@@ -196,12 +222,14 @@ void setup() {
   for (int i = 0; i < n_allocs; i++)
     Serial.printf("music_portal: boot allocation %s, %u bytes: %s\n", allocs[i].what, (unsigned)allocs[i].bytes,
                   allocs[i].ok ? "ok" : "FAILED");
-  Serial.printf("music_portal: %d bulbs, LED pin %d, brightness %d, silence %d dBFS; free heap %u bytes\n", NUM_LEDS,
-                LED_PIN, LED_BRIGHTNESS, (int)(SILENCE_DBFS), (unsigned)ESP.getFreeHeap());
+  Serial.printf("music_portal: %d bulbs, LED pin %d, brightness %d (%d until the server is up), silence %d dBFS; "
+                "free heap %u bytes\n", NUM_LEDS, LED_PIN, LED_BRIGHTNESS, BOOT_BRIGHTNESS, (int)(SILENCE_DBFS),
+                (unsigned)ESP.getFreeHeap());
   if (!ok) {
     const char* what = n_allocs > 0 && !allocs[n_allocs - 1].ok ? allocs[n_allocs - 1].what : "?";
     Serial.printf("music_portal: BOOT ALLOCATION FAILED (%s); largest free block %u bytes; no WiFi, no server, "
                   "warm white only\n", what, (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
+    ramp_start_us = esp_timer_get_time();  // no WiFi will start: nothing to protect
   } else {
     WiFi.setSleep(false);  // modem sleep adds 100+ ms receive stalls
     WiFi.setAutoReconnect(true);
@@ -225,6 +253,7 @@ void loop() {
   mix.update(now, st, last_beat_us);
   show.render(now, cartesian, NUM_LEDS, mix, rgb);
   for (int i = 0; i < NUM_LEDS; i++) leds[i] = CRGB(to8(rgb[i][0]), to8(rgb[i][1]), to8(rgb[i][2]));
+  FastLED.setBrightness(portal::boot_brightness(now, ramp_start_us, BOOT_BRIGHTNESS, LED_BRIGHTNESS, kRampUs));
   FastLED.show();
 
   const int64_t shown = esp_timer_get_time();
