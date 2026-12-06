@@ -5,6 +5,7 @@
 #include <new>
 #include <stdarg.h>
 #include <stdio.h>
+#include <string.h>
 
 namespace portal {
 
@@ -155,6 +156,18 @@ size_t stats_json(char* buf, size_t cap, const Snapshot& s, const Record* r, int
     return 0;
   }
   return o.n;
+}
+
+bool ws_rate_ok(const char* query) {
+  char want[24];
+  const int wn = snprintf(want, sizeof want, "rate=%d", music::kRate);
+  for (const char* p = query; p && *p;) {
+    const char* amp = strchr(p, '&');
+    const size_t n = amp ? (size_t)(amp - p) : strlen(p);
+    if (n == (size_t)wn && !strncmp(p, want, n)) return true;
+    p = amp ? amp + 1 : nullptr;
+  }
+  return false;
 }
 
 }  // namespace portal

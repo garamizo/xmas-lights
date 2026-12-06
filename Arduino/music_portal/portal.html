@@ -42,7 +42,7 @@ details{color:#888;max-width:720px;font-size:12px;padding:4px 10px 10px}summary{
 <div id="treebox"><canvas id="c" width="600" height="800"></canvas></div>
 <div class="lab">simulated tree (illustrative; the real tree picks its own bursts)</div>
 <canvas id="strip" width="600" height="30"></canvas>
-<div class="lab">Microphone spectrum (in the browser, before the board): 30 Hz - 16 kHz, log scale</div>
+<div class="lab" id="speclab">Microphone spectrum (in the browser, before the board): 30 Hz - 11 kHz, log scale</div>
 <canvas id="spec" width="600" height="80"></canvas>
 <div class="lab">Board: beat probability of each 10 ms frame (cyan), fired beats (white; red = downbeat), last 5 s</div>
 <canvas id="trace" width="600" height="62"></canvas>
@@ -58,7 +58,7 @@ for 1 s the show fades out in 0.25 s; stopped for over 2 s counts as the end (ca
 time: a second one takes over. Model CC BY-NC-SA 4.0 (non-commercial).</details>
 <script id="stream-logic">
 // Pure stream logic (no DOM): also run by node in tests/test_portal_page.py.
-const RATE = 44100
+const RATE = 22000  // the board's tracker rate (music::kRate); the socket URL names it
 
 // round half to even, clamped to int16: the wire quantisation (x * 32768)
 function quant(x) {
@@ -74,7 +74,7 @@ function quant(x) {
 // timestamp (contextTime and performanceTime, sampled together), not from when the chunk's message is
 // handled: a busy main thread delivers chunks late, but the context did not stop.
 class Sender {
-  constructor(rate = 44100, maxFrame = 2048, shedSamples = 11025) {
+  constructor(rate = RATE, maxFrame = 1024, shedSamples = RATE / 4) {  // maxFrame: the board's limit; 250 ms
     this.rate = rate; this.maxFrame = maxFrame; this.shedSamples = shedSamples
     this.q = []; this.queued = 0; this.pos = 0; this._shed = 0; this.ref = null
   }
@@ -139,16 +139,32 @@ function secureContextHelp(isSecure, hasMedia, hasWorklet, origin) {
   return null
 }
 
-function rateOk(rate) { return rate === 44100 }
+function rateOk(rate) { return rate === RATE }
+function rateRefusal(rate) { return `this browser runs audio at ${rate} Hz; the board needs ${RATE} Hz. Use Chrome.` }
 
-// 4001: another browser took over this board: do not reconnect until the user presses Start.
+// The board refuses (close 4004) a socket whose URL does not name its rate: a page left open across a
+// reflash to another rate would otherwise stream audio the tracker reads at the wrong speed.
+function wsUrl(protocol, host) { return (protocol === 'https:' ? 'wss://' : 'ws://') + host + '/ws?rate=' + RATE }
+
+// 4001: another browser took over this board; 4004: this page and the board disagree on the sample rate.
+// Neither reconnects: 4001 waits for the user's Start, 4004 for a reload.
 function reconnectPolicy(closeCode, attempt) {
-  if (closeCode === 4001) return { retry: false, delayMs: 0 }
+  if (closeCode === 4001 || closeCode === 4004) return { retry: false, delayMs: 0 }
   return { retry: true, delayMs: Math.min(1000 * 2 ** attempt, 30000) }
 }
 
 // Backoff across sessions: an open socket is not success (a board can accept and then close: 4002/4003 loops,
 // or a lost 4001 seen as 1006); the session's first stats message is. live() starts the backoff over.
+function closeMessage(code) {
+  return code === 4004 ? 'the board runs another sample rate than this page: reload the page'
+    : 'another browser took over: press Start microphone to take it back'
+}
+
+// the microphone spectrum's top frequency: 16 kHz, or the context's Nyquist if lower
+function specTop(sampleRate) { return Math.min(16000, sampleRate / 2) }
+// audio sent but not yet processed by the board, in ms
+function backlogMs(samples) { return samples / (RATE / 1000) }
+
 class Reconnect {
   constructor() { this.attempt = 0 }
   live() { this.attempt = 0 }
@@ -275,13 +291,13 @@ function strip(t) {
   sctx.strokeStyle = '#ffc800'; sctx.lineWidth = 1; sctx.beginPath(); sctx.moveTo(x(t), 0); sctx.lineTo(x(t), h); sctx.stroke()
 }
 
-const spctx = $('spec').getContext('2d'), NB = 64, F0 = 30, F1 = 16000
+const spctx = $('spec').getContext('2d'), NB = 64, F0 = 30
 function spectrum() {
   const w = 600, h = 80
   spctx.fillStyle = '#101018'; spctx.fillRect(0, 0, w, h)
   if (!analyser) return
   analyser.getFloatFrequencyData(specBuf)
-  const hz = ac.sampleRate / analyser.fftSize, bw = w / NB
+  const hz = ac.sampleRate / analyser.fftSize, bw = w / NB, F1 = specTop(ac.sampleRate)
   for (let b = 0; b < NB; b++) {
     const lo = F0 * (F1 / F0) ** (b / NB), hi = F0 * (F1 / F0) ** ((b + 1) / NB)
     let m = -140
@@ -291,7 +307,7 @@ function spectrum() {
     spctx.fillRect(b * bw + 1, h - v * (h - 14), bw - 2, v * (h - 14))
   }
   spctx.fillStyle = '#777'; spctx.font = '10px system-ui'
-  for (const f of [50, 100, 200, 500, 1000, 2000, 5000, 10000]) {
+  for (const f of [50, 100, 200, 500, 1000, 2000, 5000, 10000].filter(f => f < F1)) {
     const x = Math.log(f / F0) / Math.log(F1 / F0) * w
     spctx.fillText(f >= 1000 ? f / 1000 + 'k' : f, x + 2, 10)
   }
@@ -362,7 +378,7 @@ function onChunk(x, f) {
 }
 function openSocket() {
   conn(rc.attempt ? 'reconnecting...' : 'connecting...')
-  const s = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws')
+  const s = new WebSocket(wsUrl(location.protocol, location.host))
   ws = s; s.binaryType = 'arraybuffer'
   s.onopen = () => {
     if (ws !== s) return
@@ -386,7 +402,7 @@ function openSocket() {
     ws = null; sender = null
     if (!running) return
     const pol = rc.closed(e.code)
-    if (!pol.retry) { stop(); conn('another browser took over: press Start microphone to take it back'); return }
+    if (!pol.retry) { stop(); conn(closeMessage(e.code)); return }
     let left = Math.ceil(pol.delayMs / 1000)
     const tick = () => {
       conn(`reconnecting in ${left} s`)
@@ -403,11 +419,11 @@ async function start() {
   const my = ++startToken, cancelled = () => my !== startToken
   // the context and the microphone stay local until the start succeeds; a cancelled start releases them
   let ctx, mic
-  try { ctx = new AudioContext({ sampleRate: 44100 }) } catch { ctx = new AudioContext() }
+  try { ctx = new AudioContext({ sampleRate: RATE }) } catch { ctx = new AudioContext() }
   const release = () => { if (mic) mic.getTracks().forEach(t => t.stop()); ctx.close() }
   if (!rateOk(ctx.sampleRate)) {
     const r = ctx.sampleRate; release()
-    $('stats').textContent = `this browser runs audio at ${r} Hz; the board needs 44100 Hz. Use Chrome.`
+    $('stats').textContent = rateRefusal(r)
     return
   }
   running = true; rc = new Reconnect(); shedTotal = 0
@@ -474,7 +490,7 @@ const BOARD = [
   ['stale hops', b => b.stale_hops], ['sends skipped', b => b.sends_skipped], ['ring overflow', b => b.ring_overflow],
   ['RSSI dBm', b => b.rssi], ['lateness max ms', b => b.lateness_max_ms.toFixed(1)], ['uptime s', b => b.uptime_s],
   ['shed (page) samples', () => shedTotal + (sender ? sender.shed : 0)],
-  ['board backlog seen by the browser', () => sender && info.processed ? Math.max(0, (sender.position - info.processed) / 44.1).toFixed(0) + ' ms' : '-'],
+  ['board backlog seen by the browser', () => sender && info.processed ? Math.max(0, backlogMs(sender.position - info.processed)).toFixed(0) + ' ms' : '-'],
 ]
 let boardAt = 0
 function boardPanel(wall) {

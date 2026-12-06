@@ -130,4 +130,9 @@ struct BoardStats {
 // it does not fit (buf then holds ""). No heap.
 size_t stats_json(char* buf, size_t cap, const Snapshot& s, const Record* r, int n, const BoardStats& b);
 
+// The WebSocket URL's query (without '?') names the page's sample rate: true only when one of its
+// '&'-separated parameters is exactly rate=<music::kRate>. A page from before a reflash to another rate (or
+// one that sends none) is refused before its session starts: its audio would be tracked at the wrong speed.
+bool ws_rate_ok(const char* query);
+
 }  // namespace portal

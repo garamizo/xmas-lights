@@ -23,8 +23,9 @@
 #endif
 
 constexpr int kEventQueueDepth = 16;  // PortalEvent queue (draw loop)
-constexpr int kHopQueueDepth = 8;     // hops between the WebSocket handler and the front task (80 ms; the
-                                      // frame queue behind it holds 4 more)
+constexpr int kHopQueueDepth = 16;    // hops between the WebSocket handler and the front task (160 ms of
+                                      // network jitter; 16 x sizeof(portal::Hop) = 16 x 472 B ~ 7.4 kB at
+                                      // 22 kHz; the frame queue behind it holds 4 more)
 constexpr int kTelemetryDepth = 64;   // portal::Record queue drained by the stats sender
 
 // A beat event plus the board-clock arrival of the frame that held the hop which carried it (event age).

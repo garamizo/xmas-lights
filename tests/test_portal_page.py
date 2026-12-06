@@ -33,19 +33,19 @@ def run_js(snippet: str) -> None:
     assert r.returncode == 0, r.stdout + r.stderr
 
 
-def test_frames_never_exceed_2048_and_positions_are_contiguous():
+def test_frames_never_exceed_1024_and_positions_are_contiguous():
     run_js("""
-const s = new Sender(), input = new Float32Array(44100), frames = []
+const s = new Sender(), input = new Float32Array(RATE), frames = []
 for (let i = 0; i < input.length; i++) input[i] = Math.sin(i * 0.01) * 0.9
 for (let i = 0; i < input.length; i += 128) {
-  s.push(input.subarray(i, i + 128), i / 44100, i / 44.1)
+  s.push(input.subarray(i, i + 128), i / RATE, i / (RATE / 1000))
   if ((i / 128) % 7 === 6) drain(s, frames)
 }
 drain(s, frames)
 let pos = 0
 const got = []
 for (const f of frames) {
-  assert(f.data.length >= 1 && f.data.length <= 2048, 'frame length ' + f.data.length)
+  assert(f.data.length >= 1 && f.data.length <= 1024, 'frame length ' + f.data.length)  // the board's limit
   assert.strictEqual(f.first, pos)
   pos += f.data.length
   got.push(...f.data)
@@ -71,31 +71,31 @@ def test_sender_sheds_oldest_above_250ms():
 const s = new Sender(), frames = []
 s.push(new Float32Array(1000).fill(0.1), 0, 0)
 drain(s, frames)                       // 1000 sent, position 1000
-s.push(new Float32Array(1000).fill(0.2), 1000 / 44100, 1000 / 44.1)
+s.push(new Float32Array(1000).fill(0.2), 1000 / RATE, 1000 / (RATE / 1000))
 assert.strictEqual(s.next(30000), null)  // 15000 buffered samples: everything queued is dropped
 assert.strictEqual(s.shed, 1000)
 assert.strictEqual(s.position, 2000)
-s.push(new Float32Array(100).fill(0.3), 2000 / 44100, 2000 / 44.1)
+s.push(new Float32Array(100).fill(0.3), 2000 / RATE, 2000 / (RATE / 1000))
 const f = s.next(0)
 assert.strictEqual(f.first, 2000)
 assert.strictEqual(f.data[0], q16(0.3))
-// partial: 8000 buffered samples leave room for 3025 queued
+// partial: 4000 buffered samples leave room for 1500 queued (5500 = 250 ms)
 const t = new Sender()
 t.push(new Float32Array(5000).fill(0.1), 0, 0)
-const g = t.next(16000)
-assert.strictEqual(t.shed, 5000 - 3025)
-assert.strictEqual(g.first, 5000 - 3025)
-assert.strictEqual(g.data.length, 2048)
+const g = t.next(8000)
+assert.strictEqual(t.shed, 5000 - 1500)
+assert.strictEqual(g.first, 5000 - 1500)
+assert.strictEqual(g.data.length, 1024)  // the frame cap
 """)
 
 
 def test_sender_advances_after_capture_stall():
     run_js("""
 const s = new Sender(), frames = []
-const ms = n => n / 44.1
+const ms = n => n / (RATE / 1000)
 let i = 0
-for (; i < 44100; i += 128) {
-  s.push(new Float32Array(128).fill(0.1), i / 44100, ms(i))
+for (; i < RATE; i += 128) {
+  s.push(new Float32Array(128).fill(0.1), i / RATE, ms(i))
   if ((i / 128) % 10 === 9) drain(s, frames)
 }
 // whatever is still queued is what the stall will shed
@@ -103,16 +103,16 @@ const queued = s.end - s.position
 assert(queued > 0, 'nothing left queued')
 const sentEnd = s.position
 // 1 s of wall clock passes, the context clock does not: the next output timestamp is 1 s further on the wall
-s.push(new Float32Array(128).fill(0.7), i / 44100, ms(i) + 1000)
+s.push(new Float32Array(128).fill(0.7), i / RATE, ms(i) + 1000)
 assert.strictEqual(s.shed, queued)
 const f = s.next(0)
-assert(Math.abs(f.first - (sentEnd + queued + 44100)) <= 1, f.first + ' vs ' + (sentEnd + queued + 44100))
+assert(Math.abs(f.first - (sentEnd + queued + RATE)) <= 1, f.first + ' vs ' + (sentEnd + queued + RATE))
 assert.strictEqual(f.data.length, 128)
 assert.strictEqual(f.data[0], q16(0.7))
 // a further on-time push does not advance again
 i += 128
 const before = s.end
-s.push(new Float32Array(128).fill(0.7), i / 44100, ms(i) + 1000)
+s.push(new Float32Array(128).fill(0.7), i / RATE, ms(i) + 1000)
 assert.strictEqual(s.end, before + 128)
 assert.strictEqual(s.shed, queued)
 """)
@@ -136,12 +136,12 @@ def test_late_but_contiguous_chunks_give_no_jump():
 // late chunks in one burst: every message then reads the same, current, output timestamp.
 const s = new Sender(), frames = []
 let k = 0
-for (; k < 344; k++) {  // 1 s on time
-  const wall = k * Q / 44.1
+for (; k < Math.round(RATE / Q); k++) {  // 1 s on time
+  const wall = k * Q / (RATE / 1000)
   s.push(chunk(0.1), wall / 1000, wall + LAT)
   if (k % 8 === 7) drain(s, frames)
 }
-const late = Math.ceil(300 * 44.1 / Q), handled = (k + late) * Q / 44.1
+const late = Math.ceil(300 * (RATE / 1000) / Q), handled = (k + late) * Q / (RATE / 1000)
 for (let j = 0; j < late; j++, k++) {  // the send timer runs between the messages (no backlog shedding here)
   s.push(chunk(0.2), handled / 1000, handled + LAT)
   if (j % 8 === 7) drain(s, frames)
@@ -159,14 +159,14 @@ def test_later_real_suspension_is_still_detected():
 // the position must jump by 400 ms and the audio queued before the stop is shed.
 const s = new Sender(), frames = []
 let k = 0, off = 0  // off: wall ms the context clock lost
-const ts = (kk, extra = 0) => { const ctx = kk * Q / 44100; return [ctx, ctx * 1000 + off + extra + LAT] }
-for (; k < 344; k++) { s.push(chunk(0.1), ...ts(k)); if (k % 8 === 7) drain(s, frames) }
-const late = Math.ceil(300 * 44.1 / Q)
+const ts = (kk, extra = 0) => { const ctx = kk * Q / RATE; return [ctx, ctx * 1000 + off + extra + LAT] }
+for (; k < Math.round(RATE / Q); k++) { s.push(chunk(0.1), ...ts(k)); if (k % 8 === 7) drain(s, frames) }
+const late = Math.ceil(300 * (RATE / 1000) / Q)
 for (let j = 0; j < late; j++, k++) {  // handled late, each with a fresh timestamp
   s.push(chunk(0.2), ...ts(k + late - j))
   if (j % 8 === 7) drain(s, frames)
 }
-for (let j = 0; j < 172; j++, k++) { s.push(chunk(0.3), ...ts(k)); if (j % 8 === 7) drain(s, frames) }
+for (let j = 0; j < Math.round(RATE / Q / 2); j++, k++) { s.push(chunk(0.3), ...ts(k)); if (j % 8 === 7) drain(s, frames) }
 assert.strictEqual(s.shed, 0)
 s.push(chunk(0.3), ...ts(k)); k++  // queued, not sent: lost in the stop below
 const sentEnd = contiguous(frames, 0), queued = s.end - s.position
@@ -175,7 +175,7 @@ off += 400  // the context stops for 400 ms
 s.push(chunk(0.9), ...ts(k)); k++
 assert.strictEqual(s.shed, queued)
 const f = s.next(0)
-assert(Math.abs(f.first - (sentEnd + queued + 17640)) <= 1, f.first + ' vs ' + (sentEnd + queued + 17640))
+assert(Math.abs(f.first - (sentEnd + queued + 0.4 * RATE)) <= 1, f.first + ' vs ' + (sentEnd + queued + 0.4 * RATE))
 assert.strictEqual(f.data[0], q16(0.9))
 """)
 
@@ -187,13 +187,13 @@ def test_stall_reference_follows_the_smallest_offset():
 const s = new Sender(), frames = []
 s.push(chunk(0.1), 0, 100 + LAT)
 let k = 1
-for (; k < 344; k++) { s.push(chunk(0.1), k * Q / 44100, k * Q / 44.1 + LAT); if (k % 8 === 7) drain(s, frames) }
+for (; k < Math.round(RATE / Q); k++) { s.push(chunk(0.1), k * Q / RATE, k * Q / (RATE / 1000) + LAT); if (k % 8 === 7) drain(s, frames) }
 drain(s, frames)
 assert.strictEqual(s.shed, 0)
 const end = s.end
-s.push(chunk(0.5), k * Q / 44100, k * Q / 44.1 + 300 + LAT)
+s.push(chunk(0.5), k * Q / RATE, k * Q / (RATE / 1000) + 300 + LAT)
 const f = s.next(0)
-assert(Math.abs(f.first - (end + 13230)) <= 1, f.first + ' vs ' + (end + 13230))
+assert(Math.abs(f.first - (end + 0.3 * RATE)) <= 1, f.first + ' vs ' + (end + 0.3 * RATE))
 // no timestamp (null wall time): no stall check, the audio is queued as is
 const t = new Sender()
 t.push(chunk(0.1), 0, null); t.push(chunk(0.1), 5, null)
@@ -236,10 +236,47 @@ assert(typeof secureContextHelp(true, true, false, 'x') === 'string')
 """)
 
 
-def test_rate_ok_only_44100():
+def test_rate_ok_only_22000():
     run_js("""
-assert.strictEqual(rateOk(44100), true)
-for (const r of [48000, 16000, 22050, 44101, undefined]) assert.strictEqual(rateOk(r), false)
+assert.strictEqual(RATE, 22000)
+assert.strictEqual(rateOk(22000), true)
+for (const r of [44100, 48000, 16000, 22050, 22001, undefined]) assert.strictEqual(rateOk(r), false)
+assert(rateRefusal(44100).includes('22000 Hz') && rateRefusal(44100).includes('44100 Hz'), rateRefusal(44100))
+""")
+
+
+def test_sender_defaults_follow_the_rate():
+    run_js("""
+const s = new Sender()
+assert.strictEqual(s.rate, 22000)
+assert.strictEqual(s.maxFrame, 1024)      // the board's kMaxFrameSamples
+assert.strictEqual(s.shedSamples, 5500)   // 250 ms
+""")
+
+
+def test_socket_url_carries_the_rate():
+    run_js("""
+assert.strictEqual(wsUrl('http:', '192.168.1.8'), 'ws://192.168.1.8/ws?rate=22000')
+assert.strictEqual(wsUrl('https:', 'tree.local:8443'), 'wss://tree.local:8443/ws?rate=22000')
+""")
+
+
+def test_wrong_rate_close_says_reload_and_does_not_retry():
+    run_js("""
+assert.strictEqual(reconnectPolicy(4004, 0).retry, false)
+assert(closeMessage(4004).includes('reload the page'), closeMessage(4004))
+assert(closeMessage(4001).includes('another browser took over'), closeMessage(4001))
+const r = new Reconnect()
+assert.strictEqual(r.closed(4004).retry, false)
+""")
+
+
+def test_spectrum_top_and_backlog_follow_the_rate():
+    run_js("""
+assert.strictEqual(specTop(22000), 11000)
+assert.strictEqual(specTop(44100), 16000)
+assert.strictEqual(backlogMs(5500), 250)
+assert.strictEqual(backlogMs(220), 10)
 """)
 
 

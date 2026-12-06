@@ -41,13 +41,14 @@ constexpr size_t kDiscardMax = 65536;   // a rejected frame's payload up to this
                                         // before the close, so the socket closes with FIN, not RST
 constexpr uint64_t kSendPeriodUs = 100000;
 
-enum class End { kTakenOver, kBadFrame, kStale, kClosedByBrowser, kSendFailed, kRecvFailed };
+enum class End { kTakenOver, kBadFrame, kStale, kWrongRate, kClosedByBrowser, kSendFailed, kRecvFailed };
 
 const char* end_text(End e) {
   switch (e) {
     case End::kTakenOver: return "taken over";
     case End::kBadFrame: return "bad frame";
     case End::kStale: return "stale";
+    case End::kWrongRate: return "wrong sample rate: reload the page";
     case End::kClosedByBrowser: return "closed by browser";
     case End::kSendFailed: return "send failed";
     case End::kRecvFailed: return "receive failed";
@@ -60,6 +61,7 @@ uint16_t end_code(End e) {
     case End::kTakenOver: return 4001;
     case End::kBadFrame: return 4002;
     case End::kStale: return 4003;
+    case End::kWrongRate: return 4004;
     default: return 0;  // no close frame
   }
 }
@@ -88,8 +90,9 @@ portal::BoardStats s_board = {};
 void send_close(httpd_handle_t hd, int fd, End why) {
   const char* text = end_text(why);
   const uint16_t code = end_code(why);
-  uint8_t p[2 + 24];
-  const size_t n = strlen(text);
+  uint8_t p[2 + 48];
+  size_t n = strlen(text);
+  if (n > sizeof p - 2) n = sizeof p - 2;
   p[0] = (uint8_t)(code >> 8);
   p[1] = (uint8_t)(code & 0xff);
   memcpy(p + 2, text, n);
@@ -157,6 +160,16 @@ esp_err_t on_ws(httpd_req_t* req) {
     if (httpd_ws_get_fd_info(hd, fd) != HTTPD_WS_CLIENT_WEBSOCKET) {
       httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "WebSocket only");
       return ESP_FAIL;  // close the socket
+    }
+    // A page of another sample rate (one left open across a reflash sends none) is closed with 4004 before it
+    // can start a session: the live phone, if any, keeps the board. The handshake is already answered, so the
+    // refusal is a WebSocket close (a browser cannot read a failed handshake's status anyway).
+    char query[48];
+    if (httpd_req_get_url_query_str(req, query, sizeof query) != ESP_OK) query[0] = 0;
+    if (!portal::ws_rate_ok(query)) {
+      send_close(hd, fd, End::kWrongRate);
+      Serial.printf("music_portal: refused a page without rate=%d (query \"%s\")\n", music::kRate, query);
+      return ESP_FAIL;  // httpd closes this socket; s_live_fd and the generation are untouched
     }
     start_session(hd, fd);
     return ESP_OK;

@@ -17,11 +17,11 @@
 
 namespace portal {
 
-constexpr int kHop = music::kHop, kRate = music::kRate, kMaxFrameSamples = 2048;
+constexpr int kHop = music::kHop, kRate = music::kRate, kMaxFrameSamples = 1024;  // the page sends ~440 (20 ms)
 constexpr size_t kFrameHeaderBytes = 4;
 constexpr int64_t kStaleUs = 1000000, kStaleCloseUs = 2000000, kDriftWindowUs = 2000000, kDriftStepUs = 2000;
 
-// A frame is a uint32 LE first sample plus 1..2048 int16 samples: 6..4100 bytes, even payload.
+// A frame is a uint32 LE first sample plus 1..1024 int16 samples: 6..2052 bytes, even payload.
 inline bool frame_len_ok(size_t bytes) {
   return bytes >= kFrameHeaderBytes + 2 && bytes <= kFrameHeaderBytes + 2 * (size_t)kMaxFrameSamples &&
          ((bytes - kFrameHeaderBytes) & 1) == 0;

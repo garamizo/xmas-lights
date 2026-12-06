@@ -3,6 +3,7 @@
 // Files are raw little-endian float32, no header. Times are int64 microseconds split as t = hi * 2^24 + lo.
 // Modes:
 //   framelen  in: byte counts           out: 1 / 0 per count (frame_len_ok)
+//   rateq     in: text, one WebSocket query per line   out: 1 / 0 per line (ws_rate_ok)
 //   frames    in: records of 5 floats (first, n, arrival_hi, arrival_lo, accept); the samples are
 //             int16(position & 0x7fff); accept = 0 makes the sink refuse every hop completed in that frame.
 //             out: per accepted hop a row of 9 floats (1, end_pos, lost, t_hi, t_lo, arr_hi, arr_lo, x[0],
@@ -75,7 +76,7 @@ int main(int argc, char** argv) {
     return 2;
   }
   const char* mode = argv[1];
-  long seed = 1, max_len = 2048, cap = 4096, lag = -1;
+  long seed = 1, max_len = portal::kMaxFrameSamples, cap = 4096, lag = -1;
   for (int i = 4; i < argc; i++) {
     const char* eq = strchr(argv[i], '=');
     const size_t n = eq ? (size_t)(eq - argv[i]) : 0;
@@ -87,6 +88,19 @@ int main(int argc, char** argv) {
     else { fprintf(stderr, "unknown option %s\n", argv[i]); return 2; }
   }
   if (max_len < 1 || max_len > portal::kMaxFrameSamples) { fprintf(stderr, "max out of range\n"); return 2; }
+  if (!strcmp(mode, "rateq")) {  // text lines in, not floats
+    FILE* f = fopen(argv[2], "r");
+    if (!f) return 1;
+    std::vector<float> res;
+    char line[256];
+    while (fgets(line, sizeof line, f)) {
+      line[strcspn(line, "\n")] = 0;
+      res.push_back(portal::ws_rate_ok(line) ? 1.f : 0.f);
+    }
+    fclose(f);
+    write_f32(argv[3], res);
+    return 0;
+  }
   std::vector<float> in = read_f32(argv[2]);
   std::vector<float> out;
 

@@ -74,7 +74,7 @@ def _frames_raw(exe, script):
 _frames = _frames_raw
 
 
-def contiguous_frames(seed, seconds, max_len=2048):
+def contiguous_frames(seed, seconds, max_len=1024):
     """Contiguous frames of random length 1..max_len covering `seconds`, each arriving at its end's real time."""
     rng = np.random.default_rng(seed)
     total, at, script = int(seconds * music.SR), 0, []
@@ -100,7 +100,23 @@ def stalled_frames(stall_ms):
 
 @needs_cxx
 def test_frame_len_ok(portal_host):
-    assert _framelen(portal_host, [0, 4, 5, 6, 7, 8, 4100, 4101, 4102, 8196]) == [0, 0, 0, 1, 0, 1, 1, 0, 0, 0]
+    # header 4 bytes + 1..1024 int16 samples: 1024 samples (2052 bytes) accepted, 1025 (2054) refused
+    assert _framelen(portal_host, [0, 4, 5, 6, 7, 8, 2052, 2053, 2054, 4100]) == [0, 0, 0, 1, 0, 1, 1, 0, 0, 0]
+
+
+def _rateq(exe, queries, tmp_path):
+    fi, fo = tmp_path / "q.txt", tmp_path / "o.f32"
+    fi.write_text("".join(q + "\n" for q in queries))
+    subprocess.run([str(exe), "rateq", str(fi), str(fo)], check=True)
+    return [int(v) for v in np.frombuffer(fo.read_bytes(), "<f4")]
+
+
+@needs_cxx
+def test_ws_rate_query(portal_host, tmp_path):
+    # the page connects to /ws?rate=22000; a page from before a reflash (another rate, or none) is refused
+    ok = ["rate=22000", "x=1&rate=22000", "rate=22000&x=1"]
+    bad = ["", "rate=44100", "rate=220000", "rate=22000x", "rate=2200", "xrate=22000", "rate=", "rate"]
+    assert _rateq(portal_host, ok + bad, tmp_path) == [1] * len(ok) + [0] * len(bad)
 
 
 @needs_cxx
@@ -252,7 +268,7 @@ def test_frames_give_the_same_beats_as_hops(host, portal_host, fix):
     ref = music.run_host(host, "track", q, cols=3)
     assert len(ref) > 10
     for seed in (1, 2, 3):
-        got = music.run_host(portal_host, "track", x, cols=3, seed=seed, max=2048)
+        got = music.run_host(portal_host, "track", x, cols=3, seed=seed, max=1024)
         assert np.array_equal(got, ref)
 
 
@@ -277,7 +293,7 @@ def _quantised(fix):
 def test_consume_matches_track(host, portal_host, fix):
     x = music.synth_clip(int(fix["seed"]))
     x = x[: len(x) // H * H]
-    ref = music.run_host(portal_host, "track", x, cols=3, seed=1, max=2048)
+    ref = music.run_host(portal_host, "track", x, cols=3, seed=1, max=1024)
     q = _quantised(fix)
     nh = len(q) // H
     out = _consume(portal_host, q, [("live", 1)] + [("hop", 1, 0)] * nh)

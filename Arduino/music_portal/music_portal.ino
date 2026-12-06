@@ -119,8 +119,9 @@ static void tracker_bench() {
     for (int i = 0; i < music::kHop; i++) {
       rng = rng * 1664525u + 1013904223u;
       const float n = ((int32_t)rng >> 8) * (1.0f / 8388608.0f);
-      const int s = (h * music::kHop + i) % 22050;  // 0.5 s beat period
-      x[i] = n * (s < 2205 ? 0.6f * (1.0f - s / 2205.0f) + 0.02f : 0.02f);
+      constexpr int kPeriod = music::kRate / 2, kEnv = music::kRate / 20;  // 0.5 s beat period, 50 ms kick
+      const int s = (h * music::kHop + i) % kPeriod;
+      x[i] = n * (s < kEnv ? 0.6f * (1.0f - (float)s / kEnv) + 0.02f : 0.02f);
     }
     const int64_t t0 = esp_timer_get_time();
     if (trk->push_hop(x, t0, &ev)) beats++;

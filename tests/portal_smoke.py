@@ -5,7 +5,7 @@
     python tests/portal_smoke.py --self-test            # the WebSocket codec against RFC 6455's examples
 
 Each check prints `ok <name>` or `FAIL <name>: <why>`; the exit status is 1 if any check failed.
-Checks: page, data, plain_get_ws, stream, text_frame, fragment, oversize, backwards, takeover, reconnect.
+Checks: page, data, plain_get_ws, stream, text_frame, fragment, oversize, backwards, wrong_rate, takeover, reconnect.
 """
 import base64
 import gzip
@@ -24,8 +24,9 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
-RATE = 44100
-FRAME = 882  # 20 ms of samples per binary frame
+RATE = 22000  # the board's tracker rate (music::kRate)
+FRAME = 440  # 20 ms of samples per binary frame
+WS_PATH = f"/ws?rate={RATE}"
 OP_CONT, OP_TEXT, OP_BIN, OP_CLOSE, OP_PING, OP_PONG = 0x0, 0x1, 0x2, 0x8, 0x9, 0xA
 
 
@@ -103,12 +104,12 @@ def click_track(seconds: float, bpm: float = 128.0) -> list[int]:
 class WS:
     """A minimal WebSocket client; a reader thread collects the JSON stats and the close frame."""
 
-    def __init__(self, url: str, timeout: float = 5.0):
+    def __init__(self, url: str, timeout: float = 5.0, path: str = WS_PATH):
         u = urlparse(url)
         self.sock = socket.create_connection((u.hostname, u.port or 80), timeout=timeout)
         key = base64.b64encode(os.urandom(16)).decode()
         host = u.hostname + (f":{u.port}" if u.port else "")
-        self.sock.sendall((f"GET /ws HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+        self.sock.sendall((f"GET {path} HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
                            f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n").encode())
         head = b""
         while b"\r\n\r\n" not in head:
@@ -288,8 +289,8 @@ def check_fragment(url, track):
 
 def check_oversize(url, track):
     ws = WS(url)
-    ws.send(OP_BIN, audio_frame(0, track[:4096]))  # 8196 bytes: float32 by mistake
-    assert len(audio_frame(0, track[:4096])) == 8196
+    ws.send(OP_BIN, audio_frame(0, track[:1025]))  # one sample over the 1024-sample limit
+    assert len(audio_frame(0, track[:1025])) == 2054
     expect_close(ws, 4002, "bad frame")
 
 
@@ -298,6 +299,29 @@ def check_backwards(url, track):
     ws.send(OP_BIN, audio_frame(FRAME, track[:FRAME]))
     ws.send(OP_BIN, audio_frame(0, track[:FRAME]))
     expect_close(ws, 4002, "bad frame")
+
+
+def check_wrong_rate(url, track):
+    """While a session streams, a socket that names no rate (a page from before a reflash) or another rate is
+    closed with 4004 and does not take over: the first session keeps its generation and its stats."""
+    a = WS(url)
+    end_a = a.stream(track, seconds=1.0)
+    gen_a = max((s["gen"] for _, s in a.snapshot()), default=None)
+    t = threading.Thread(target=a.stream, args=(track,), kwargs={"first": end_a, "seconds": 3.0}, daemon=True)
+    t.start()
+    time.sleep(0.3)
+    for path in ("/ws", "/ws?rate=44100"):
+        b = WS(url, path=path)
+        info = b.wait_close(3.0)
+        b.sock.close()
+        assert info == (4004, "wrong sample rate: reload the page"), f"{path}: got {info}"
+    n_before = len(a.snapshot())
+    t.join(4.0)
+    stats, closed = a.snapshot(), a.close_info
+    a.close()
+    assert closed is None, f"first client was closed: {closed}"
+    assert len(stats) > n_before, "first client stopped receiving stats"
+    assert {s["gen"] for _, s in stats} == {gen_a}, "the refused sockets changed the generation"
 
 
 def check_takeover(url, track):
@@ -343,7 +367,8 @@ def run(url) -> int:
               ("plain_get_ws", lambda: check_plain_get_ws(url, track)),
               ("stream", lambda: check_stream(url, track)), ("text_frame", lambda: check_text_frame(url, track)),
               ("fragment", lambda: check_fragment(url, track)), ("oversize", lambda: check_oversize(url, track)),
-              ("backwards", lambda: check_backwards(url, track)), ("takeover", lambda: check_takeover(url, track)),
+              ("backwards", lambda: check_backwards(url, track)),
+              ("wrong_rate", lambda: check_wrong_rate(url, track)), ("takeover", lambda: check_takeover(url, track)),
               ("reconnect", lambda: check_reconnect(url, track))]
     failed = 0
     for name, fn in checks:
@@ -390,7 +415,8 @@ def self_test() -> int:
         ("close empty", parse_close(b"") == (None, "")),
         ("audio frame", audio_frame(441, [1, -1, 32767]) == bytes([0xB9, 0x01, 0, 0, 1, 0, 0xFF, 0xFF, 0xFF, 0x7F])),
         ("quantise", [quantise(v) for v in (0.5 / 32768, 1.5 / 32768, -1.5, 1.0)] == [0, 2, -32768, 32767]),
-        ("oversize frame", len(audio_frame(0, [0] * 4096)) == 8196),
+        ("oversize frame", len(audio_frame(0, [0] * 1025)) == 2054),
+        ("ws path", WS_PATH == "/ws?rate=22000" and FRAME * 50 == RATE),
     ]
     bad = [name for name, ok in cases if not ok]
     for name in bad:
