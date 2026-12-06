@@ -8,6 +8,27 @@
 
 #include "model_data.h"  // static const tables: include from this one .cpp only
 
+#ifdef TRACKER_PROFILE  // board-only timing (-DTRACKER_PROFILE): microseconds spent per push_hop stage
+extern "C" int64_t esp_timer_get_time(void);
+namespace music {
+int64_t g_prof_us[5];  // pre (DC, level, AGC), front end, LSTM, DBN, vote + confidence
+}
+#define PROF_MARK(i)                          \
+  do {                                        \
+    const int64_t t_ = esp_timer_get_time();  \
+    g_prof_us[i] += t_ - prof_t;              \
+    prof_t = t_;                              \
+  } while (0)
+#define PROF_START int64_t prof_t = esp_timer_get_time()
+#else
+#define PROF_MARK(i) \
+  do {               \
+  } while (0)
+#define PROF_START \
+  do {             \
+  } while (0)
+#endif
+
 namespace music {
 
 static_assert(kHop == model::kHop && kFrame == model::kFrame && kBins == model::kNumBins &&
@@ -72,6 +93,40 @@ namespace {
 
 inline float sigmoidf(float x) { return 1.0f / (1.0f + expf(-x)); }
 
+// pre[g][j] += ws[g] * sum_i v[i] * m[g][i][j] for the 4 gates; m: [4][n][kUnits] int8.
+void add_dot(const float* v, int n, const int8_t* m, const float* ws, float (*pre)[kUnits]) {
+  static int idx[kFeatures];  // static, not on the audio task's stack (one tracker steps at a time)
+  static float val[kFeatures];
+  int nz = 0;
+  for (int i = 0; i < n; i++)
+    if (v[i] != 0.0f) {
+      idx[nz] = i * kUnits;
+      val[nz++] = v[i];
+    }
+  for (int g = 0; g < 4; g++) {
+    const int8_t* mg = m + (size_t)g * n * kUnits;
+    for (int j0 = 0; j0 < kUnits; j0 += 5) {
+      float a0 = 0, a1 = 0, a2 = 0, a3 = 0, a4 = 0;
+      const int8_t* base = mg + j0;
+      for (int t = 0; t < nz; t++) {
+        const int8_t* q = base + idx[t];
+        const float xv = val[t];
+        a0 += xv * (float)q[0];
+        a1 += xv * (float)q[1];
+        a2 += xv * (float)q[2];
+        a3 += xv * (float)q[3];
+        a4 += xv * (float)q[4];
+      }
+      float* o = pre[g] + j0;
+      o[0] += a0 * ws[g];
+      o[1] += a1 * ws[g];
+      o[2] += a2 * ws[g];
+      o[3] += a3 * ws[g];
+      o[4] += a4 * ws[g];
+    }
+  }
+}
+
 // One madmom LSTMLayer.activate step. w: [4][n_in][25], r: [4][25][25], p: [3][25] (input, forget,
 // output peepholes); gates g = (input, forget, cell, output).
 void lstm_step(const float* x, int n_in, const int8_t* w, const float* ws, const int8_t* r,
@@ -79,14 +134,13 @@ void lstm_step(const float* x, int n_in, const int8_t* w, const float* ws, const
                float* c) {
   float pre[4][kUnits];
   for (int g = 0; g < 4; g++) memcpy(pre[g], b[g], sizeof pre[g]);
-  for (int g = 0; g < 4; g++) {
-    const int8_t* wg = w + (size_t)g * n_in * kUnits;
-    for (int i = 0; i < n_in; i++)
-      for (int j = 0; j < kUnits; j++) pre[g][j] += x[i] * ((float)wg[i * kUnits + j] * ws[g]);
-    const int8_t* rg = r + (size_t)g * kUnits * kUnits;
-    for (int k = 0; k < kUnits; k++)
-      for (int j = 0; j < kUnits; j++) pre[g][j] += h[k] * ((float)rg[k * kUnits + j] * rs[g]);
-  }
+  // Hot loop (~29k multiply-adds per frame). The non-zero inputs are gathered once (many positive-difference
+  // features are 0), then each gate's 25 sums are built 5 at a time in local accumulators that stay in
+  // registers (writing pre[][] directly forces a reload per step: an int8_t* may alias the floats). The
+  // per-gate scale is applied once to each sum. This only reorders float operations.
+  static_assert(kUnits % 5 == 0, "accumulator blocks of 5");
+  add_dot(x, n_in, w, ws, pre);
+  add_dot(h, kUnits, r, rs, pre);
   float c_new[kUnits];
   for (int j = 0; j < kUnits; j++) {
     const float ig = sigmoidf(pre[0][j] + c[j] * ((float)p[j] * ps[0]));
@@ -176,23 +230,37 @@ bool BeatDBN::step(float act) {
     acc *= first < beat_end ? obs_beat : obs_other;
     tmp_[first] = acc;
     sum += acc;
-    for (int s = first + 1; s < end; s++) {
-      const float v = fwd_[s - 1] * (s < beat_end ? obs_beat : obs_other);
+    // The rest of the block shifts by one state: beat states [first+1, beat_end), then the others. Two
+    // straight runs instead of a per-state test; the same products, summed in the same order.
+    const int split = beat_end > first + 1 ? beat_end : first + 1;
+    for (int s = first + 1; s < split; s++) {
+      const float v = fwd_[s - 1] * obs_beat;
+      tmp_[s] = v;
+      sum += v;
+    }
+    for (int s = split; s < end; s++) {
+      const float v = fwd_[s - 1] * obs_other;
       tmp_[s] = v;
       sum += v;
     }
   }
+  int best = 0;
   if (isfinite(sum) && sum > 1e-30f) {
+    // Normalise and find the most likely state in one pass (the same values and comparison as two passes).
     const float inv = 1.0f / sum;
-    for (int s = 0; s < kDbnStates; s++) fwd_[s] = tmp_[s] * inv;
+    float best_v = fwd_[0] = tmp_[0] * inv;
+    for (int s = 1; s < kDbnStates; s++) {
+      const float v = fwd_[s] = tmp_[s] * inv;
+      if (v > best_v) {
+        best_v = v;
+        best = s;
+      }
+    }
     uniform_ = false;
   } else {  // saturated activations underflow float32; recover instead of freezing on NaN/0
     for (int s = 0; s < kDbnStates; s++) fwd_[s] = 1.0f / kDbnStates;
     uniform_ = true;
   }
-  int best = 0;
-  for (int s = 1; s < kDbnStates; s++)
-    if (fwd_[s] > fwd_[best]) best = s;
   // 60 / max_bpm s in frames, rounded up: frame / 100 >= last / 100 + 60 / 215 <=> frame - last >= 27.9
   const uint32_t min_gap = (uint32_t)ceilf(6000.0f / model::dbn_max_bpm);
   const uint32_t f = frame_++;
@@ -469,6 +537,7 @@ void BeatConfidence::score_beat(uint32_t c, uint32_t f, uint32_t f0) {
 }
 
 bool BeatTracker::push_hop(const float* x441, int64_t t_end_us, BeatEvent* out) {
+  PROF_START;
   float hp[kHop], buf[kHop];
   double ss = 0;
   for (int i = 0; i < kHop; i++) {
@@ -504,10 +573,14 @@ bool BeatTracker::push_hop(const float* x441, int64_t t_end_us, BeatEvent* out) 
   }
   const float g = powf(10.0f, gain_db() / 20.0f);
   for (int i = 0; i < kHop; i++) buf[i] = hp[i] * g;
+  PROF_MARK(0);
   fe_.push_hop(buf);
+  PROF_MARK(1);
   act_ = net_.step(fe_.features());
+  PROF_MARK(2);
   const uint32_t f = dbn_.frame();
   const bool beat = dbn_.step(act_);
+  PROF_MARK(3);
   bool emit = false;
   if (beat) {
     const bool down = vote_.on_beat(f);
@@ -526,6 +599,7 @@ bool BeatTracker::push_hop(const float* x441, int64_t t_end_us, BeatEvent* out) 
   }
   vote_.on_frame(fe_.features(), fe_.mag());
   conf_.update(f, act_, beat);
+  PROF_MARK(4);
   return emit;
 }
 

@@ -1,8 +1,13 @@
-// fft.h -- portable 2048-point real FFT magnitude (host and ESP32). No Arduino/IDF includes.
-// Iterative radix-2 on 1024 complex points plus a real-split post-pass; twiddles are built once.
+// fft.h -- 2048-point real FFT magnitude. Portable radix-2 on 1024 complex points plus a real-split
+// post-pass (host and reference); on the ESP32 (ESP_PLATFORM) the complex FFT runs in Espressif's
+// assembly-optimised ESP-DSP routine instead (several times faster), with the same real split.
 #pragma once
 #include <math.h>
 #include <stdint.h>
+
+#if defined(ESP_PLATFORM)
+#include <dsps_fft2r.h>  // ESP-DSP, prebuilt in the Arduino-ESP32 3.x libraries
+#endif
 
 namespace fft {
 
@@ -37,7 +42,7 @@ inline const Tables& tables() {
 }
 
 // x: 2048 real samples; mag: bins 0..1023 (no Nyquist). x is not modified.
-inline void rfft_mag(const float* x, float* mag) {
+inline void rfft_mag_portable(const float* x, float* mag) {
   const Tables& T = tables();
   static float re[kM], im[kM];  // not reentrant (one audio task); keeps the stack small
   for (int i = 0; i < kM; i++) {
@@ -72,6 +77,41 @@ inline void rfft_mag(const float* x, float* mag) {
     mag[k] = sqrtf(xr * xr + xi * xi);
   }
 }
+
+#if defined(ESP_PLATFORM)
+// Board path: the 1024-point complex FFT of z[i] = x[2i] + i x[2i+1] by ESP-DSP (natural order in,
+// bit-reversed out, then reordered), then the same real split as above.
+inline void rfft_mag(const float* x, float* mag) {
+  static float w[kM];         // ESP-DSP twiddle table (static: no heap)
+  static float z[2 * kM];     // interleaved re, im
+  static float cos_n[kM], sin_n[kM];
+  static bool ready = false;
+  if (!ready) {
+    dsps_fft2r_init_fc32(w, kM);
+    const double pi = 3.14159265358979323846;
+    for (int k = 0; k < kM; k++) {
+      cos_n[k] = (float)cos(2 * pi * k / kN);
+      sin_n[k] = (float)-sin(2 * pi * k / kN);
+    }
+    ready = true;
+  }
+  for (int i = 0; i < kN; i++) z[i] = x[i];
+  dsps_fft2r_fc32(z, kM);
+  dsps_bit_rev_fc32(z, kM);
+  for (int k = 0; k < kM; k++) {
+    const int m = (kM - k) & (kM - 1);
+    const float rk = z[2 * k], ik = z[2 * k + 1], rm = z[2 * m], im = z[2 * m + 1];
+    const float er = 0.5f * (rk + rm), ei = 0.5f * (ik - im);
+    const float dr = 0.5f * (rk - rm), di = 0.5f * (ik + im);
+    const float orr = di, oi = -dr;
+    const float xr = er + cos_n[k] * orr - sin_n[k] * oi;
+    const float xi = ei + cos_n[k] * oi + sin_n[k] * orr;
+    mag[k] = sqrtf(xr * xr + xi * xi);
+  }
+}
+#else
+inline void rfft_mag(const float* x, float* mag) { rfft_mag_portable(x, mag); }
+#endif
 
 }  // namespace fft
 
