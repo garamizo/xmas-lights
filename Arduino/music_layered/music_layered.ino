@@ -6,7 +6,10 @@
 // ../common/alexa.h, state-only: this loop alone sets the brightness) runs on a plain WebSocket
 // (SINRICPRO_NOSSL, platformio.ini): a TLS handshake needs more heap than this firmware has.
 //
-// Skeleton: the playlist always runs; beat events are drained and discarded (see MUSIC FRAME in loop()).
+// The playlist always runs. On top, each beat the tracker is confident about (gate open, not calm, not stopped,
+// strength >= MIN_BURST_STRENGTH) draws an explosion (the wave show's burst), faded by ShowMix's 1 - m. While
+// music plays (song.h), the pattern holds for the whole song and the playlist moves on at each song change
+// (a gap, a tempo jump or the 4-minute cap); with no music the 30 s rotation runs.
 //
 // The page needs a secure context for the microphone. Over plain http, Chrome needs the flag
 // chrome://flags/#unsafely-treat-insecure-origin-as-secure with the board's address (location.origin) added,
@@ -27,6 +30,8 @@
 #include "geometry.h"
 #include "show.h"
 #include "patterns.h"
+#include "layered_music.h"
+#include "song.h"
 #ifndef NO_ALEXA
 #include "../common/alexa.h"
 #endif
@@ -54,9 +59,17 @@
 #ifndef FRONT_DEG
 #define FRONT_DEG 0
 #endif
+#ifndef BURST_GAIN
+#define BURST_GAIN 1.0f  // explosions' brightness scale (1: the wave show's bursts as they are)
+#endif
+#ifndef MIN_BURST_STRENGTH
+#define MIN_BURST_STRENGTH 0.0f  // beats weaker than this draw no explosion (0: off; the quiet-room lever)
+#endif
 // Diagnostic flags: -DNO_ALEXA (no Sinric Pro: tells a heap or supply problem from an Alexa one),
 // -DFAKE_SINRIC_FAIL (the Sinric start is skipped and reported as failed), -DPOWER_LIMIT_MA=N (FastLED's 5 V
-// power cap; its model is for WS2812, so a board-test lever, not a guarantee).
+// power cap; its model is for WS2812, so a board-test lever, not a guarantee), -DDRAW_PROFILE (timing at
+// boot, see draw_profile()), -DFORCE_PAIR=i,j (the playlist alternates patterns i and j of PATTERNS, a crossfade
+// every 30 s, music or not: the on-tree fps check of the slowest pair).
 
 constexpr int64_t kRampUs = 3000000;  // then BOOT_BRIGHTNESS -> LED_BRIGHTNESS over 3 s
 static int64_t ramp_start_us = -1;    // -1: the server is not up yet
@@ -87,7 +100,24 @@ constexpr int64_t kServerRetryUs = 5000000;
 
 // Draw loop state (loop task, core 1).
 CRGB leds[NUM_LEDS];
+#ifdef FORCE_PAIR
+static constexpr int kForcePair[] = {FORCE_PAIR};
+static_assert(sizeof kForcePair / sizeof kForcePair[0] == 2, "-DFORCE_PAIR=i,j: two pattern indices");
+static_assert(kForcePair[0] >= 0 && kForcePair[0] < NUM_PATTERNS && kForcePair[1] >= 0 &&
+                  kForcePair[1] < NUM_PATTERNS && kForcePair[0] != kForcePair[1],
+              "-DFORCE_PAIR=i,j: two different indices into PATTERNS");
+static Pattern* const kForced[] = {PATTERNS[kForcePair[0]], PATTERNS[kForcePair[1]]};
+static Show show(kForced, 2);  // two patterns: every rotation step goes to the other one
+#else
 static Show show(PATTERNS, NUM_PATTERNS);
+#endif
+static music::WaveShow bursts_show;  // not `wave`: patterns.h has a function of that name
+static music::ShowMix mix;
+static int64_t last_beat_us = music::kNever;
+static song::SongDetector detector;
+static LiveState live_state;
+static bool audio_live = false;
+static int64_t song_start_us = 0;  // music start or the last change (board time): the song line's "after"
 static QueueHandle_t events = nullptr, status = nullptr;
 static music::ShowStatus st;
 static bool boot_ok = false;     // every boot allocation succeeded: WiFi and the server may start
@@ -100,6 +130,12 @@ static constexpr int kMaxSamples = 256;
 static float frame_ms[kMaxSamples], age_ms[kMaxSamples];
 static int n_frames = 0, n_ages = 0;
 static int64_t prev_shown_us = 0, stats_us = 0;
+// Explosions (accepted beats) since boot, this second, and this second's strongest one.
+static uint32_t bursts_total = 0;
+static int bursts_sec = 0;
+static float burst_str_max = 0;
+
+static float bpm(float period_s) { return period_s > 0 ? 60.f / period_s : 0.f; }
 
 static float percentile(float* v, int n, float p) {  // nearest rank; sorts v
   if (n == 0) return 0;
@@ -176,17 +212,112 @@ static void stats_tick(int64_t now) {
   Serial.printf("audio: gen %u pos %u, hop %.2f/%.2f ms (mean/max; front %.2f core 0, back %.2f core 1), overruns %u, queue peak %u, ring overflow %u, "
                 "level %.1f dBFS, gain %.1f dB, gate %d calm %d stop %d, meter %d, disc %u (full %u), stack free %u B | "
                 "draw: %.1f fps, p99 %.1f ms, max %.1f ms, age p95 %.1f ms (%d) | sinric %d stack_free %s | "
-                "heap %u min %u largest %u\n",
+                "heap %u min %u largest %u | music %d live %d tempo %.1f | bursts %u (+%d, max str %.2f)\n",
                 (unsigned)s.gen, (unsigned)s.processed, b.hop_mean_ms, b.hop_max_ms, front_ms, back_ms,
                 (unsigned)b.overruns,
                 (unsigned)b.queue_peak, (unsigned)b.ring_overflow, s.level_dbfs, s.gain_db, s.gate, s.calm,
                 s.stopped, s.meter, (unsigned)s.discontinuities, (unsigned)s.full_resets, (unsigned)b.stack_free,
                 fps, fp99, fmax, ap95, n_ages, sinric_link, sinric_free, (unsigned)ESP.getFreeHeap(),
-                (unsigned)ESP.getMinFreeHeap(), (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
+                (unsigned)ESP.getMinFreeHeap(), (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT),
+                detector.music() ? 1 : 0, audio_live ? 1 : 0, bpm(detector.song_tempo_s()), (unsigned)bursts_total,
+                bursts_sec, burst_str_max);
   n_frames = n_ages = 0;
+  bursts_sec = 0;
+  burst_str_max = 0;
   stats_us = now;
   network_tick(now);
 }
+
+#ifdef DRAW_PROFILE
+// Timing build (-DDRAW_PROFILE): at boot, after the boot allocations and before WiFi (no network traffic yet),
+// 50 frames each of: every pattern's draw alone, every ordered pair's crossfade (Show::frame inside the fade),
+// three overlapping full-strength bursts (add_bursts_crgb) and compose's own work (glow + star over an
+// overlay). Synthetic show times, 20 ms apart (the whole run stays inside the 1.5 s fade); `leds` is the
+// scratch buffer (not shown). The real `show` is untouched: it has not begun, so its first frame starts its
+// first pattern afresh. Then the firmware runs normally.
+static void draw_profile() {
+  constexpr int kFrames = 50;
+  constexpr uint32_t kStepMs = 20;
+  struct Stat {
+    int64_t sum = 0, max = 0;
+    void add(int64_t dt) { sum += dt; max = std::max(max, dt); }
+    float mean_ms() const { return sum * 1e-3f / kFrames; }
+  };
+  auto line = [](const char* what, const Stat& s) {
+    Serial.printf("profile: %s: mean %.2f ms, max %.2f ms\n", what, s.mean_ms(), s.max * 1e-3f);
+  };
+  Serial.printf("profile: CPU %u MHz, %d bulbs, %d frames per item\n", (unsigned)getCpuFrequencyMhz(), NUM_LEDS, kFrames);
+  for (int i = 0; i < NUM_PATTERNS; i++) {
+    Stat s;
+    PATTERNS[i]->start();
+    for (int k = 0; k < kFrames; k++) {
+      fill_solid(leds, NUM_LEDS, CRGB::Black);  // as Show does before a draw
+      const int64_t t0 = esp_timer_get_time();
+      PATTERNS[i]->draw(k * kStepMs, leds);
+      s.add(esp_timer_get_time() - t0);
+    }
+    char what[40];
+    snprintf(what, sizeof what, "draw %d %s", i, PATTERNS[i]->name);
+    line(what, s);
+    delay(1);
+  }
+  Stat worst;
+  int wa = -1, wb = -1;
+  for (int a = 0; a < NUM_PATTERNS; a++)
+    for (int b = 0; b < NUM_PATTERNS; b++) {
+      if (a == b) continue;
+      Pattern* const pair[2] = {PATTERNS[a], PATTERNS[b]};
+      // A Show over the two starts a shuffled one of them: retry until it is a, then next() fades to b.
+      for (int tries = 0; tries < 32; tries++) {
+        Show s2(pair, 2);
+        s2.frame(0, leds);
+        if (s2.current() != pair[0]) continue;
+        s2.next(0);
+        Stat s;
+        for (int k = 0; k < kFrames; k++) {
+          const int64_t t0 = esp_timer_get_time();
+          s2.frame(k * kStepMs, leds);
+          s.add(esp_timer_get_time() - t0);
+        }
+        char what[48];
+        snprintf(what, sizeof what, "fade %d -> %d (%s -> %s)", a, b, pair[0]->name, pair[1]->name);
+        line(what, s);
+        if (s.sum > worst.sum) {
+          worst = s;
+          wa = a;
+          wb = b;
+        }
+        break;
+      }
+      delay(1);
+    }
+  music::WaveShow w;
+  for (int j = 0; j < 3; j++) w.on_beat(j * 100000, j == 0, 0.1f, 1.f);  // three beats 100 ms apart
+  Stat bursts;
+  fill_solid(leds, NUM_LEDS, CRGB::Black);
+  for (int k = 0; k < kFrames; k++) {
+    const int64_t t0 = esp_timer_get_time();
+    add_bursts_crgb(w, 250000 + k * 2000, 1.f, leds);  // all three live (0.9 s each)
+    bursts.add(esp_timer_get_time() - t0);
+  }
+  line("bursts x3", bursts);
+  static CRGB overlay[NUM_LEDS];  // black: compose's own work only
+  Stat comp;
+  for (int k = 0; k < kFrames; k++) {
+    const int64_t t0 = esp_timer_get_time();
+    compose_over(k * kStepMs, overlay, leds);
+    comp.add(esp_timer_get_time() - t0);
+  }
+  line("compose (glow + star)", comp);
+  if (wa >= 0) {
+    const float frame_ms = worst.mean_ms() + bursts.mean_ms() + comp.mean_ms();
+    Serial.printf("profile: slowest pair %d -> %d (%s -> %s): mean %.2f ms, max %.2f ms; with bursts x3 and compose "
+                  "%.2f ms (%.0f fps before FastLED.show)\n", wa, wb, PATTERNS[wa]->name, PATTERNS[wb]->name,
+                  worst.mean_ms(), worst.max * 1e-3f, frame_ms, 1000.f / frame_ms);
+  }
+  fill_solid(leds, NUM_LEDS, CRGB::Black);
+}
+#endif
 
 void setup() {
   // Boot allocations first, in this order, before anything (Serial, WiFi) can fragment the heap: the tracker's
@@ -243,6 +374,13 @@ void setup() {
   Serial.printf("music_layered: %d bulbs, LED pin %d, brightness %d (%d until the server is up), silence %d dBFS, "
                 "front %d deg; free heap %u bytes\n", NUM_LEDS, LED_PIN, LED_BRIGHTNESS, BOOT_BRIGHTNESS,
                 (int)(SILENCE_DBFS), (int)(FRONT_DEG), (unsigned)ESP.getFreeHeap());
+#ifdef FORCE_PAIR
+  Serial.printf("music_layered: FORCE_PAIR: the playlist alternates %d (%s) and %d (%s), music or not\n", kForcePair[0],
+                kForced[0]->name, kForcePair[1], kForced[1]->name);
+#endif
+#ifdef DRAW_PROFILE
+  draw_profile();
+#endif
   if (!ok) {
     const char* what = n_allocs > 0 && !allocs[n_allocs - 1].ok ? allocs[n_allocs - 1].what : "?";
     Serial.printf("music_layered: BOOT ALLOCATION FAILED (%s); largest free block %u bytes; no WiFi, no server, "
@@ -277,18 +415,46 @@ void setup() {
 }
 
 void loop() {
-  // MUSIC FRAME (Task 8): bursts and song changes go here. For now the beat events are drained and discarded
-  // (their arrival times still feed the event-age stats) and the playlist runs on its own.
-  int64_t fresh[kEventQueueDepth];  // arrival times of the events drawn first in this frame
-  int n_fresh = 0;
-  PortalEvent pe;
-  while (events && xQueueReceive(events, &pe, 0) == pdTRUE)
-    if (n_fresh < kEventQueueDepth) fresh[n_fresh++] = pe.arrival_us;
+  // The status first, then the beat events against it (spec "The frame"): every event updates last_beat_us,
+  // an accepted one gets an explosion; all of them, with the verdict, go to the song detector.
   if (status) xQueuePeek(status, &st, 0);  // keeps the last status if empty
+  song::Beat beats[kEventQueueDepth];
+  int64_t fresh[kEventQueueDepth];  // arrival times, for the event-age stats
+  int n = 0;
+  PortalEvent pe;
+  while (events && n < kEventQueueDepth && xQueueReceive(events, &pe, 0) == pdTRUE) {
+    const music::BeatEvent& e = pe.ev;
+    const bool accepted =
+        handle_beat(st, MIN_BURST_STRENGTH, bursts_show, last_beat_us, e.t_us, e.downbeat, e.period_s, e.strength);
+    if (accepted) {
+      bursts_total++;
+      bursts_sec++;
+      burst_str_max = std::max(burst_str_max, e.strength);
+    }
+    beats[n] = {e.t_us, e.period_s, accepted};
+    fresh[n++] = pe.arrival_us;
+  }
 
   const int64_t now = esp_timer_get_time();
-  compose(show, millis(), leds);
-  // end of MUSIC FRAME
+  const uint32_t now_ms = millis();  // the playlist's clock; beats, mix and bursts use `now`
+  mix.update(now, st, last_beat_us);
+  const portal::Snapshot snap = net_audio_snapshot();
+  audio_live = audio_live_step(live_state, net_audio_live_gen(), snap.gen, snap.processed, now);
+  const bool was_music = detector.music();
+  const float old_tempo = detector.song_tempo_s(), new_tempo = detector.stable_tempo_s();  // before a change resets them
+  const song::Reason why = detector.step(now, st, audio_live, beats, n);
+  if (detector.music() && !was_music) song_start_us = now;
+#ifndef FORCE_PAIR  // a forced pair keeps its 30 s crossfades (the fps check needs them with bursts on screen)
+  show.hold(detector.music(), now_ms);
+  if (why != song::Reason::kNone) show.next(now_ms);
+#endif
+  if (why != song::Reason::kNone) {
+    const char* reason = why == song::Reason::kGap ? "gap" : why == song::Reason::kTempo ? "tempo" : "cap";
+    Serial.printf("song: change %s after %.1f s, tempo %.1f -> %.1f bpm\n", reason, (now - song_start_us) * 1e-6f,
+                  bpm(old_tempo), bpm(new_tempo));
+    song_start_us = now;
+  }
+  music_frame(show, now_ms, bursts_show, mix, BURST_GAIN, now, leds);
   FastLED.setBrightness(
       std::min(portal::boot_brightness(now, ramp_start_us, BOOT_BRIGHTNESS, LED_BRIGHTNESS, kRampUs), alexa_level()));
   FastLED.show();
@@ -300,7 +466,7 @@ void loop() {
   const int64_t shown = esp_timer_get_time();
   if (n_frames < kMaxSamples) frame_ms[n_frames++] = (float)(shown - prev_shown_us) * 1e-3f;
   prev_shown_us = shown;
-  for (int i = 0; i < n_fresh && n_ages < kMaxSamples; i++) age_ms[n_ages++] = (float)(shown - fresh[i]) * 1e-3f;
+  for (int i = 0; i < n && n_ages < kMaxSamples; i++) age_ms[n_ages++] = (float)(shown - fresh[i]) * 1e-3f;
   if (shown - stats_us >= 1000000) {
     boot_log_tick(shown);
     stats_tick(shown);

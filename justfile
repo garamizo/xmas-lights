@@ -101,6 +101,12 @@ pio *args:
       echo "  -DNO_ALEXA          music_layered: build without Sinric Pro (diagnostic)"
       echo "  -DFAKE_SINRIC_FAIL  music_layered: skip the Sinric start and report it failed (bring-up test)"
       echo "  -DPOWER_LIMIT_MA=N  music_layered: FastLED 5 V power cap in mA (default: none)"
+      echo "  -DBURST_GAIN=X      music_layered: explosions' brightness scale (default 1.0)"
+      echo "  -DMIN_BURST_STRENGTH=X  music_layered: beats weaker than X (0..1) draw no explosion (default 0: off)"
+      echo "  -DSONG_GAP_MS=N, -DSONG_END_MS=N, -DSONG_TEMPO_MS=N, -DSONG_MIN_MS=N, -DSONG_MAX_MS=N, -DSONG_TEMPO_PCT=N"
+      echo "                      music_layered: song changes (defaults 2000, 8000, 4000, 20000, 240000, 8)"
+      echo "  -DDRAW_PROFILE      music_layered: time patterns, crossfade pairs, bursts and compose at boot, then run"
+      echo "  -DFORCE_PAIR=I,J    music_layered: the playlist alternates patterns I and J (fps check of a pair)"
     }
     if [[ $# -eq 0 ]]; then usage; exit 0; fi
     port="$1"; sketch="${2-}"; shift; shift || true
