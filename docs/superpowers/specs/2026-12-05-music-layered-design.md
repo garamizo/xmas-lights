@@ -24,11 +24,15 @@ WebSocket protocol, unchanged). Alexa (Sinric Pro) turns the tree on and off and
 
 - A new PlatformIO firmware `Arduino/music_layered/`, flashed with `just lights-music-layered <port> [-D flags]`.
 - The `patterns_layered` playlist (glow, 12 patterns, 30 s runs, 1.5 s crossfades, star) runs from boot,
-  whether or not anyone streams, unchanged in look and timing (same `Show`, `compose`, `PATTERNS`,
+  whether or not anyone streams, unchanged in look (same `Show`, `compose`, `PATTERNS`,
   `FRONT_DEG`).
 - Explosions on top: the wave show's bursts (one per beat, centred on a hashed bulb, radius and brightness
   scaled by the beat's strength, colour by bar: red, green, gold, ice blue), added to the composited frame
   with saturating adds.
+- One pattern per song (owner's choice, 2026-12-05): while music plays, the pattern holds for the whole song
+  and the playlist moves on (the usual 1.5 s crossfade) at each song change, detected from a silent gap or a
+  tempo jump, with a 4-minute cap per pattern. With no music, the 30 s rotation runs as today. See "Song
+  changes".
 - Strict silence (owner's choice, 2026-12-05): a beat draws an explosion only if the tracker is confident
   when the draw loop takes it: the latest status says gate open, not `calm`, not stopped. Otherwise the beat is
   dropped (not drawn, not counted for the bar colour). The tracker turns confident after two regular beats, so
@@ -51,7 +55,9 @@ WebSocket protocol, unchanged). Alexa (Sinric Pro) turns the tree on and off and
   the same, proven by host tests (see Heap levers and Explosions).
 - No downbeat band, no calm show, no breath: only the bursts. (The band is a horizontal sweep of the whole tree
   and would fight the patterns.)
-- Patterns do not follow tempo or loudness.
+- Patterns do not follow tempo or loudness (only the choice of when to change pattern does).
+- Song changes are a heuristic: two songs with no gap and the same tempo are not told apart (the 4-minute cap
+  covers that); no song identification, no lyrics/key/timbre analysis.
 - The portal page is reused as is: its in-browser tree preview keeps drawing the wave show (its own JS twin),
   which no longer matches what this tree shows. Its stats, level meter and beat indicators stay valid.
 - No I2S microphone path. When the mic arrives, swapping the audio source is a later change.
@@ -168,6 +174,40 @@ if gain > 0: for each bulb: leds[i] += burst colour * g_i * gain   (saturating, 
   calm). The accept rule is a small pure function in `layered_music.h`.
 - Alexa off (brightness 0): the frame is still computed and shown; FastLED's brightness does the dark.
 
+### Song changes (`song.h`, host-compilable)
+
+A `SongDetector` stepped once per frame with the board time, the latest status and the accepted beats (the
+same accept rule as the explosions: gate open, not calm, not stopped). It owns two outputs: `music()` (a song
+is playing) and a one-shot `change()` with a reason (gap, tempo, cap) for the playlist.
+
+- Music starts at the first accepted beat. It ends when no beat has been accepted for 8 s (`SONG_END_MS`); the
+  pattern does not change at that moment, the 30 s rotation simply resumes, counting from then.
+- Gap: while music plays, `(gate closed || stopped)` continuously for 2 s (`SONG_GAP_MS`) is a song change.
+  The crossfade then runs during the silence, so the next song starts on the new pattern. Music stays "on"
+  through the gap (the 8 s end rule decides whether it really stopped), so a gap followed by more music does
+  not trigger a second change when the beats return.
+- Tempo: the tempo is the median of the last 8 accepted inter-beat periods (`period_s` of the events), stable
+  when at least 6 of them lie within 5 % of that median. A song's tempo is its first stable tempo. A stable
+  tempo more than 8 % (`SONG_TEMPO_PCT`) away from the song's tempo, continuously for 4 s, is a song change,
+  and the new tempo becomes the song's. Half and double time count as the same tempo (the tracker can flip
+  between metrical levels within one song): the comparison folds the ratio by factors of 2 before the 8 %
+  test.
+- Cap: a pattern held for 4 minutes (`SONG_MAX_MS`) while music plays is a change (reason cap), and the cap
+  restarts.
+- Minimum: no change of any kind within 20 s (`SONG_MIN_MS`) of the previous one (a tempo wobble or a quiet
+  bridge at a song's start must not switch). A gap or tempo change inside that window is dropped, not queued.
+- The detector never acts without accepted beats, so a quiet room (strict silence above) can never change the
+  pattern early; there the 30 s rotation runs as today.
+- Every change prints one serial line (reason, held time, old and new tempo) and the once-per-second line
+  carries `music`/song tempo, for tuning on the board. The `SONG_*` values are build flags.
+
+`Show` (in `patterns_layered/show.h`) gains two methods, unused by `patterns_layered` (so its behaviour is
+unchanged, proven by its selftest and renders): `hold(bool)` (while held, the 30 s timer does not advance the
+playlist; leaving the hold restarts the current pattern's 30 s count from that moment, without restarting the
+pattern) and `next(now)` (start the crossfade to the next pattern in the shuffled order now; ignored while a
+crossfade is already running). The sketch sets `hold(detector.music())` each frame and calls `next()` on
+`change()`.
+
 ### Brightness
 
 - `LED_BRIGHTNESS` (default 64 in this firmware, not 255: the tree's supply) is Alexa's 100 %.
@@ -261,6 +301,15 @@ Host (pytest, `tests/test_music_layered.py`, plus additions to `tests/test_music
   every beat arrives with the gate closed, `calm` true or stopped (the flicker regression), including an
   active-to-calm transition (beats after the flip draw nothing; bursts already on screen fade with `1 - m`);
   beats with a confident status draw; `MIN_BURST_STRENGTH` drops weaker beats only.
+- `Show::hold`/`next` (patterns_layered's host selftest, extended): a held playlist does not advance for any
+  length of time; `next()` starts exactly one crossfade, also mid-run and while held; leaving the hold gives the
+  current pattern a fresh 30 s; `next()` during a crossfade is ignored; without these calls the playlist is
+  byte-identical to today's renders.
+- `SongDetector` (synthetic status and beat sequences): a 2 s gap between two songs gives one change; a 1.5 s
+  gap gives none; a crossfade from 120 to 100 bpm with no gap gives one change after the 4 s; 120 -> 60 -> 120
+  (metrical flips) gives none; jittery beats within 5 % give none; two changes within 20 s give one; a
+  5-minute song gives one cap change at 4 min; a quiet room (gate closed, or gate open with calm beats only)
+  gives no music and no change; music ends 8 s after the last accepted beat.
 - `alexa.h`: the existing firmwares still build (`pio run` for `patterns_layered`, `patterns_3d`,
   `patterns_1d`, `music_3d`).
 - Build: `pio run -d Arduino/music_layered` succeeds from a clean tree (the page header generated); the app
@@ -288,6 +337,9 @@ before the polish, and measures it.
   change from the playlist alone. If it fails, set `MIN_BURST_STRENGTH` from the logged beat strengths and
   repeat. Then music: explosions on the beats within a few seconds.
 - If the heap fails: `-DNO_ALEXA` build to confirm, then shrink `SINRIC_STACK`.
+- Song changes: a playlist of 5 songs from the phone's speaker, at least one pair crossfaded with no gap and at
+  different tempi (the serial lines give each change's reason). Pass: every boundary with a gap of 2 s or more switches the pattern, the crossfaded pair switches within
+  10 s of the new song, and no more than one switch happens inside a song over the whole run.
 
 ## Risks
 
