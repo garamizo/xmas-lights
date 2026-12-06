@@ -176,37 +176,69 @@ if gain > 0: for each bulb: leds[i] += burst colour * g_i * gain   (saturating, 
 
 ### Song changes (`song.h`, host-compilable)
 
-A `SongDetector` stepped once per frame with the board time, the latest status and the accepted beats (the
-same accept rule as the explosions: gate open, not calm, not stopped). It owns two outputs: `music()` (a song
-is playing) and a one-shot `change()` with a reason (gap, tempo, cap) for the playlist.
+A `SongDetector` stepped once per frame with the board time, the latest status, the beats the draw loop took
+this frame (each with the accept verdict from the explosions' rule: gate open, not calm, not stopped) and an
+`audio_live` flag. Outputs: `music()` (a song is playing) and a one-shot `change()` with a reason (gap, tempo,
+cap) for the playlist. All times are int64 us on the board clock; all durations below are build flags
+(`SONG_*`).
 
-- Music starts at the first accepted beat. It ends when no beat has been accepted for 8 s (`SONG_END_MS`); the
-  pattern does not change at that moment, the 30 s rotation simply resumes, counting from then.
-- Gap: while music plays, `(gate closed || stopped)` continuously for 2 s (`SONG_GAP_MS`) is a song change.
-  The crossfade then runs during the silence, so the next song starts on the new pattern. Music stays "on"
-  through the gap (the 8 s end rule decides whether it really stopped), so a gap followed by more music does
-  not trigger a second change when the beats return.
-- Tempo: the tempo is the median of the last 8 accepted inter-beat periods (`period_s` of the events), stable
-  when at least 6 of them lie within 5 % of that median. A song's tempo is its first stable tempo. A stable
-  tempo more than 8 % (`SONG_TEMPO_PCT`) away from the song's tempo, continuously for 4 s, is a song change,
-  and the new tempo becomes the song's. Half and double time count as the same tempo (the tracker can flip
-  between metrical levels within one song): the comparison folds the ratio by factors of 2 before the 8 %
-  test.
-- Cap: a pattern held for 4 minutes (`SONG_MAX_MS`) while music plays is a change (reason cap), and the cap
-  restarts.
-- Minimum: no change of any kind within 20 s (`SONG_MIN_MS`) of the previous one (a tempo wobble or a quiet
-  bridge at a song's start must not switch). A gap or tempo change inside that window is dropped, not queued.
-- The detector never acts without accepted beats, so a quiet room (strict silence above) can never change the
-  pattern early; there the 30 s rotation runs as today.
-- Every change prints one serial line (reason, held time, old and new tempo) and the once-per-second line
-  carries `music`/song tempo, for tuning on the board. The `SONG_*` values are build flags.
+Audio availability. Losing the stream is not silence: after 500 ms without processed audio `net_audio.cpp`
+publishes `safe_status` (gate closed, calm), which looks exactly like a pause. The sketch therefore passes
+`audio_live` = the snapshot's processed-hop counter advanced within the last 300 ms and the live session
+generation is unchanged since the previous frame. While not live, every timer of the detector is frozen
+(gap, tempo, end, cap), no change fires, and the tempo history is cleared (the first period after a loss
+spans the loss). A loss longer than `SONG_END_MS` ends the music. A new session (generation change) is a loss
+too, with the same rules, never a song change by itself.
 
-`Show` (in `patterns_layered/show.h`) gains two methods, unused by `patterns_layered` (so its behaviour is
-unchanged, proven by its selftest and renders): `hold(bool)` (while held, the 30 s timer does not advance the
-playlist; leaving the hold restarts the current pattern's 30 s count from that moment, without restarting the
-pattern) and `next(now)` (start the crossfade to the next pattern in the shuffled order now; ignored while a
-crossfade is already running). The sketch sets `hold(detector.music())` each frame and calls `next()` on
-`change()`.
+State and when it resets:
+
+| event | music | tempo history | song tempo | pending tempo | gap latch | 20 s anchor |
+|---|---|---|---|---|---|---|
+| first accepted beat (music starts) | on | empty | none | none | clear | now |
+| any change (gap, tempo, cap) | on | empty | none | none | set (gap) / clear | now |
+| music ends (8 s of live audio, no accepted beat; or a loss > 8 s) | off | empty | none | none | clear | - |
+| audio loss (not live) | kept | empty | kept | none | kept | kept |
+
+- Music starts at the first accepted beat and ends after `SONG_END_MS` (8 s) of live audio with no accepted
+  beat. The pattern does not change when music ends; the 30 s rotation resumes (see `Show` below).
+- Gap: while music plays and audio is live, the observed status `(gate closed || stopped)` held continuously
+  for `SONG_GAP_MS` (2 s of status, which needs roughly 2.3-3 s of acoustic silence: the silence gate averages
+  250 ms and the stop flag takes over 1 s) fires a change, then sets the gap latch: no further gap change until
+  an accepted beat has arrived since. The crossfade starts then and may finish after the next song has begun.
+- Tempo: the input is `period_s` of every beat event the loop took (accepted or not): the tracker sets it from
+  the previous reported beat before gating, so gated or rejected beats do not inflate it; missed internal beats,
+  a discontinuity or a full reset (0.5) can give outliers, which the stability rule absorbs. The tempo is the
+  median of the last 8 periods, stable when at least 6 lie within 5 % of it. The song tempo is the first stable
+  tempo after music start or a change. A candidate is a stable tempo more than `SONG_TEMPO_PCT` (8 %) away from
+  the song tempo, after folding the ratio by factors of 2 (half and double time are the same song). It fires a
+  change only after `SONG_TEMPO_MS` (4 s) and at least 4 further accepted beats that all agree with the
+  candidate (within 5 %). It is cancelled by a rejected beat, by no accepted beat for 2 x the candidate period,
+  by audio loss, or by the stable tempo returning to the song tempo. A candidate inside the 20 s window is
+  cancelled, not deferred: it must build up again from scratch after the window.
+- Cap: `SONG_MAX_MS` (4 min) since the 20 s anchor while music plays fires a change (reason cap).
+- Minimum: no change within `SONG_MIN_MS` (20 s) of the anchor (music start or the previous change). A gap
+  inside the window is dropped and still sets the gap latch.
+- The detector never fires without accepted beats in the current song, so a quiet room (strict silence) cannot
+  change the pattern early; there the 30 s rotation runs.
+- Every change prints one serial line (reason, held time, old and new tempo); the once-per-second line carries
+  `music`, `audio_live` and the song tempo, for tuning on the board.
+
+`Show` (in `patterns_layered/show.h`) gains two methods; `patterns_layered` does not call them, so its
+playlist is byte-identical to today's (selftest and renders).
+
+- A separate rotation clock: `t_rot_`, the time the 30 s count started, next to `t_cur_` (the animation clock,
+  never touched by the new methods: a pattern's animation never rewinds without its `start()`). Without the new
+  calls `t_rot_` always equals `t_cur_`, so today's timing is unchanged.
+- `hold(bool on, uint32_t now)`: while held, the rotation never starts a crossfade (a crossfade already running
+  still completes and promotes). Releasing sets `t_rot_ = now`: the current pattern gets a fresh 30 s without
+  restarting. Promotion sets `t_rot_ = t_in_` unless a release happened during the fade, in which case the later
+  of the two wins.
+- `next(uint32_t now)`: starts the crossfade to the next pattern in the shuffled order now, exactly as the timer
+  path does (including the reshuffle at the end of a round and the no-immediate-repeat swap). Ignored while a
+  crossfade runs, without consuming the order. With a single pattern (`n_ == 1`) it restarts the pattern
+  (`start()`, both clocks = now) as the timer path does, never crossfading a pattern with itself.
+- The sketch calls `hold(detector.music(), now)` each frame and `next(now)` on `change()`. (`Show` times are
+  `millis()`, uint32; the detector's are int64 us; the sketch converts at the call.)
 
 ### Brightness
 
@@ -301,15 +333,22 @@ Host (pytest, `tests/test_music_layered.py`, plus additions to `tests/test_music
   every beat arrives with the gate closed, `calm` true or stopped (the flicker regression), including an
   active-to-calm transition (beats after the flip draw nothing; bursts already on screen fade with `1 - m`);
   beats with a confident status draw; `MIN_BURST_STRENGTH` drops weaker beats only.
-- `Show::hold`/`next` (patterns_layered's host selftest, extended): a held playlist does not advance for any
-  length of time; `next()` starts exactly one crossfade, also mid-run and while held; leaving the hold gives the
-  current pattern a fresh 30 s; `next()` during a crossfade is ignored; without these calls the playlist is
-  byte-identical to today's renders.
-- `SongDetector` (synthetic status and beat sequences): a 2 s gap between two songs gives one change; a 1.5 s
-  gap gives none; a crossfade from 120 to 100 bpm with no gap gives one change after the 4 s; 120 -> 60 -> 120
-  (metrical flips) gives none; jittery beats within 5 % give none; two changes within 20 s give one; a
-  5-minute song gives one cap change at 4 min; a quiet room (gate closed, or gate open with calm beats only)
-  gives no music and no change; music ends 8 s after the last accepted beat.
+- `Show::hold`/`next` (patterns_layered's host selftest, extended), each also across the `uint32_t` wrap: a
+  held playlist never starts a crossfade; a crossfade running when the hold starts completes; release mid-run
+  and release during a fade give a fresh 30 s without restarting the pattern (its draw times continue);
+  `next()` mid-run and while held starts exactly one crossfade; `next()` during a fade is ignored and does not
+  consume the shuffle order; `next()` at the end of a shuffled round reshuffles without an immediate repeat;
+  `n_ == 1` restarts the one pattern; without the new calls the playlist is byte-identical to today's renders.
+- `SongDetector`, per rule and over multi-song sequences (synthetic status, beats and `audio_live`): songs
+  separated by status gaps of 2.0 s give one change each, 1.5 s gaps none; 120 -> 100 bpm with no gap gives one
+  change; after a gap from 120 to 100 bpm the second song gets its own tempo (no extra tempo change); 120 -> 60
+  -> 120 (metrical flips) gives none; jittery periods within 5 % and single outliers (a 0.5 s reset period, a
+  doubled period) give none; a candidate followed by a rejected beat, or by no beats, is cancelled; a gap or
+  candidate inside the 20 s window is dropped and does not fire when the window ends; a 5-minute song gives one
+  cap change at 4 min; a quiet room (gate closed, or gate open with calm beats only) gives no music and no
+  change; music ends 8 s after the last accepted beat; a 3 s stream loss mid-song (safe status, `audio_live`
+  false), a reconnect and a takeover give no change and no tempo change from the loss-spanning period; a 10 s
+  loss ends the music.
 - `alexa.h`: the existing firmwares still build (`pio run` for `patterns_layered`, `patterns_3d`,
   `patterns_1d`, `music_3d`).
 - Build: `pio run -d Arduino/music_layered` succeeds from a clean tree (the page header generated); the app
@@ -337,9 +376,13 @@ before the polish, and measures it.
   change from the playlist alone. If it fails, set `MIN_BURST_STRENGTH` from the logged beat strengths and
   repeat. Then music: explosions on the beats within a few seconds.
 - If the heap fails: `-DNO_ALEXA` build to confirm, then shrink `SINRIC_STACK`.
-- Song changes: a playlist of 5 songs played from another device near the phone, at least one pair crossfaded with no gap and at
-  different tempi (the serial lines give each change's reason). Pass: every boundary with a gap of 2 s or more switches the pattern, the crossfaded pair switches within
-  10 s of the new song, and no more than one switch happens inside a song over the whole run.
+- Song changes: a playlist of 5 songs played from another device near the phone, with pauses of at least 3 s
+  between most songs and one pair crossfaded with no pause at clearly different tempi (both at least 70 bpm),
+  each song at least 30 s. "Switch" = the crossfade starts (the serial line gives the time and reason).
+  Pass: every boundary with a pause of 3 s or more switches during the pause or within 1 s after it; the
+  crossfaded pair switches within 15 s of the new song; boundaries within 20 s of the previous switch are
+  exempt; no more than one switch inside a song over the whole run. Then a WiFi drop of a few seconds
+  mid-song (the phone's WiFi off and on): no switch.
 
 ## Risks
 
