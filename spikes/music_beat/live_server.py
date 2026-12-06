@@ -100,11 +100,19 @@ class Downbeat:
         return j >= 4 and j % self.meter == int(np.argmax(self.acc[self.meter]))
 
 
+# madmom beat network (BEATS_LSTM index) a portal session runs unless the page picks another (0..7). The firmware's
+# model_data.h has network 0, and so has Session() by default (the firmware's C++ is tested against Session's
+# traces, music.portal_traces). On madmom's offline tracker as reference, network 7 scored best of the 8 on the
+# spike tracks and a busy mic recording (mean F 0.88 vs 0.82, worst 0.70 vs 0.59), so the portal tries it first.
+DEFAULT_NET = 7
+
+
 class Session:
-    def __init__(self, rate):
+    def __init__(self, rate, net=0):
         self.rate = rate
+        self.net_index = net
         from madmom.features.beats import DBNBeatTrackingProcessor
-        _, self.net, _, _ = music._madmom_lite()
+        _, self.net, _, _ = music._madmom_lite(net)
         self.net.reset()
         self.dbn = DBNBeatTrackingProcessor(fps=100, online=True)
         self.first = True
@@ -425,10 +433,13 @@ class Handler(BaseHTTPRequestHandler):
         if self.path.startswith("/start"):
             sid = uuid.uuid4().hex
             with SLOCK:
-                SESSIONS[sid] = Session(float(q.get("rate", SR)))
-            print(f"[{sid[:6]}] new session, browser rate {q.get('rate')} Hz, agent {self.headers.get('User-Agent', '')[:60]}",
+                net = int(q.get("net", DEFAULT_NET))
+                if not 0 <= net <= 7:
+                    return self._send(400, {"error": f"net must be 0..7, got {net}"})
+                SESSIONS[sid] = Session(float(q.get("rate", SR)), net)
+            print(f"[{sid[:6]}] new session, network {net}, browser rate {q.get('rate')} Hz, agent {self.headers.get('User-Agent', '')[:60]}",
                   flush=True)
-            return self._send(200, dict(sid=sid))
+            return self._send(200, dict(sid=sid, net=net))
         if self.path.startswith("/record"):
             s = SESSIONS.get(q.get("sid", ""))
             if s is None:

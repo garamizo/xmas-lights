@@ -579,15 +579,16 @@ def _quantize(nn, bits=8):
     return q
 
 
-def _madmom_lite():
-    """madmom's online beat activation processor with network 0 rounded to int8 (as the spike's
-    `madmom_lite`, origin 'online'), the network and its quantised tensors."""
+def _madmom_lite(net: int = 0):
+    """madmom's online beat activation processor with one of its 8 networks (`BEATS_LSTM[net]`; the firmware's
+    is 0) rounded to int8 (as the spike's `madmom_lite`, origin 'online'), the network and its quantised
+    tensors."""
     from madmom.features.beats import RNNBeatProcessor
     from madmom.models import BEATS_LSTM
-    proc = RNNBeatProcessor(online=True, nn_files=[BEATS_LSTM[0]], origin="online")
+    proc = RNNBeatProcessor(online=True, nn_files=[BEATS_LSTM[net]], origin="online")
     nets = proc.processors[-1].processors[0].processors
     assert len(nets) == 1
-    return proc, nets[0], _quantize(nets[0], 8), BEATS_LSTM[0]
+    return proc, nets[0], _quantize(nets[0], 8), BEATS_LSTM[net]
 
 
 def export_tables() -> dict:

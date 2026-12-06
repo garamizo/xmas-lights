@@ -28,6 +28,9 @@ details{color:#888;max-width:720px;font-size:12px;padding:4px 10px 10px}summary{
   <button id="rec" disabled title="save the microphone's audio on the server, to play it back later">Record</button>
   <label>Recording <select id="recs"><option value="">-</option></select></label>
   <button id="play" title="drive the tree with the recording instead of the microphone (you hear it too)">Play</button>
+  <label title="madmom beat network: 7 scored best offline; 0 is the one on the board">Beat network <select id="net">
+    <option value="7">7 (new)</option><option value="0">0 (board)</option><option value="3">3</option><option value="4">4</option>
+    <option value="1">1</option><option value="2">2</option><option value="5">5</option><option value="6">6</option></select></label>
   <label>Show <select id="show"><option value="layered">layered (music_layered)</option><option value="wave">wave (music_3d)</option></select></label>
   <label id="speedbox">Pattern speed <input type="range" id="speed" min="10" max="100" step="5" value="50"> <span id="speedv">50 %</span></label>
 </div>
@@ -250,6 +253,7 @@ async function api(path, opts = {}) {
 const acts = []  // [context time, beat probability] of the last frames
 let ac, stream, node, sid, t0 = null, queue = [], queued = 0, busy = false, rtt = 0, info = { calm: true }
 // source: null = the microphone, else a recording's name (played from the server's copy, also to the speakers)
+let sessNet = null  // the running session's beat network
 let playing = null, recording = null, lastAudio = null  // lastAudio: when the source last delivered samples
 async function start(source = null) {
   try { ac = new AudioContext({ sampleRate: 22000 }) } catch { ac = new AudioContext() }
@@ -278,7 +282,8 @@ async function start(source = null) {
   analyser = ac.createAnalyser(); analyser.fftSize = 4096; analyser.smoothingTimeConstant = 0.5
   src.connect(analyser); specBuf = new Float32Array(analyser.frequencyBinCount)
   hops = 0; acts.length = 0
-  sid = (await (await api(`start?rate=${ac.sampleRate}`, { method: 'POST' })).json()).sid
+  const st0 = await (await api(`start?rate=${ac.sampleRate}&net=${$('net').value}`, { method: 'POST' })).json()
+  sid = st0.sid; sessNet = st0.net
   t0 = null; queue = []; queued = 0
   lastAudio = performance.now()
   const ctx = ac
@@ -394,7 +399,7 @@ function loop() {
     $('stats').textContent = `level ${info.level.toFixed(0)} dBFS · gain ${info.gain >= 0 ? '+' : ''}${info.gain.toFixed(0)} dB · ` +
       `${!info.gate ? 'quiet (gate closed)' : info.calm ? 'calm (low beat confidence)' : 'beats'} · ` +
       `conf ${info.contrast.toFixed(2)}/${info.periodicity.toFixed(2)} · ${bpm ? bpm.toFixed(0) + ' bpm' : '-'} · ${info.meter}/4 · beats ${n} · ` +
-      `server ${info.proc_ms.toFixed(1)} ms, round trip ${rtt.toFixed(0)} ms · peak ${info.peak.toFixed(0)} dBFS` +
+      `net ${sessNet} · server ${info.proc_ms.toFixed(1)} ms, round trip ${rtt.toFixed(0)} ms · peak ${info.peak.toFixed(0)} dBFS` +
       (layered() ? showInfo() : '')
     confMeter()
     $('lvl').style.width = Math.max(0, Math.min(100, (info.level + 90) / 90 * 100)) + '%'
@@ -418,6 +423,7 @@ function loop() {
   }
   $('rec').onclick = () => toggleRecord().catch(e => { $('stats').textContent = 'recording: ' + e.message })
   listRecordings().catch(e => { $('stats').textContent = e.message })
+  $('net').onchange = () => { if (ac) $('stats').textContent = 'the beat network changes at the next Start or Play' }
   $('dev').onchange = () => { if (ac && !playing) { stop(); start().catch(e => { stop(); $('stats').textContent = 'could not start: ' + e.message }) } }
   const sp = () => { $('speedv').textContent = $('speed').value + ' %'; $('speedbox').style.display = layered() ? '' : 'none' }
   $('speed').oninput = sp; $('show').onchange = sp; sp()
