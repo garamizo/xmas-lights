@@ -5,10 +5,10 @@
 **Goal:** Run the beat tracker's input stage at 22,000 Hz (220-sample hops, 1024-sample frames) in both
 firmwares, the PC live portal and the Python twin, keeping the network and DBN at 100 frames/s.
 
-**Architecture:** One header holds the rate and hop. Everything else derives from it, and the generated
-`model_data.h` is checked against it. The exporter builds madmom's filterbank for 22 kHz bins (74 bands)
-with the window gain 2 folded in. The network's top 7 inputs stay zero. The golden fixture is regenerated
-from madmom's processors configured explicitly for 22 kHz.
+**Architecture:** One header holds the rate and hop. Everything that consumes audio derives from it, and
+the generated `model_data.h` is checked against it. The exporter builds madmom's filterbank for 22 kHz bins
+(74 bands) with the window gain 2 folded in. The network's top 7 inputs stay zero. The golden fixture is
+regenerated from madmom's processors configured explicitly for 22 kHz.
 
 **Tech Stack:**
 - C++17: ESP32 Arduino 3.3 / pioarduino, and the host g++ test drivers.
@@ -35,10 +35,13 @@ from madmom's processors configured explicitly for 22 kHz.
 - **Portal:**
   - `kMaxFrameSamples` 1024, page frames 440 samples (20 ms), shed threshold 5500 samples (250 ms);
   - `kHopQueueDepth` 16;
-  - the page's spectrum tops out at `min(16000, sampleRate / 2)`.
+  - the page's spectrum tops out at `min(16000, sampleRate / 2)`;
+  - the ms it shows convert samples at `RATE / 1000`.
 - **Tests:** literals are converted by intent (durations stay durations, partial hops stay partial, loss
   counts keep their hop fraction, frame-size boundaries follow `kMaxFrameSamples`). Use `music.SR` and
   `music.HOP` where a test can import them.
+- **Tracks:** the 8 tracks (`beatlab.SONGS`) live in the main checkout,
+  `/home/garamizo/xmas-lights/spikes/music_beat/music/` (gitignored; absent from the worktree).
 - **Process:**
   - Commit messages end with the session's attribution lines.
   - `Arduino/common/credentials.h` is never committed.
@@ -47,43 +50,61 @@ from madmom's processors configured explicitly for 22 kHz.
 ## Review Focus
 
 1. **A page left open from before the reflash** streams 44.1 kHz into a 22 kHz board. Its frames still fit
-   the size limit, so the beats would silently be wrong. Expected: the board refuses the session and the
-   page says to reload. → Task 3, `test_ws_rate_query`: the page connects to `/ws?rate=22000`, and the board
-   refuses an upgrade without it.
+   the size limit, so the beats would silently be wrong. Expected: the board never runs a session for it,
+   and the live session (if any) is not taken over. → Task 2.
+   - The new page connects to `/ws?rate=22000`.
+   - esp_http_server completes the WebSocket handshake before the handler runs, and a browser cannot read
+     a failed handshake's HTTP status. So the board checks the query on the handshake call and, on a
+     mismatch, closes with code 4002 ("wrong sample rate: reload the page") before `start_session`.
+   - The new page shows that text on 4002. An old page shows its own generic close message: that is
+     accepted.
+   - Tested by the `ws_rate_ok` parser (host) and a `portal_smoke.py` check: a socket without the query is
+     closed with 4002, and a live session keeps streaming.
 2. **The portable FFT at 512 points writing out of bounds** (the bit reversal is hard-coded for 10 bits).
    Expected: correct spectra, and no out-of-bounds write even when values happen to match. → Task 1,
    `test_fft_portable_sanitized`.
 3. **A spectrum of the wrong scale** (the gain lost or doubled somewhere). Expected: a tone gives the same
-   band level at 22 kHz as at 44.1 kHz. → Task 1, `test_window_gain_matches_44k`.
+   level in its band at 22 kHz as at 44.1 kHz. → Task 1, `test_window_gain_folded` and
+   `test_window_gain_matches_44k`.
 4. **A browser that will not run a 22,000 Hz AudioContext** (it gives 44.1 or 48 kHz). Expected: the page
-   refuses, naming 22000 Hz. → Task 3, `test_page_rate` cases.
+   refuses, naming 22000 Hz. → Task 2, `test_portal_page.py`.
 5. **A firmware built against a stale `model_data.h`** (44.1 kHz tables). Expected: a compile error, not
    wrong beats. → Task 1: static_asserts on `model::kRate`, `kHop`, `kFrame`, `kNumBins`,
    `kNumLiveBands`.
 
 ---
 
-### Task 1: The core at 22 kHz (rate header, exporter, twin, fixture, C++ tracker, FFT, PC portal)
+### Task 1: Every audio consumer at 22 kHz
 
-This is one task because the generated header and the fixture tie the Python and C++ sides: no part can
-switch alone with the suite green.
+The generated header and the fixture tie the Python and C++ sides, and every hop assembler must hand the
+tracker 220 samples. So this task switches all of them at once:
+- the rate header, exporter, twin and fixture;
+- the C++ tracker and FFT;
+- the sample clock and the I2S config;
+- the portal's hop assembler;
+- the PC portal;
+- every test literal that depends on the rate.
+
+It ends with the whole suite green. Tasks 2-4 then own page behaviour, transport checks, acceptance and
+docs.
 
 **Files:**
 - Create: `Arduino/music_3d/audio_rate.h`
 - Modify:
   - `src/xmas_lights/music.py` (constants, `export_tables`, `write_header`/`_header_tables`, `frontend`,
-    `synth_clip`, `golden`, `portal_traces` docstring)
-  - `Arduino/music_3d/model_data.h` (regenerated)
-  - `tests/data/music_golden.npz` (regenerated)
-  - `Arduino/music_3d/beat_tracker.h`, `Arduino/music_3d/beat_tracker.cpp`, `Arduino/music_3d/fft.h`
+    `synth_clip`, `golden`, `build_host`, `portal_traces` docstring)
+  - `Arduino/music_3d/model_data.h`, `tests/data/music_golden.npz` (both regenerated)
+  - `Arduino/music_3d/beat_tracker.h`, `beat_tracker.cpp`, `fft.h`, `sample_clock.h`, `audio_task.cpp`,
+    `audio_task.h` (comments)
+  - `Arduino/music_portal/stream_hops.h`
   - `spikes/music_beat/live_server.py`, `spikes/music_beat/live.html`
-  - `tests/music_host.cpp`, `tests/test_music_3d.py`
+  - `tests/music_host.cpp`, `tests/portal_host.cpp`, `tests/test_music_3d.py`, `tests/test_music_portal.py`
 
 **Interfaces:**
 - Produces:
   - `audio_rate.h`: `namespace music { constexpr int kRate = 22000; constexpr int kHop = 220; }`. It has no
-    includes and is host-compilable. `beat_tracker.h` includes it and drops its own `kHop`. Tasks 2 and 3
-    include it.
+    includes and is host-compilable. `beat_tracker.h`, `sample_clock.h` and `stream_hops.h` include it;
+    none keeps its own rate or hop literal.
   - `model_data.h` gains `model::kRate`, `model::kNumLiveBands` (74); `fb_start`, `fb_len` have 74
     entries.
   - `music.py`:
@@ -91,55 +112,62 @@ switch alone with the suite green.
       `NBANDS_LIVE = 74`, `WINDOW_GAIN = 2.0`;
     - `EXPORTER_VERSION = 3`;
     - `reference_features(x) -> np.ndarray (T, 162) float32`: the explicit madmom chain on `WINDOW_GAIN * x`,
-      padded.
+      padded;
+    - `build_host(out_dir, extra_flags=())`.
 
 - [ ] **Step 1: Write the failing tests** (in `tests/test_music_3d.py`)
 
-```python
-def test_rate_constants():
-    t = music.parse_header(MODEL_H)
-    assert (music.SR, music.HOP, music.FRAME, music.NBINS) == (22000, 220, 1024, 512)
-    assert int(t["kRate"]) == 22000 and int(t["kNumLiveBands"]) == 74 and len(t["fb_start"]) == 74
+  - `test_table_shapes` (existing) becomes the rate-constants test:
+    - `(SR, HOP, FRAME, NBINS, NBANDS, NFEAT) == (22000, 220, 1024, 512, 81, 162)`;
+    - `fb_start`/`fb_len`/`band_centre_hz` of shape (74,), `fb_start + fb_len <= 512`;
+    - `int(p["kRate"]) == 22000`, `int(p["kNumLiveBands"]) == 74`;
+    - `chroma_pc` of shape (512,) with bins at `22000 / 1024` Hz, and A4 at `round(440 * 1024 / 22000)`.
 
+```python
 @needs_madmom
 def test_filterbank_bands_match_44k():
-    # 74 bands, each centre within 60 cents of the 44.1 kHz bank's band with the same index
     c22 = music.export_tables()["band_centre_hz"]
     c44 = <madmom LogarithmicFilterbank on fft_frequencies(1024, 44100), same settings>.center_frequencies
     assert len(c22) == 74
     assert np.abs(1200 * np.log2(c22 / c44[:74])).max() < 60
 
 @needs_madmom
+def test_window_gain_folded(parsed):
+    # the exported weights are exactly 2 x madmom's unscaled 22 kHz bank, band by band
+    unscaled = <madmom LogarithmicFilterbank on fft_frequencies(512, 22000), same settings>
+    <rebuild the (512, 74) bank from parsed fb_start/fb_len/fb_w>; assert np.array_equal(bank, 2 * unscaled)
+
+@needs_madmom
 def test_window_gain_matches_44k():
-    # a 1 kHz tone at -20 dBFS, 1 s: the twin's 22 kHz log-spectrum vs madmom's 44.1 kHz chain, bands 0..73
-    # of the steady frames (after the first 1024 samples)
-    assert np.abs(spec22[steady, :74] - spec44[steady, :74]).max() < 0.05
-    assert (feats22[:, 74:81] == 0).all() and (feats22[:, 81 + 74:] == 0).all()
+    # measured (2026-12-05): in the tone's own band, gain 2 errs <= 0.027, gain 1 >= 0.24
+    for f0 in (100, 440, 1000, 3000):
+        for amp in (0.1, 0.5):
+            # 1 s tone; madmom chain at 44.1 kHz (2048/441) vs music.reference_features at 22 kHz,
+            # log spectrum, frames 20.., the band where the 44.1 kHz spectrum peaks
+            assert err_peak_band < 0.05, (f0, amp)
 
 def test_fft_portable_sanitized(tmp_path):
-    # music_host built with -fsanitize=address,undefined; "fft" mode on 20 random 1024-sample frames
-    # matches numpy (same tolerance as test_fft_matches_numpy) and exits 0
+    # music_host built with extra_flags=("-fsanitize=address,undefined", "-fno-omit-frame-pointer");
+    # "fft" mode on 20 random 1024-sample frames matches numpy (rel < 1e-5) and exits 0
 ```
 
-`MODEL_H`/`needs_madmom` are the module's existing names, if it has them. Otherwise add them next to the
-existing fixtures. `music.build_host` gains a keyword `extra_flags=()` for the sanitizer build.
+  `parsed` and the madmom skip marker are the module's existing ones; add `needs_madmom` beside the
+  fixtures if it has none.
 
 - [ ] **Step 2: Run them and see them fail**
 
-Run: `.env/bin/pytest -q tests/test_music_3d.py -k "rate_constants or filterbank_bands or window_gain or sanitized"`
-Expected: FAIL. The constants are still 44100, and the sanitizer flags the 10-bit reversal once the size
-changes.
+Run: `.env/bin/pytest -q tests/test_music_3d.py -k "table_shapes or filterbank_bands or window_gain or sanitized"`
+Expected: FAIL. The constants are still 44100, the weights unscaled, and `extra_flags` does not exist yet.
 
 - [ ] **Step 3: The Python side**
 
 - `export_tables()`:
-  - builds the filterbank from `fft_frequencies(NBINS, SR)`, multiplies `fb_w` by `WINDOW_GAIN`, and
-    asserts 74 bands and the 60-cent bound. Note: the bound is checked against the 44.1 kHz bank computed
-    on the spot.
-  - It stops asserting that the framing processor of `_madmom_lite()` matches `(FRAME, HOP)`. That
-    processor stays at 44.1 kHz. It still reads `num_bands`/`fmin`/`fmax`/`fref`/`norm_filters`/
-    `unique_filters` from it.
-  - `chroma_pc` covers `NBINS` bins at `SR / FRAME` Hz per bin.
+  - builds the filterbank from `fft_frequencies(NBINS, SR)`;
+  - multiplies `fb_w` by `WINDOW_GAIN`;
+  - asserts 74 bands and the 60-cent bound against the 44.1 kHz bank computed on the spot;
+  - stops asserting that `_madmom_lite()`'s framing processor matches `(FRAME, HOP)`: that processor
+    stays at 44.1 kHz, and only the filterbank settings are read from it;
+  - `chroma_pc` covers `NBINS` bins at `SR / FRAME` Hz per bin;
   - `bass_bands` comes from the new centres.
 - `write_header()` emits `kRate`, `kNumLiveBands` and the sizes from the new constants. `_LAYOUT` says
   "74 bands, inputs 74..80 zero, weights include the window gain 2".
@@ -148,14 +176,18 @@ changes.
 - `reference_features(x)` is the madmom chain from the spec's "Golden fixture" section. `golden()` uses it
   in place of `proc.processors[0]`, then `proc.processors[1]` (the network) as today. `synth_clip` renders
   at `SR`.
-- `live_server.py` and `live.html` follow `music.SR`/`HOP`/`FRAME`:
-  - the docstring;
+- `live_server.py`:
+  - `_filterbank()` loops over `music.NBANDS_LIVE` and keeps `music.NBANDS` output columns (bands 74..80
+    zero);
+  - everything else already follows `music.SR`/`HOP`/`FRAME`; its docstring follows too.
+- `live.html`:
   - `AudioContext({sampleRate: 22000})`;
-  - the `441 / 44100` hop time becomes the hop and rate the server sends. Add `"rate"` and `"hop"` to its
-    hello message if it has none; otherwise use the existing fields.
-- Regenerate: `.env/bin/xmas-music-export --header Arduino/music_3d/model_data.h`, then the fixture by the
-  module's documented route (`golden(path, spike=..., bulbs=<existing fixture's bulbs>, portal=portal_traces)`,
-  as `main()` does).
+  - its `441 / 44100` hop time becomes the server's hop and rate. Add `"rate"` and `"hop"` to the server's
+    hello if it has none; otherwise use the existing fields.
+- Regenerate:
+  - `.env/bin/xmas-music-export --header Arduino/music_3d/model_data.h`;
+  - then the fixture by the module's documented route (`golden(path, spike=..., bulbs=<existing
+    fixture's bulbs>, portal=portal_traces)`, as `main()` does).
 
 - [ ] **Step 4: The C++ side**
 
@@ -173,66 +205,51 @@ changes.
   - static_assert that `kM` is a power of two;
   - the bit reversal over `log2(kM)` bits (a constexpr helper);
   - comments.
-- `tests/music_host.cpp`: literals per Global Constraints.
+- `sample_clock.h`:
+  - `kClockRate = music::kRate`, `kHopSamples = music::kHop`;
+  - check that the 32 x 32 multiply in the period arithmetic (comment at line ~39) still cannot overflow;
+  - comments.
+- `audio_task.cpp`: `I2S_STD_CLK_DEFAULT_CONFIG(music::kRate)`, DMA frames `music::kHop`, still 8 buffers
+  (80 ms); comments.
+- `stream_hops.h`: `kHop`/`kRate` from `audio_rate.h`; `kMaxFrameSamples` stays 2048 until Task 2;
+  comments.
 
-- [ ] **Step 5: Convert `tests/test_music_3d.py`'s literals** (Global Constraints: by intent). The gap-span
-  and clock tests (lines ~985-1000, `sample_clock`) stay at 44.1 kHz until Task 2.
+- [ ] **Step 5: Convert the rate-dependent literals** (Global Constraints: by intent) in
+  `tests/music_host.cpp`, `tests/portal_host.cpp`, `tests/test_music_3d.py` and
+  `tests/test_music_portal.py`.
+  - `test_gap_span`'s expectation becomes:
+
+```python
+assert got == [0, 660, 660, 110, 440, 220, 3_600 * 22_000 - 220, 86_400 * 22_000 - 220, 2**31 - 1]
+```
+
+  - Its inputs convert with it: 3 lost hops are 660; the counted floor 882 becomes 440; the restarted
+    clock's counted 441 becomes 220.
+  - The one-day case is now 1,900,799,780, below INT32_MAX. A new two-day case `(t0, t0 + 172_800_000_000,
+    0)` keeps the clamp covered.
 
 - [ ] **Step 6: Run**
 
-Run: `.env/bin/pytest -q tests/test_music_3d.py tests/test_music_portal.py`
-Expected: `test_music_3d.py` all pass. `test_music_portal.py`: failures only where it assumes 441-sample
-hops in the portal. Task 3 owns those, so note the count and move on.
-Also: `(cd Arduino/music_3d && pio run -s)` exits 0.
+Run: `.env/bin/pytest -q tests/test_music_3d.py tests/test_music_portal.py tests/test_portal_page.py`
+Expected: all pass. That includes `test_frames_give_the_same_beats_as_hops`, which compares the two hop
+assemblers, both now at 220.
+Also: `(cd Arduino/music_3d && pio run -s)` and `(cd Arduino/music_portal && pio run -s)` exit 0.
 
 - [ ] **Step 7: Commit**
 
 ```bash
-git add Arduino/music_3d src/xmas_lights/music.py tests/data/music_golden.npz tests/music_host.cpp \
-  tests/test_music_3d.py spikes/music_beat/live_server.py spikes/music_beat/live.html
+git add Arduino/music_3d Arduino/music_portal/stream_hops.h src/xmas_lights/music.py \
+  tests/data/music_golden.npz tests/music_host.cpp tests/portal_host.cpp tests/test_music_3d.py \
+  tests/test_music_portal.py spikes/music_beat/live_server.py spikes/music_beat/live.html
 git commit -m "feat(music): tracker input at 22 kHz: 220-sample hops, 1024-sample frames, madmom 22 kHz filterbank"
 ```
 
-### Task 2: `music_3d` I2S and the sample clock at 22 kHz
-
-**Files:**
-- Modify: `Arduino/music_3d/sample_clock.h`, `Arduino/music_3d/audio_task.cpp`,
-  `Arduino/music_3d/audio_task.h` (comments), `tests/test_music_3d.py` (clock and gap-span tests),
-  `tests/music_host.cpp` (`clock`, `gapspan` modes).
-
-**Interfaces:**
-- Consumes: `audio_rate.h` (`music::kRate`, `music::kHop`).
-
-- [ ] **Step 1: Convert the clock and gap-span tests by intent.** For example, `test_gap_span`'s
-  expectation becomes:
-
-```python
-assert got == [0, 660, 660, 110, 440, 220, 3_600 * 22_000 - 220, 2**31 - 1]
-# 3 buffers lost = 3 hops = 660; 15 ms -> 330 samples - 220 = 110; the counted floor 882 -> 440
-# (two hops); the restarted clock's counted samples 441 -> 220 (one hop)
-```
-
-  The inputs change with them: lost counts of 3 hops are 660, and so on. Durations stay in microseconds.
-
-- [ ] **Step 2: Run them: they fail** (`.env/bin/pytest -q tests/test_music_3d.py -k "clock or gap_span"`).
-
-- [ ] **Step 3: Implement.**
-  - `sample_clock.h`: `kClockRate = music::kRate`, `kHopSamples = music::kHop` (include `audio_rate.h`).
-    Fix the comments, and check that the 32 x 32 multiply in the period arithmetic (comment at line ~39)
-    still cannot overflow at the new rate.
-  - `audio_task.cpp`: `I2S_STD_CLK_DEFAULT_CONFIG(music::kRate)`, `kDmaFrames = music::kHop`, still 8 DMA
-    buffers (80 ms); comments.
-
-- [ ] **Step 4: Run them: they pass.** Then `(cd Arduino/music_3d && pio run -s)` exits 0.
-
-- [ ] **Step 5: Commit** (`feat(music_3d): I2S and sample clock at 22 kHz`).
-
-### Task 3: `music_portal` at 22 kHz (stream, page, queue, bench, smoke client)
+### Task 2: The portal's page and transport at 22 kHz
 
 **Files:**
 - Modify:
-  - `Arduino/music_portal/stream_hops.h`, `net_audio.h` (`kHopQueueDepth` 16), `portal_core.h/.cpp`,
-    `portal_server.cpp`, `portal.html`, `music_portal.ino` (bench kicks, comments);
+  - `Arduino/music_portal/stream_hops.h` (`kMaxFrameSamples`), `net_audio.h` (`kHopQueueDepth` 16),
+    `portal_core.h/.cpp`, `portal_server.cpp`, `portal.html`, `music_portal.ino` (bench kicks, comments);
   - `tests/portal_host.cpp`, `tests/test_music_portal.py`, `tests/test_portal_page.py`,
     `tests/portal_smoke.py`.
 
@@ -247,67 +264,77 @@ assert got == [0, 660, 660, 110, 440, 220, 3_600 * 22_000 - 220, 2**31 - 1]
     - true: `"rate=22000"`, `"x=1&rate=22000"`;
     - false: `""`, `"rate=44100"`, `"rate=220000"`, `"rate=22000x"`.
   - `test_music_portal.py`: frames of 1024 samples are accepted and 1025 refused (converted from the 2048
-    boundary). Hop boundaries are multiples of 220.
+    boundary).
   - `test_portal_page.py`:
     - `rateOk(22000)` is true, `rateOk(44100)` and `rateOk(48000)` false;
     - the refusal text names 22000 Hz;
     - the spectrum's top frequency is 11000 at 22000 Hz;
     - the WebSocket URL ends in `/ws?rate=22000`;
-    - the frame size is 440, the shed threshold 5500.
-  - The other literals are converted by intent (Global Constraints).
+    - close code 4002 shows "reload the page";
+    - the frame size is 440, the shed threshold 5500;
+    - a backlog of 5500 samples displays as "250 ms".
 
 - [ ] **Step 2: Run them: they fail** (`.env/bin/pytest -q tests/test_music_portal.py tests/test_portal_page.py`).
 
 - [ ] **Step 3: Implement.**
-  - `stream_hops.h`: `kHop`/`kRate` from `audio_rate.h`, `kMaxFrameSamples` 1024; comments.
-  - `portal_server.cpp`: the `/ws` upgrade calls `ws_rate_ok` on the request's query
-    (`httpd_req_get_url_query_str`). On refusal it answers HTTP 400 "reload the page: the board now runs
-    at 22000 Hz" and starts no session.
+  - `stream_hops.h`: `kMaxFrameSamples` 1024; comments.
+  - `portal_server.cpp`, in the `/ws` handler's handshake call (`req->method == HTTP_GET`), before
+    `start_session`:
+    - read the query (`httpd_req_get_url_query_str`);
+    - if `ws_rate_ok` fails, send a close frame with code 4002 and reason "wrong sample rate: reload the
+      page", shut the socket down the way the takeover close does, and return without touching the live
+      session or the generation.
   - The page:
-    - when the socket fails before open, it shows "reload the page" if the board answered 400;
-    - otherwise its existing reconnect message;
     - `RATE`, `rateOk`, the frame and shed sizes and the WebSocket URL as tested;
-    - the spectrum's top frequency is `min(16000, ac.sampleRate / 2)`, and the label "30 Hz - 11 kHz" is
-      computed from it.
+    - on close 4002 it shows the reason and does not reconnect;
+    - the spectrum's top frequency is `min(16000, ac.sampleRate / 2)`, and its label is computed from it;
+    - the backlog divides by `RATE / 1000`.
   - `music_portal.ino`'s bench kicks: period `music::kRate / 2`, envelope `music::kRate / 20`.
   - `net_audio.h`: `kHopQueueDepth` 16; its comment gives the bytes (16 x sizeof(Hop)).
-  - `portal_smoke.py`: `RATE = 22000`, `FRAME = 440`, URL `/ws?rate=22000`. Add a check that a socket
-    without the query is refused.
+  - `portal_smoke.py`:
+    - `RATE = 22000`, `FRAME = 440`, URL `/ws?rate=22000`;
+    - a new check: while a session streams, a second socket without the query is closed with 4002, and
+      the first keeps receiving stats.
 
-- [ ] **Step 4: Run them: they pass.** Also: `node` page tests via pytest, and
-  `(cd Arduino/music_portal && pio run -s)` exits 0. The `-DTRACKER_PROFILE` build exits 0 too.
+- [ ] **Step 4: Run them: they pass.** Also: `(cd Arduino/music_portal && pio run -s)` exits 0, and so does
+  the `-DTRACKER_PROFILE` build.
 
 - [ ] **Step 5: Commit** (`feat(portal): stream at 22 kHz; the board refuses pages of another rate`).
 
-### Task 4: Accuracy acceptance and docs
+### Task 3: Accuracy acceptance and docs
 
 **Files:**
 - Create: `spikes/music_beat/compare_rates.py`.
 - Modify: `CLAUDE.md`, `README.md`, `docs/superpowers/specs/2026-12-05-music-portal-design.md` (rate,
   hop, memory table, hop queue).
 
-- [ ] **Step 1: `compare_rates.py [--music DIR]`** (default `spikes/music_beat/music`):
-  - builds the 44.1 kHz `music_host` from master (`git archive master Arduino/music_3d tests/music_host.cpp`
-    into a temp dir) and the 22 kHz one from the worktree;
-  - runs `track` mode on each track, decoded by ffmpeg at each host's rate;
-  - prints the spec's table (beats, F +-70 ms, BPM) and the mean F.
+- [ ] **Step 1: `compare_rates.py --music DIR`** (required; the tracks are in the main checkout, see
+  Global Constraints):
+  - **Preflight:** every name in `beatlab.SONGS` has a file in DIR, and ffmpeg decodes each at both
+    rates. Otherwise exit 2, naming the missing or failed track.
+  - Builds the 44.1 kHz `music_host` from master (`git archive master Arduino/music_3d tests/music_host.cpp`
+    into a temp dir) and the 22 kHz one from the worktree.
+  - Runs `track` mode on each track, decoded by ffmpeg at each host's rate.
+  - Prints the spec's table (beats, F +-70 ms, BPM) and the mean F.
+  - A track with fewer than 3 beats at either rate fails explicitly (exit 1) instead of giving an
+    undefined BPM.
 
-- [ ] **Step 2: Run it.** Expected (spec Acceptance 2): mean F >= 0.98, every track >= 0.95, tempo within
-  2 BPM. If it misses, stop and report to the user with the table. Do not tune.
+- [ ] **Step 2: Run it.** Expected (spec Acceptance 2): exit 0, mean F >= 0.98, every track >= 0.95, tempo
+  within 2 BPM. If it misses, stop and report to the user with the table. Do not tune.
 
 - [ ] **Step 3: Docs.**
   - CLAUDE.md:
     - `music_3d` 22 kHz I2S, 220-frame DMA buffers;
-    - `music_portal` "int16 mono 22 kHz", `/ws?rate=22000`;
+    - `music_portal` "int16 mono 22 kHz", `/ws?rate=22000` (4002 on another rate);
     - the madmom framing gotcha becomes `zeros(219) ++ x`, frame i ends at sample i*220.
   - README: the page's numbers and "44.1 kHz" mentions.
-  - The portal spec: the memory table (measured on the board in Task 5) and the hop queue back to 16.
+  - The portal spec: the protocol, and the hop queue back to 16. The memory table is filled in Task 4.
 
 - [ ] **Step 4: Full suite once:** `.env/bin/pytest -q`. Expected: all pass.
 
 - [ ] **Step 5: Commit** (`docs(music): 22 kHz; rate comparison script`), with the table in the message.
 
-### Task 5: Board acceptance (with the user; controller only)
+### Task 4: Board acceptance (with the user; controller only)
 
 - [ ] Flash the `-DTRACKER_PROFILE` build over USB; read the bench. Expected: front half <= 2.0 ms, FFT
   difference vs portable at most 1e-5 of the peak.
@@ -315,6 +342,7 @@ assert got == [0, 660, 660, 110, 440, 220, 3_600 * 22_000 - 220, 2**31 - 1]
   at least 75 KB (today's 65 KB + 10 KB).
 - [ ] `tests/portal_smoke.py http://<ip>/` over USB, then a 10 s stream:
   - 0 overruns, 0 discontinuities, draw >= 45 fps;
+  - the rate-refusal check passes;
   - the takeover check is the known pre-existing failure.
 - [ ] Record the numbers in the portal spec's memory table. Commit.
 - [ ] The user streams from the phone on the tree's supply.
