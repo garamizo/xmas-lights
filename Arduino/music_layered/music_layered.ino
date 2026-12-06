@@ -38,7 +38,6 @@
 #endif
 #include "net_audio.h"
 #include "portal_server.h"
-#include "ota.h"
 
 #ifndef LED_PIN
 #define LED_PIN 13  // LED strip control pin; override with -DLED_PIN=N
@@ -127,7 +126,6 @@ static music::ShowStatus st;
 static bool boot_ok = false;     // every boot allocation succeeded: WiFi and the server may start
 static bool server_up = false;
 static int64_t next_server_try_us = 0;
-static int64_t server_up_us = 0;  // when portal_begin() succeeded (OTA keeps a new image kOtaKeepAfterUs later)
 static uint32_t shown_ip = 0;
 
 // Draw stats for the once-per-second line: frame intervals and event age (LEDs shown - frame arrival).
@@ -175,7 +173,6 @@ static void network_tick(int64_t now) {
   if (!server_up && now >= next_server_try_us) {
     server_up = portal_begin();  // prints its own error
     next_server_try_us = now + kServerRetryUs;
-    if (server_up) server_up_us = now;
     if (server_up && ramp_start_us < 0) {
       ramp_start_us = now;
       boot_stage(portal::BootStage::kServerUp, now);
@@ -183,11 +180,6 @@ static void network_tick(int64_t now) {
                     (int)(kRampUs / 1000000));
     }
   }
-}
-
-// /update and /version, and keeping a new image once it has run long enough (ota.h). Once per second.
-static void ota_step(int64_t now) {
-  if (server_up) ota_tick(portal_http_handle(), now, server_up_us);
 }
 
 static void boot_log_tick(int64_t now) {  // once per second (draw loop)
@@ -237,7 +229,6 @@ static void stats_tick(int64_t now) {
   burst_str_max = 0;
   stats_us = now;
   network_tick(now);
-  ota_step(now);
 }
 
 #ifdef DRAW_PROFILE
@@ -348,7 +339,6 @@ void setup() {
     ok = events && status && net_audio_begin(events, status);
   }
   boot_ok = ok;
-  ota_boot_guard();  // after the boot allocations (its timer must not fragment the heap before them)
   st = music::safe_status(esp_timer_get_time());
 
   FastLED.addLeds<WS2811, LED_PIN, RGB>(leds, NUM_LEDS).setCorrection(TypicalLEDStrip);
@@ -399,7 +389,6 @@ void setup() {
     const char* what = n_allocs > 0 && !allocs[n_allocs - 1].ok ? allocs[n_allocs - 1].what : "?";
     Serial.printf("music_layered: BOOT ALLOCATION FAILED (%s); largest free block %u bytes; no WiFi, no server, "
                   "no Alexa, playlist only\n", what, (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
-    ota_reject_if_pending();  // a new OTA image that cannot boot fully goes back to the previous one (restarts)
     ramp_start_us = esp_timer_get_time();  // no WiFi will start: nothing to protect
   } else {
     boot_stage(portal::BootStage::kWifiStarting, esp_timer_get_time());

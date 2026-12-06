@@ -99,7 +99,6 @@ pio *args:
       echo "  -DMUSIC_FAKE_I2S_FAIL=N  music_3d: the first N microphone inits fail (bring-up test)"
       echo "  -DSINRIC_STACK=N    music_layered: Sinric Pro task stack in bytes (default 8192)"
       echo "  -DNO_ALEXA          music_layered: build without Sinric Pro (diagnostic)"
-      echo "  -DLED_DITHER=0      music_layered: FastLED temporal dithering off (diagnostic; default 1: on)"
       echo "  -DFAKE_SINRIC_FAIL  music_layered: skip the Sinric start and report it failed (bring-up test)"
       echo "  -DPOWER_LIMIT_MA=N  music_layered: FastLED 5 V power cap in mA (default: none)"
       echo "  -DBURST_GAIN=X      music_layered: explosions' brightness scale (default 1.0)"
@@ -154,60 +153,6 @@ lights-music-layered *args:
     if [[ $# -eq 0 ]]; then exec {{just_executable()}} pio; fi
     port="$1"; shift
     exec {{just_executable()}} pio "$port" music_layered "$@"
-
-# Builds, POSTs firmware.bin to http://<ip>/update with OTA_PASSWORD from Arduino/common/credentials.h (or $OTA_KEY,
-# e.g. the old key while changing it), then waits until /version shows the new build kept (~30 s after its server
-# is up; an image that dies before then is rolled back on its next boot). The board must already run a music_layered
-# with OTA; the first one goes over USB.
-# Flash music_layered over WiFi: `just ota-music-layered <board-ip> [-D flags]`
-ota-music-layered *args:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    if [[ $# -eq 0 ]]; then echo "usage: just ota-music-layered <board-ip> [-D flags] (flags: just pio)"; exit 0; fi
-    ip="$1"; shift
-    PLATFORMIO_BUILD_FLAGS="$*" pio run -d Arduino/music_layered
-    build=Arduino/music_layered/.pio/build/nodemcu-32s
-    key=${OTA_KEY:-$(sed -n 's/^#define[[:space:]]*OTA_PASSWORD[[:space:]]*"\([^"]*\)".*/\1/p' Arduino/common/credentials.h)}
-    want=$(sha256sum "$build/firmware.elf" | cut -c1-64)
-    # About half the uploads stop dead after a few KB (cause unknown, see ota.cpp); the board drops a stalled one
-    # after 5 s. A good upload takes ~6-15 s: abort a stalled one after 10 s and try again. An HTTP error (wrong
-    # key, bad image) is final.
-    # Key check first: an empty POST gets 403 for a wrong key, 400 (no body) for the right one. (The board closes
-    # the connection on a refusal, so during a full upload curl sees a reset, not the 403.)
-    code=000
-    for try in 1 2 3; do
-      code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 5 -X POST -H "X-OTA-Key: $key" -H "Content-Length: 0" \
-        "http://$ip/update" 2>/dev/null || true)
-      if [[ "$code" == 403 ]]; then echo "error: the board refused the key (OTA_PASSWORD / OTA_KEY)" >&2; exit 1; fi
-      if [[ "$code" == 400 ]]; then break; fi
-      sleep 2
-    done
-    if [[ "$code" != 400 ]]; then echo "warning: key check got HTTP $code (board busy, unreachable, or older OTA build)"; fi
-    sent=0
-    for try in 1 2 3 4; do
-      echo "uploading to $ip (try $try of 4) ..."
-      rc=0
-      curl -sS --fail-with-body --max-time 120 --speed-limit 10000 --speed-time 10 -H "X-OTA-Key: $key" \
-        -H "Expect:" --data-binary "@$build/firmware.bin" "http://$ip/update" || rc=$?
-      if [[ $rc -eq 0 ]]; then sent=1; break; fi
-      if [[ $rc -eq 22 ]]; then echo "error: the board refused the upload" >&2; exit 1; fi
-      if [[ $try -lt 4 ]]; then sleep 8; fi
-    done
-    if [[ $sent -eq 0 ]]; then
-      # a lost "ok, restarting" reply looks like a failed try: the board may run the new build anyway
-      echo "no upload confirmed; checking what the board runs ..."
-    fi
-    echo "waiting for the board to run build ${want:0:12} and keep it ..."
-    for i in $(seq 1 60); do
-      got=$(curl -sS --max-time 3 "http://$ip/version" 2>/dev/null || true)
-      if [[ "$got" == "$want valid" || "$got" == "$want undefined" ]]; then
-        if [[ $sent -eq 1 ]]; then echo "ok: the board runs the new build (kept)"; else echo "ok: the board runs this build"; fi
-        exit 0
-      fi
-      sleep 2
-    done
-    echo "error: after 2 min the board reports '${got:-nothing}', not '$want valid' (rolled back, or still booting?)" >&2
-    exit 1
 
 # Live portal: a phone or laptop mic drives the simulated tree in the browser (the music_3d show, run in Python).
 # `just live-portal up [port]` starts it in the background (https on the tailnet, browsers open the mic only on https), `down` stops it. `up` runs `just setup` first if .env is missing or stale.

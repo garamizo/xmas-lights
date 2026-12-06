@@ -87,16 +87,9 @@ of every bulb, so the firmware can draw space-dependent patterns.
     `-DSONG_TEMPO_MS` (4000), `-DSONG_MIN_MS` (20000), `-DSONG_MAX_MS` (240000), `-DSONG_TEMPO_PCT` (8),
     `-DDRAW_PROFILE` (timing build: patterns, ordered crossfade pairs, bursts, compose and the slowest pair at
     boot before WiFi, then runs), `-DFORCE_PAIR=i,j` (the playlist alternates PATTERNS i and j, crossfades every
-    30 s even while music plays), `-DNO_ALEXA` (diagnostic: no Sinric), `-DLED_DITHER=0` (diagnostic: FastLED temporal dithering off), `-DFAKE_SINRIC_FAIL` (the Sinric start
+    30 s even while music plays), `-DNO_ALEXA` (diagnostic: no Sinric), `-DFAKE_SINRIC_FAIL` (the Sinric start
     reported failed). Host tests `tests/test_music_layered.py` (+ `tests/layered_host.cpp`); board checklist
-    `docs/music_layered_board_test.md`. `just lights-music-layered <port>`. OTA (`ota.h/.cpp`): `POST /update` (header `X-OTA-Key`:
-    `OTA_PASSWORD`, required in `credentials.h` to build) on the portal's server takes a firmware.bin into the other app
-    slot and restarts; `GET /version` gives the app ELF SHA-256 and the image state. A new image is kept 30 s after its
-    server is up (`verifyRollbackLater` + `ota_tick`), else the bootloader rolls back on the next boot; a failed heap
-    gate rolls back at once, and one not kept 2 min after boot (a hang) restarts into the previous image. `just ota-music-layered <ip> [-D flags]` checks the key, uploads with retries (~half the
-    uploads stall after a few KB, possibly the router, unconfirmed; the board drops a stalled one after 5 s) and waits for /version to
-    show the new build kept (`OTA_KEY=...` overrides the key). OTA'ing a build without `ota.cpp` locks OTA out (USB to
-    recover). The first OTA build goes over USB; opening the serial port resets this board.
+    `docs/music_layered_board_test.md`. `just lights-music-layered <port>`.
   - `common/` — shared by `patterns_3d`, `patterns_layered`, `patterns_1d`, `music_3d` and `music_layered` (`music_portal` uses only `credentials.h`): `alexa.h` (Alexa on/off + brightness,
     background WiFi, Sinric Pro in its own core-0 task; patterns run without WiFi; `music_layered` owns WiFi and
     calls `alexa_begin_sinric(max, stack, true)` instead: state-only, it reads `alexa_brightness()`,
