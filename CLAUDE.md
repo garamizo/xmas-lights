@@ -59,8 +59,24 @@ of every bulb, so the firmware can draw space-dependent patterns.
     `WIFI_POWER_8_5dBm`; both against brownouts on the tree's supply). `boot_log.h/.cpp` (host-tested): reset reason,
     furthest stage and uptime of the last 16 boots, kept in NVS (`Preferences`), printed at boot and at `/log`;
     no Alexa/Sinric; WiFi from `common/credentials.h`. `just lights-portal <port>`.
-  - `common/` — shared by `patterns_3d`, `patterns_layered`, `patterns_1d` and `music_3d` (`music_portal` uses only `credentials.h`): `alexa.h` (Alexa on/off + brightness,
-    background WiFi, Sinric Pro in its own core-0 task; patterns run without WiFi) and
+  - `music_layered/` — PlatformIO: `patterns_layered`'s playlist (headers from `../patterns_layered`, via
+    `-I`; `coordinates.h` only through `geometry.h`) with Alexa and `music_portal`'s phone streaming and tracker.
+    Compiles `music_portal`'s sources unchanged through one-line wrapper `.cpp` files (`net_audio`, `portal_core`,
+    `portal_server`, `boot_log`; `beat_tracker.cpp` from `../music_3d`); never edit them for this firmware. Its
+    pre-script `gen_page.py` regenerates `../music_portal/portal_page.h` (the copy `portal_server.cpp` includes)
+    with `music_portal/gen_page.py`'s `generate()`. `music_layered.ino` is `music_portal.ino`'s setup (boot
+    allocations first, boot log, WiFi with TX power, server retry, 3 s ramp, stats line) plus Alexa: state-only
+    `alexa_begin_sinric` after `WiFi.begin`; brightness each frame `min(boot ramp, Alexa level)`, Alexa's 100 % =
+    `LED_BRIGHTNESS`. Sinric Pro without TLS (`-DSINRICPRO_NOSSL` in its `platformio.ini` only: plain WebSocket,
+    messages HMAC-signed; a TLS handshake needs heap this firmware lacks). Boot log in NVS namespace `"mlayered"`.
+    The stats line adds `sinric <0/1> stack_free <B>`. Skeleton so far: beat events are drained and discarded.
+    Flags `-DLED_PIN`, `-DLED_BRIGHTNESS` (64), `-DBOOT_BRIGHTNESS` (8), `-DWIFI_TX_POWER`, `-DSILENCE_DBFS`,
+    `-DFRONT_DEG` (0), `-DSINRIC_STACK` (8192), `-DPOWER_LIMIT_MA` (FastLED 5 V cap, unset), `-DNO_ALEXA`
+    (diagnostic: no Sinric), `-DFAKE_SINRIC_FAIL` (the Sinric start reported failed). `just lights-music-layered <port>`.
+  - `common/` — shared by `patterns_3d`, `patterns_layered`, `patterns_1d`, `music_3d` and `music_layered` (`music_portal` uses only `credentials.h`): `alexa.h` (Alexa on/off + brightness,
+    background WiFi, Sinric Pro in its own core-0 task; patterns run without WiFi; `music_layered` owns WiFi and
+    calls `alexa_begin_sinric(max, stack, true)` instead: state-only, it reads `alexa_brightness()`,
+    `alexa_connected()`, `alexa_task()`) and
     `credentials.h` (`WIFI_SSID`, `WIFI_PASS`, `APP_KEY`, `APP_SECRET`, `LIGHT_ID`; gitignored,
     template `credentials.example.h`).
   - `strip_test/` — PlatformIO strip test: one 50-bulb block lit per second, color changes

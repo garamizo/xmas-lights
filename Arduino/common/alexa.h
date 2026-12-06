@@ -18,6 +18,7 @@ static std::atomic<uint32_t> alexa_state{(1u << 8) | 100u};
 static uint8_t alexa_max = 255;
 static bool alexa_state_only = false;
 static TaskHandle_t alexa_task_handle = nullptr;
+static std::atomic<bool> alexa_link{false};  // Sinric Pro connected (set by its task, read by the stats line)
 
 static uint32_t alexa_pack(bool power, int level) { return (power ? 1u << 8 : 0u) | (uint32_t)level; }
 static bool alexa_power_of(uint32_t s) { return s & (1u << 8); }
@@ -29,6 +30,7 @@ static uint8_t alexa_brightness() {
 }
 
 static TaskHandle_t alexa_task() { return alexa_task_handle; }
+static bool alexa_connected() { return alexa_link.load(); }
 
 static void alexa_apply() {
   if (!alexa_state_only) FastLED.setBrightness(alexa_brightness());
@@ -65,8 +67,8 @@ static bool alexa_begin_sinric(uint8_t max_brightness, uint32_t stack_bytes, boo
   light.onPowerState(alexa_on_power);
   light.onBrightness(alexa_on_brightness);
   light.onAdjustBrightness(alexa_on_adjust);
-  SinricPro.onConnected([] { Serial.println("Connected to SinricPro"); });
-  SinricPro.onDisconnected([] { Serial.println("Disconnected from SinricPro"); });
+  SinricPro.onConnected([] { alexa_link = true; Serial.println("Connected to SinricPro"); });
+  SinricPro.onDisconnected([] { alexa_link = false; Serial.println("Disconnected from SinricPro"); });
   SinricPro.restoreDeviceStates(true);
   SinricPro.begin(APP_KEY, APP_SECRET);
   // Connect attempts block for seconds (WebSockets TCP + TLS); keep them off the drawing core.
