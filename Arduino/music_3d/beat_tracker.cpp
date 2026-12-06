@@ -290,17 +290,10 @@ void DownbeatVote::reset() {
   beats_ = 0;
 }
 
-void DownbeatVote::on_frame(const float* feat, const float* mag) {
+void DownbeatVote::summarize(const float* feat, const float* mag, FrameSummary* out) {
   float bass = 0.f;
   for (int b = 0; b < model::bass_bands; b++) bass += feat[kBands + b];
-  if (bass_left_ > 0) {
-    bass_cur_ += bass;
-    bass_left_--;
-  }
-  bass_hist_[0] = bass_hist_[1];
-  bass_hist_[1] = bass_hist_[2];
-  bass_hist_[2] = bass;
-
+  out->bass = bass;
   float e[kPc] = {0};
   float total = 0.f;
   for (int k = 0; k < kBins; k++) {
@@ -310,8 +303,21 @@ void DownbeatVote::on_frame(const float* feat, const float* mag) {
     e[pc] += p;
     total += p;
   }
-  if (total > 0.f)
-    for (int c = 0; c < kPc; c++) seg_sum_[c] += e[c] / total;
+  out->has_chroma = total > 0.f;
+  for (int c = 0; c < kPc; c++) out->chroma[c] = out->has_chroma ? e[c] / total : 0.f;
+}
+
+void DownbeatVote::on_frame(const FrameSummary& f) {
+  const float bass = f.bass;
+  if (bass_left_ > 0) {
+    bass_cur_ += bass;
+    bass_left_--;
+  }
+  bass_hist_[0] = bass_hist_[1];
+  bass_hist_[1] = bass_hist_[2];
+  bass_hist_[2] = bass;
+  if (f.has_chroma)
+    for (int c = 0; c < kPc; c++) seg_sum_[c] += f.chroma[c];
   seg_n_++;
 }
 
@@ -383,38 +389,43 @@ constexpr int kShortGapMax = 44100;    // samples (1 s)
 constexpr int64_t kStormWindowUs = 10000000;
 }  // namespace
 
-void BeatTracker::full_reset() {
-  fe_.reset_ring();
-  fe_.reset_diff();
-  net_.reset();
-  dbn_.reset();
-  vote_.reset();
-  have_beat_ = false;
-  last_beat_frame_ = 0;
-  act_ = 0;
-  conf_.full_reset();
-  gap_n_ = 0;
-  gap_pos_ = 0;
-  stats_.full_resets++;
-}
-
-void BeatTracker::discontinuity(uint32_t lost, int64_t t_us) {
+GapAction TrackerFront::discontinuity(uint32_t lost, int64_t t_us) {
   stats_.count++;
   gap_t_us_[gap_pos_] = t_us;
   gap_pos_ = (gap_pos_ + 1) % 10;
   if (gap_n_ < 10) gap_n_++;
   const bool storm = gap_n_ == 10 && t_us - gap_t_us_[gap_pos_] <= kStormWindowUs;  // oldest of the ten
-  if (lost > (uint32_t)kShortGapMax || storm) {
-    full_reset();
-    return;
-  }
   fe_.reset_ring();
   fe_.reset_diff();
-  dbn_.skip_frames((lost + kHop / 2) / kHop);
-  vote_.on_gap();
-  // No score may span the missing frames; the stop gate's 100 ms window restarts. C, R, s, calm, the
-  // counts, ref, stopped and the stop's start frame stay (the frame counter advanced).
-  conf_.on_short_gap();
+  GapAction g;
+  if (lost > (uint32_t)kShortGapMax || storm) {
+    gap_n_ = 0;
+    gap_pos_ = 0;
+    stats_.full_resets++;
+    g.kind = GapAction::kFull;
+  } else {
+    g.kind = GapAction::kShort;
+    g.frames = (lost + kHop / 2) / kHop;
+  }
+  return g;
+}
+
+void TrackerBack::apply_gap(const GapAction& g) {
+  if (g.kind == GapAction::kFull) {
+    net_.reset();
+    dbn_.reset();
+    vote_.reset();
+    have_beat_ = false;
+    last_beat_frame_ = 0;
+    act_ = 0;
+    conf_.full_reset();
+  } else if (g.kind == GapAction::kShort) {
+    dbn_.skip_frames(g.frames);
+    vote_.on_gap();
+    // No score may span the missing frames; the stop gate's 100 ms window restarts. C, R, s, calm, the
+    // counts, ref, stopped and the stop's start frame stay (the frame counter advanced).
+    conf_.on_short_gap();
+  }
 }
 
 void BeatConfidence::full_reset() {
@@ -536,7 +547,7 @@ void BeatConfidence::score_beat(uint32_t c, uint32_t f, uint32_t f0) {
   else if (sure_ >= 2) calm_ = false;   // quick to regain it
 }
 
-bool BeatTracker::push_hop(const float* x441, int64_t t_end_us, BeatEvent* out) {
+void TrackerFront::step(const float* x441, int64_t t_end_us, FrontFrame* out) {
   PROF_START;
   float hp[kHop], buf[kHop];
   double ss = 0;
@@ -551,7 +562,6 @@ bool BeatTracker::push_hop(const float* x441, int64_t t_end_us, BeatEvent* out) 
     hp[i] = v;
     ss += (double)v * v;
   }
-  reported_ = false;
   hop_ms_last_ = hop_ms_[level_pos_] = (float)(ss / kHop);
   level_pos_ = (level_pos_ + 1) % kLevelHops;
   if (level_n_ < kLevelHops) level_n_++;
@@ -563,7 +573,6 @@ bool BeatTracker::push_hop(const float* x441, int64_t t_end_us, BeatEvent* out) 
   if (gate && !gate_open_) gate_opened_us_ = t_end_us;
   else if (!gate && gate_open_) gate_closed_us_ = t_end_us;
   gate_open_ = gate;
-  conf_.stop_step(dbn_.frame(), hop_ms_last_);
 
   if (cfg_.agc && gate_open_) {  // frozen while the gate is closed
     float want = -20.0f - level_db_;
@@ -575,8 +584,19 @@ bool BeatTracker::push_hop(const float* x441, int64_t t_end_us, BeatEvent* out) 
   for (int i = 0; i < kHop; i++) buf[i] = hp[i] * g;
   PROF_MARK(0);
   fe_.push_hop(buf);
+  memcpy(out->feat, fe_.features(), sizeof out->feat);
+  DownbeatVote::summarize(fe_.features(), fe_.mag(), &out->vote);
+  out->hop_ms = hop_ms_last_;
+  out->gate_open = gate_open_;
+  out->t_end_us = t_end_us;
   PROF_MARK(1);
-  act_ = net_.step(fe_.features());
+}
+
+bool TrackerBack::step(const FrontFrame& in, BeatEvent* out) {
+  PROF_START;
+  reported_ = false;
+  conf_.stop_step(dbn_.frame(), in.hop_ms);
+  act_ = net_.step(in.feat);
   PROF_MARK(2);
   const uint32_t f = dbn_.frame();
   const bool beat = dbn_.step(act_);
@@ -588,16 +608,16 @@ bool BeatTracker::push_hop(const float* x441, int64_t t_end_us, BeatEvent* out) 
     last_beat_frame_ = f;
     have_beat_ = true;
     reported_ = true;
-    emit = gate_open_ && !conf_.stopped();  // the vote above already counted this beat
+    emit = in.gate_open && !conf_.stopped();  // the vote above already counted this beat
     if (emit) {
-      out->t_us = t_end_us;
+      out->t_us = in.t_end_us;
       out->frame = f;
       out->downbeat = down;
       out->strength = conf_.strength();
       out->period_s = period;
     }
   }
-  vote_.on_frame(fe_.features(), fe_.mag());
+  vote_.on_frame(in.vote);
   conf_.update(f, act_, beat);
   PROF_MARK(4);
   return emit;

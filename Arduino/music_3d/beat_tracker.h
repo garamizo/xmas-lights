@@ -96,7 +96,21 @@ class DownbeatVote {
  public:
   DownbeatVote() { reset(); }
   void reset();
-  void on_frame(const float* feat162, const float* mag1024);
+  static constexpr int kPc = 12;
+  // The per-frame input, reduced from the frame alone (the tracker's front half computes it, so the
+  // 1024-bin spectrum never has to cross to the back half): bass onset and the normalised chroma.
+  struct FrameSummary {
+    float bass;
+    float chroma[kPc];  // energy share per pitch class; valid when has_chroma
+    bool has_chroma;    // the chroma bins held any energy
+  };
+  static void summarize(const float* feat162, const float* mag1024, FrameSummary* out);
+  void on_frame(const FrameSummary& f);
+  void on_frame(const float* feat162, const float* mag1024) {
+    FrameSummary f;
+    summarize(feat162, mag1024, &f);
+    on_frame(f);
+  }
   bool on_beat(uint32_t frame);  // true = this beat is a downbeat
   // A short gap in the audio: beats and votes stay, but the partial per-frame accumulators the gap
   // corrupts are cleared (bass history and the bass window in progress, the chroma segment in progress).
@@ -105,7 +119,6 @@ class DownbeatVote {
   int meter() const { return meter_; }
 
  private:
-  static constexpr int kPc = 12;
   float bass_hist_[3];      // bass onset of the last 3 frames (oldest first)
   float bass_cur_ = 0;      // bass strength of the latest beat, still collecting frames f..f+2
   int bass_left_ = 0;       // frames still to add to bass_cur_
@@ -197,55 +210,46 @@ class BeatConfidence {
   void score_beat(uint32_t c, uint32_t f, uint32_t f0);
 };
 
-// Audio hops -> beat events: FrontEnd -> BeatNet -> BeatDBN -> DownbeatVote.
-// The object is ~80 kB (FrontEnd ~29 kB, BeatDBN ~45 kB, BeatConfidence ~5 kB): on the board it is
-// heap-allocated once in audio_reserve() (never a static: it overflows .bss; never on a task stack).
-class BeatTracker {
- public:
-  explicit BeatTracker(const TrackerConfig& cfg) : cfg_(cfg), conf_(cfg.stop_gate) {}
-  // One 441-sample hop ending at t_end_us. Returns true when *out holds an event.
-  bool push_hop(const float* x441, int64_t t_end_us, BeatEvent* out);
-  // Audio was lost before the next hop (t_us = capture time of the loss). lost <= 44100 samples: short
-  // reset (frame ring and difference state cleared, the frame counter advances by round(lost / 441),
-  // LSTM, DBN and vote kept apart from the vote's partial accumulators). More than that, or the 10th
-  // discontinuity within 10 s of capture time: full reset (LSTM, DBN, min-interval rule, vote, beat
-  // period; the 10 s window restarts). Level meter, AGC gain and DC filter state are signal state and
-  // survive. Board-side queue flushing is the caller's job.
-  void discontinuity(uint32_t lost_samples, int64_t t_us);
-  const DiscontinuityStats& stats() const { return stats_; }
-  float activation() const { return act_; }
-  float level_dbfs() const { return level_db_; }  // RMS of the last 25 hops (250 ms), -120 floor
-  float gain_db() const { return cfg_.agc ? gain_db_ : cfg_.fixed_gain_db; }
-  bool gate_open() const { return gate_open_; }   // false until the first hop
-  const FrontEnd& front() const { return fe_; }
-  const BeatNet& net() const { return net_; }
-  const BeatDBN& dbn() const { return dbn_; }
-  const DownbeatVote& vote() const { return vote_; }
+constexpr int64_t kNoEdgeUs = std::numeric_limits<int64_t>::min();
 
-  // Beat confidence, stop gate and gate edges (spec "Beat confidence, stop gate and calm show").
-  bool calm() const { return conf_.calm(); }        // low beat confidence: the calm show (starts true)
-  bool stopped() const { return conf_.stopped(); }  // the music suddenly stopped (no events while true)
-  bool ended() const { return conf_.ended(); }      // stopped for more than 2 s
-  float contrast() const { return conf_.contrast(); }
-  float periodicity() const { return conf_.periodicity(); }
-  float strength() const { return conf_.strength(); }
-  const BeatConfidence& confidence() const { return conf_; }
-  // Capture times (t_end_us of the hop) of the silence gate's last reopen and close; kNoEdge before the first.
-  static constexpr int64_t kNoEdge = std::numeric_limits<int64_t>::min();
+// The back half's share of a discontinuity (decided by the front half, which keeps the gap history).
+struct GapAction {
+  enum Kind : uint8_t { kNone, kShort, kFull } kind = kNone;
+  uint32_t frames = 0;  // kShort: DBN frames to skip
+};
+
+// One hop through the front half: everything the back half needs. The tracker is split in two halves that
+// share no state, so the portal can run them on two cores with this message between them.
+struct FrontFrame {
+  float feat[kFeatures];
+  DownbeatVote::FrameSummary vote;
+  float hop_ms;     // mean square of the hop (high-passed, pre-gain): the stop gate's input
+  bool gate_open;   // the silence gate after this hop
+  int64_t t_end_us;
+  GapAction gap;    // applied by the back half before this frame (the portal pipeline; see BeatTracker)
+};
+
+// Front half: DC high-pass, level meter, silence gate, AGC, front end, the vote's frame summary; the
+// discontinuity history and its counters. ~30 kB.
+class TrackerFront {
+ public:
+  explicit TrackerFront(const TrackerConfig& cfg) : cfg_(cfg) {}
+  void step(const float* x441, int64_t t_end_us, FrontFrame* out);  // out->gap is left untouched
+  // The front half of BeatTracker::discontinuity (frame ring, difference state, gap history, counters);
+  // returns what the back half must do.
+  GapAction discontinuity(uint32_t lost_samples, int64_t t_us);
+  const DiscontinuityStats& stats() const { return stats_; }
+  float level_dbfs() const { return level_db_; }
+  float gain_db() const { return cfg_.agc ? gain_db_ : cfg_.fixed_gain_db; }
+  bool gate_open() const { return gate_open_; }
   int64_t gate_opened_us() const { return gate_opened_us_; }
   int64_t gate_closed_us() const { return gate_closed_us_; }
-  // Observation (host tests, status): the last hop's state.
-  bool reported() const { return reported_; }   // the DBN reported a beat for the last hop (emitted or not)
-  float hop_ms() const { return hop_ms_last_; } // mean square of the last hop (high-passed, pre-gain)
+  float hop_ms() const { return hop_ms_last_; }
+  const FrontEnd& front() const { return fe_; }
 
  private:
   TrackerConfig cfg_;
   FrontEnd fe_;
-  BeatNet net_;
-  BeatDBN dbn_;
-  DownbeatVote vote_;
-  void full_reset();
-  float act_ = 0;
   static constexpr int kLevelHops = 25;
   float hop_ms_[kLevelHops] = {0};  // mean square of each of the last hops (high-passed, pre-gain)
   int level_pos_ = 0;
@@ -257,14 +261,83 @@ class BeatTracker {
   int64_t gap_t_us_[10] = {0};  // capture times of the last discontinuities (ring)
   int gap_pos_ = 0, gap_n_ = 0;
   DiscontinuityStats stats_;
+  int64_t gate_opened_us_ = kNoEdgeUs, gate_closed_us_ = kNoEdgeUs;
+  float hop_ms_last_ = 0;
+};
+
+// Back half: stop gate, LSTM, DBN, downbeat vote, beat confidence. ~51 kB.
+class TrackerBack {
+ public:
+  explicit TrackerBack(const TrackerConfig& cfg) : conf_(cfg.stop_gate) {}
+  bool step(const FrontFrame& in, BeatEvent* out);  // in.gap is not applied here: see apply_gap
+  void apply_gap(const GapAction& g);
+  float activation() const { return act_; }
+  const BeatNet& net() const { return net_; }
+  const BeatDBN& dbn() const { return dbn_; }
+  const DownbeatVote& vote() const { return vote_; }
+  const BeatConfidence& confidence() const { return conf_; }
+  bool reported() const { return reported_; }
+
+ private:
+  BeatNet net_;
+  BeatDBN dbn_;
+  DownbeatVote vote_;
+  float act_ = 0;
   uint32_t last_beat_frame_ = 0;
   bool have_beat_ = false;
-
-  // Silence-gate edges and last-hop observations.
-  int64_t gate_opened_us_ = kNoEdge, gate_closed_us_ = kNoEdge;
-  float hop_ms_last_ = 0;
   bool reported_ = false;
   BeatConfidence conf_;
+};
+
+// Audio hops -> beat events: the front half, then the back half, in sequence (host, music_3d). The portal
+// runs the two halves on two cores instead (portal_core.h). ~81 kB (FrontEnd ~29 kB, BeatDBN ~45 kB,
+// BeatConfidence ~5 kB): on the board it is heap-allocated once (never a static: it overflows .bss; never
+// on a task stack).
+class BeatTracker {
+ public:
+  explicit BeatTracker(const TrackerConfig& cfg) : front_(cfg), back_(cfg) {}
+  // One 441-sample hop ending at t_end_us. Returns true when *out holds an event.
+  bool push_hop(const float* x441, int64_t t_end_us, BeatEvent* out) {
+    front_.step(x441, t_end_us, &frame_);
+    return back_.step(frame_, out);
+  }
+  // Audio was lost before the next hop (t_us = capture time of the loss). lost <= 44100 samples: short
+  // reset (frame ring and difference state cleared, the frame counter advances by round(lost / 441),
+  // LSTM, DBN and vote kept apart from the vote's partial accumulators). More than that, or the 10th
+  // discontinuity within 10 s of capture time: full reset (LSTM, DBN, min-interval rule, vote, beat
+  // period; the 10 s window restarts). Level meter, AGC gain and DC filter state are signal state and
+  // survive. Board-side queue flushing is the caller's job. Both halves act at once.
+  void discontinuity(uint32_t lost_samples, int64_t t_us) { back_.apply_gap(front_.discontinuity(lost_samples, t_us)); }
+  const DiscontinuityStats& stats() const { return front_.stats(); }
+  float activation() const { return back_.activation(); }
+  float level_dbfs() const { return front_.level_dbfs(); }  // RMS of the last 25 hops (250 ms), -120 floor
+  float gain_db() const { return front_.gain_db(); }
+  bool gate_open() const { return front_.gate_open(); }     // false until the first hop
+  const FrontEnd& front() const { return front_.front(); }
+  const BeatNet& net() const { return back_.net(); }
+  const BeatDBN& dbn() const { return back_.dbn(); }
+  const DownbeatVote& vote() const { return back_.vote(); }
+
+  // Beat confidence, stop gate and gate edges (spec "Beat confidence, stop gate and calm show").
+  bool calm() const { return back_.confidence().calm(); }        // low beat confidence: the calm show (starts true)
+  bool stopped() const { return back_.confidence().stopped(); }  // the music suddenly stopped (no events while true)
+  bool ended() const { return back_.confidence().ended(); }      // stopped for more than 2 s
+  float contrast() const { return back_.confidence().contrast(); }
+  float periodicity() const { return back_.confidence().periodicity(); }
+  float strength() const { return back_.confidence().strength(); }
+  const BeatConfidence& confidence() const { return back_.confidence(); }
+  // Capture times (t_end_us of the hop) of the silence gate's last reopen and close; kNoEdge before the first.
+  static constexpr int64_t kNoEdge = kNoEdgeUs;
+  int64_t gate_opened_us() const { return front_.gate_opened_us(); }
+  int64_t gate_closed_us() const { return front_.gate_closed_us(); }
+  // Observation (host tests, status): the last hop's state.
+  bool reported() const { return back_.reported(); }  // the DBN reported a beat for the last hop (emitted or not)
+  float hop_ms() const { return front_.hop_ms(); }    // mean square of the last hop (high-passed, pre-gain)
+
+ private:
+  TrackerFront front_;
+  TrackerBack back_;
+  FrontFrame frame_;
 };
 
 }  // namespace music

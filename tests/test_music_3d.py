@@ -1091,3 +1091,23 @@ def test_core_has_no_board_includes():
     for name in ("stream_hops.h", "portal_core.h", "portal_core.cpp"):
         hits = [ln for ln in (ROOT / "Arduino" / "music_portal" / name).read_text().splitlines() if bad.search(ln)]
         assert not hits, (name, hits)
+
+
+@needs_cxx
+@pytest.mark.parametrize("gaps", [
+    {},                                                          # no gap
+    dict(gap_at=300, gap_every=400, gap_count=3, lost=441 * 3),  # short gaps
+    dict(gap_at=500, lost=50000),                                # a long gap: full reset
+    dict(gap_at=200, gap_every=60, gap_count=11, lost=441),      # a storm: the 10th is a full reset
+])
+def test_split_pipeline_matches_sequential(host, fix, gaps):
+    """The portal runs the tracker's front half (core 0) and back half (core 1) with frames in flight
+    between them; with the back half's share of each gap carried in the next frame, every lag gives
+    exactly the sequential tracker's activations, events, DBN frames and confidence."""
+    x = music.synth_clip(int(fix["seed"]))
+    x = x[: len(x) // music.HOP * music.HOP]
+    want = music.run_host(host, "pipe", x, cols=8, **gaps)
+    assert want[:, 1].sum() >= 10  # the clip has beats
+    for lag in (0, 1, 3, 8):
+        got = music.run_host(host, "pipe", x, cols=8, lag=lag, **gaps)
+        assert np.array_equal(got, want), (lag, np.argwhere(got != want)[:3])

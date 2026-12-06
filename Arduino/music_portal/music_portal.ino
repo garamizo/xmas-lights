@@ -72,7 +72,8 @@ static void network_tick(int64_t now) {
 
 static void stats_tick(int64_t now) {
   portal::BoardStats b = {};
-  net_audio_board_stats(&b);
+  float front_ms = 0, back_ms = 0;
+  net_audio_board_stats(&b, &front_ms, &back_ms);
   float fmax = 0;
   for (int i = 0; i < n_frames; i++) fmax = std::max(fmax, frame_ms[i]);
   const float fps = n_frames * 1e6f / (float)(now - stats_us);
@@ -80,10 +81,11 @@ static void stats_tick(int64_t now) {
   const float ap95 = percentile(age_ms, n_ages, 0.95f);
   portal_set_draw_stats(b, fps, fp99, fmax, ap95);
   const portal::Snapshot s = net_audio_snapshot();
-  Serial.printf("audio: gen %u pos %u, hop %.2f/%.2f ms (mean/max), overruns %u, queue peak %u, ring overflow %u, "
+  Serial.printf("audio: gen %u pos %u, hop %.2f/%.2f ms (mean/max; front %.2f core 0, back %.2f core 1), overruns %u, queue peak %u, ring overflow %u, "
                 "level %.1f dBFS, gain %.1f dB, gate %d calm %d stop %d, meter %d, disc %u (full %u), stack free %u B | "
                 "draw: %.1f fps, p99 %.1f ms, max %.1f ms, age p95 %.1f ms (%d) | heap %u min %u largest %u\n",
-                (unsigned)s.gen, (unsigned)s.processed, b.hop_mean_ms, b.hop_max_ms, (unsigned)b.overruns,
+                (unsigned)s.gen, (unsigned)s.processed, b.hop_mean_ms, b.hop_max_ms, front_ms, back_ms,
+                (unsigned)b.overruns,
                 (unsigned)b.queue_peak, (unsigned)b.ring_overflow, s.level_dbfs, s.gain_db, s.gate, s.calm,
                 s.stopped, s.meter, (unsigned)s.discontinuities, (unsigned)s.full_resets, (unsigned)b.stack_free,
                 fps, fp99, fmax, ap95, n_ages, (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMinFreeHeap(),
@@ -97,7 +99,8 @@ static inline uint8_t to8(float v) { return (uint8_t)(v * 255.f + 0.5f); }  // v
 
 #ifdef TRACKER_PROFILE
 // Timing test (-DTRACKER_PROFILE): 10 s of synthetic music (noise kicks at 120 bpm over quiet noise)
-// through a temporary tracker before WiFi starts, so nothing else competes for the CPU.
+// through a temporary tracker, both halves in sequence on one core, nothing else competing for the CPU.
+// A timing build only: it stops after the report (its buffers leave too little heap for WiFi).
 namespace music { extern int64_t g_prof_us[5]; }
 static void tracker_bench() {
   printf("bench: CPU %u MHz, free heap %u, largest block %u\n", (unsigned)getCpuFrequencyMhz(),
@@ -158,9 +161,12 @@ static void tracker_bench() {
 void setup() {
 #ifdef TRACKER_PROFILE
   tracker_bench();
+  printf("bench: done (timing build: no WiFi, no show)\n");
+  for (;;) delay(1000);
 #endif
-  // Boot allocations first, in this order, before anything (Serial, WiFi) can fragment the heap: tracker
-  // (~80 kB contiguous), hop queue, telemetry queue, receive buffer, send buffer, audio task.
+  // Boot allocations first, in this order, before anything (Serial, WiFi) can fragment the heap: the tracker's
+  // back and front halves, the consumers, hop, frame and telemetry queues, receive and send buffers, the two
+  // audio tasks.
   const unsigned free_before = ESP.getFreeHeap();
   const unsigned largest_before = heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);
   bool ok = net_audio_reserve() && portal_reserve();

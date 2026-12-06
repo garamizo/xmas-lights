@@ -23,7 +23,8 @@
 //   json      in: ignored. out: text, not floats: the decimal length returned by stats_json, a newline, then the
 //             JSON of a fixed example (3 records, see test_stats_json_roundtrip). option cap=<int> (default 4096)
 //             is the buffer size.
-//   options: seed=<int> max=<int> cap=<int>. Unknown keys and modes exit with code 2.
+//             option lag=<int>: the two stages with frames in flight (see the mode's code).
+//   options: seed=<int> max=<int> cap=<int> lag=<int>. Unknown keys and modes exit with code 2.
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -74,7 +75,7 @@ int main(int argc, char** argv) {
     return 2;
   }
   const char* mode = argv[1];
-  long seed = 1, max_len = 2048, cap = 4096;
+  long seed = 1, max_len = 2048, cap = 4096, lag = -1;
   for (int i = 4; i < argc; i++) {
     const char* eq = strchr(argv[i], '=');
     const size_t n = eq ? (size_t)(eq - argv[i]) : 0;
@@ -82,6 +83,7 @@ int main(int argc, char** argv) {
     if (n == 4 && !strncmp(argv[i], "seed", n)) seed = atol(v);
     else if (n == 3 && !strncmp(argv[i], "max", n)) max_len = atol(v);
     else if (n == 3 && !strncmp(argv[i], "cap", n)) cap = atol(v);
+    else if (n == 3 && !strncmp(argv[i], "lag", n)) lag = atol(v);
     else { fprintf(stderr, "unknown option %s\n", argv[i]); return 2; }
   }
   if (max_len < 1 || max_len > portal::kMaxFrameSamples) { fprintf(stderr, "max out of range\n"); return 2; }
@@ -156,10 +158,32 @@ int main(int argc, char** argv) {
       float v = nearbyintf(in[1 + i] * 32768.f);
       q[i] = (int16_t)(v < -32768.f ? -32768.f : v > 32767.f ? 32767.f : v);
     }
-    music::BeatTracker* trk = new music::BeatTracker(music::TrackerConfig());
-    portal::HopConsumer hc(trk, music::TrackerConfig(), host_now_us);
+    music::TrackerFront* front = new music::TrackerFront(music::TrackerConfig());
+    music::TrackerBack* back = new music::TrackerBack(music::TrackerConfig());
+    portal::HopConsumer hc(front, back, music::TrackerConfig(), host_now_us);
+    // lag >= 0: the board's two stages instead, up to `lag` frames in flight between them; the back stage
+    // sees the live generation at the time it runs, and a row is written when it consumes the frame
+    // (a hop the front stage refuses gets its row at once).
+    portal::FrontConsumer fc(front, music::TrackerConfig(), host_now_us);
+    portal::BackConsumer bc(back, music::TrackerConfig(), host_now_us);
+    std::vector<portal::Frame> fifo;
     uint32_t live = 0;
     size_t cur = 0;
+    auto put_row = [&](const portal::Consumed& c, const portal::Snapshot& s) {
+      const float row[10] = {c.processed ? 1.f : 0.f, c.new_session ? 1.f : 0.f, c.emitted ? 1.f : 0.f,
+                             (float)s.discontinuities, (float)s.full_resets,
+                             c.emitted ? (float)c.ev.frame : 0.f, c.emitted && c.ev.downbeat ? 1.f : 0.f,
+                             c.emitted ? c.ev.period_s : 0.f, (float)s.meter, (float)s.processed};
+      out.insert(out.end(), row, row + 10);
+    };
+    auto drain = [&](size_t keep) {
+      while (fifo.size() > keep) {
+        const portal::Frame f = fifo.front();
+        fifo.erase(fifo.begin());
+        const portal::Consumed c = bc.consume(f, live);
+        put_row(c, bc.snapshot());
+      }
+    };
     for (size_t i = 1 + n; i + 3 <= in.size(); i += 3) {
       const int kind = (int)in[i];
       const uint32_t a = (uint32_t)in[i + 1], b = (uint32_t)in[i + 2];
@@ -176,16 +200,23 @@ int main(int argc, char** argv) {
         h.end_pos = (uint32_t)cur;
         h.t_end_us = (int64_t)cur * 1000000 / portal::kRate;
         h.arrival_us = h.t_end_us;
-        const portal::Consumed c = hc.consume(h, live);
-        const portal::Snapshot s = hc.snapshot();
-        const float row[10] = {c.processed ? 1.f : 0.f, c.new_session ? 1.f : 0.f, c.emitted ? 1.f : 0.f,
-                              (float)s.discontinuities, (float)s.full_resets,
-                              c.emitted ? (float)c.ev.frame : 0.f, c.emitted && c.ev.downbeat ? 1.f : 0.f,
-                              c.emitted ? c.ev.period_s : 0.f, (float)s.meter, (float)s.processed};
-        out.insert(out.end(), row, row + 10);
+        if (lag < 0) {
+          const portal::Consumed c = hc.consume(h, live);
+          put_row(c, hc.snapshot());
+        } else {
+          static portal::Frame f;
+          if (fc.consume(h, live, &f)) {
+            fifo.push_back(f);
+            drain((size_t)lag);
+          } else {
+            put_row(portal::Consumed{}, bc.snapshot());
+          }
+        }
       } else { fprintf(stderr, "bad record kind\n"); return 2; }
     }
-    delete trk;
+    drain(0);
+    delete front;
+    delete back;
   } else if (!strcmp(mode, "json")) {
     portal::Snapshot s = {};
     s.gen = 3; s.processed = 1234; s.level_dbfs = -23.5f; s.gain_db = 6.f;

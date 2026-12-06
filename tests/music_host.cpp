@@ -90,7 +90,7 @@ int main(int argc, char** argv) {
   }
   const char* mode = argv[1];
   music::TrackerConfig cfg;
-  long gap_at = -1, lost = 0, gap_every = 1, gap_count = 1;
+  long gap_at = -1, lost = 0, gap_every = 1, gap_count = 1, lag = -1;
   for (int i = 4; i < argc; i++) {
     const char* eq = strchr(argv[i], '=');
     const size_t n = eq ? (size_t)(eq - argv[i]) : 0;
@@ -104,6 +104,7 @@ int main(int argc, char** argv) {
     else if (n == 4 && !strncmp(argv[i], "lost", n)) lost = atol(v);
     else if (n == 9 && !strncmp(argv[i], "gap_every", n)) gap_every = atol(v);
     else if (n == 9 && !strncmp(argv[i], "gap_count", n)) gap_count = atol(v);
+    else if (n == 3 && !strncmp(argv[i], "lag", n)) lag = atol(v);
     else { fprintf(stderr, "unknown option %s\n", argv[i]); return 2; }
   }
   std::vector<float> in = read_f32(argv[2]);
@@ -262,6 +263,58 @@ int main(int argc, char** argv) {
       for (int k = 0; k < music::kBands; k++) d += trk.front().features()[music::kBands + k];
       row(d);
     }
+  } else if (!strcmp(mode, "pipe")) {
+    // Gaps as in "gap" mode. lag < 0: the whole BeatTracker in sequence. lag >= 0: TrackerFront and
+    // TrackerBack as two stages with up to `lag` frames in flight between them (the portal's two cores),
+    // the back half's share of a gap carried in the next frame. Row per hop, in the back half's order:
+    // activation, emitted, event frame, downbeat, DBN frame, calm, stopped, beats voted.
+    static music::BeatTracker trk(cfg);
+    static music::TrackerFront front(cfg);
+    static music::TrackerBack back(cfg);
+    static std::vector<music::FrontFrame> fifo;
+    music::GapAction pending;
+    const size_t t = in.size() / music::kHop;
+    auto row = [&](float act, bool emitted, const music::BeatEvent& ev, const music::BeatDBN& dbn, bool calm,
+                   bool stopped, int beats) {
+      out.push_back(act);
+      out.push_back(emitted ? 1.f : 0.f);
+      out.push_back(emitted ? (float)ev.frame : -1.f);
+      out.push_back(emitted && ev.downbeat ? 1.f : 0.f);
+      out.push_back((float)dbn.frame());
+      out.push_back(calm ? 1.f : 0.f);
+      out.push_back(stopped ? 1.f : 0.f);
+      out.push_back((float)beats);
+    };
+    auto drain = [&](size_t keep) {
+      while (fifo.size() > keep) {
+        const music::FrontFrame f = fifo.front();
+        fifo.erase(fifo.begin());
+        back.apply_gap(f.gap);
+        music::BeatEvent ev{};
+        const bool e = back.step(f, &ev);
+        row(back.activation(), e, ev, back.dbn(), back.confidence().calm(), back.confidence().stopped(),
+            back.vote().beats());
+      }
+    };
+    for (size_t i = 0; i < t; i++) {
+      const bool gap = gap_at >= 0 && (long)i >= gap_at && ((long)i - gap_at) % gap_every == 0 &&
+                       ((long)i - gap_at) / gap_every < gap_count;
+      music::BeatEvent ev{};
+      if (lag < 0) {
+        if (gap) trk.discontinuity((uint32_t)lost, (int64_t)i * 10000);
+        const bool e = trk.push_hop(&in[i * music::kHop], (int64_t)(i + 1) * 10000, &ev);
+        row(trk.activation(), e, ev, trk.dbn(), trk.calm(), trk.stopped(), trk.vote().beats());
+      } else {
+        if (gap) pending = front.discontinuity((uint32_t)lost, (int64_t)i * 10000);
+        music::FrontFrame f;
+        front.step(&in[i * music::kHop], (int64_t)(i + 1) * 10000, &f);
+        f.gap = pending;
+        pending = music::GapAction{};
+        fifo.push_back(f);
+        drain((size_t)lag);
+      }
+    }
+    drain(0);
   } else if (!strcmp(mode, "clock")) {
     static music::SampleClock clk;
     music::HopAssembler hop;

@@ -105,9 +105,18 @@ SinricPro dependency):
 
 | Task | Core | Priority | Work |
 |---|---|---|---|
-| audio (`net_audio`) | 0 | 3 (as `music_3d`) | hop queue -> `push_hop` -> events queue, status mailbox, telemetry snapshot |
+| audio front (`net_audio`) | 0 | 3 | hop queue -> session fence, gaps -> `TrackerFront` (DC, level, gate, AGC, FFT, features, vote summary) -> frame queue (4) |
+| audio back (`net_audio`) | 1 | 3 | frame queue -> `TrackerBack` (stop gate, LSTM, DBN, vote, confidence) -> events queue, status mailbox, telemetry snapshot |
 | httpd (`esp_http_server`) | 0 | 2 (below audio; the IDF default 5 would pre-empt the tracker) | page, `/data`, WebSocket receive, JSON building and sends |
 | loop (Arduino) | 1 | 1 | `music_3d`'s draw loop, unchanged in content |
+
+Amended after the board test: the whole tracker (~8 ms per 10 ms hop at -O2) did not fit on either core
+next to WiFi (core 0 fell behind) or the LEDs (core 1: the draw loop fell to a few fps), so it runs in two
+halves with no shared state (`beat_tracker.h`: `TrackerFront`, `TrackerBack`, the `FrontFrame` between
+them; a gap's back-half share travels in the next frame, so the pipeline is exact at any lag). Measured
+while streaming: front ~3.0 ms on core 0, back ~6.0 ms on core 1, draw ~48 fps, no gaps. The hop queue
+went from 16 to 8 hops and the back stack is 4 KB, to pay for the frame queue and the second stack (with
+~12 KB less heap, WiFi receive buffers exhausted it mid-stream).
 
 Network stack tasks (lwIP, WiFi) keep their framework priorities, as in production. Hop time is the wall time
 of `push_hop`, as in `music_3d`; only tasks above priority 3 and ISRs can inflate it, the same set as in
@@ -117,8 +126,9 @@ production minus Sinric (which ran at priority 1 and could not inflate it either
 
 ```
 phone mic -> AudioWorklet (44.1 kHz) -> page batches ~20 ms -> WebSocket binary frame
-  -> httpd: validate, cut 441-sample hops at stream positions -> hop queue (16 hops)
-  -> audio task: session fence, discontinuity if needed -> BeatTracker::push_hop
+  -> httpd: validate, cut 441-sample hops at stream positions -> hop queue (8 hops)
+  -> front task (core 0): session fence, discontinuity if needed -> TrackerFront -> frame queue (4)
+  -> back task (core 1): drop frames of a stale session, apply the gap -> TrackerBack
        -> events queue (draw loop, unchanged) + ShowStatus mailbox (draw loop, unchanged)
        -> telemetry: one-slot snapshot mailbox + a small ring of (stream position, activation, event) records
   -> draw loop (core 1): wave/calm show on the tree
@@ -277,7 +287,7 @@ latency). Size target: gzipped well under 20 KB of flash.
 - Live over lossless: backlog beyond ~250 ms is dropped (page) and stale audio over 1 s is dropped (board).
 - Loss counted from stream positions; show times mapped from positions to the board clock; arrival times for
   diagnostics only.
-- int16 frames of ~20 ms (max 2048 samples); stats at ~10 Hz; hop queue 16 hops (160 ms).
+- int16 frames of ~20 ms (max 2048 samples); stats at ~10 Hz; hop queue 8 hops (80 ms) plus the frame queue (4).
 - Newest client wins; the displaced page waits for its user.
 - No resampling; refuse non-44.1 kHz contexts.
 - Minimum free heap >= 20 KB over 10 minutes as the board acceptance mark.

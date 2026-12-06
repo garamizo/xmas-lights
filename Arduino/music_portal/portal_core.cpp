@@ -8,36 +8,72 @@
 
 namespace portal {
 
-Consumed HopConsumer::consume(const Hop& h, uint32_t live_gen) {
-  Consumed c = {};
-  if (h.gen != live_gen) return c;  // a stale generation: never reaches the tracker
-
+bool FrontConsumer::consume(const Hop& h, uint32_t live_gen, Frame* out) {
+  if (h.gen != live_gen) return false;  // a stale generation: never reaches the tracker
+  out->new_session = false;
+  out->f.gap = music::GapAction{};
   if (!have_gen_ || h.gen != gen_) {
     // A new phone: fresh level/AGC/DC state. Counters carry over (cumulative across sessions).
-    disc_total_ += trk_->stats().count;
-    resets_total_ += trk_->stats().full_resets;
-    trk_->~BeatTracker();
-    new (trk_) music::BeatTracker(cfg_);
+    disc_total_ += front_->stats().count;
+    resets_total_ += front_->stats().full_resets;
+    front_->~TrackerFront();
+    new (front_) music::TrackerFront(cfg_);
     gen_ = h.gen;
     have_gen_ = true;
-    last_end_pos_ = 0;
-    sessions_reset_++;
-    c.new_session = true;
+    out->new_session = true;
   } else if (h.lost > 0) {
-    trk_->discontinuity(h.lost, prev_t_end_);
+    out->f.gap = front_->discontinuity(h.lost, prev_t_end_);
   }
   prev_t_end_ = h.t_end_us;
 
   for (int i = 0; i < kHop; i++) x_[i] = h.x[i] / 32768.0f;
   const int64_t t0 = now_us_();
-  c.emitted = trk_->push_hop(x_, h.t_end_us, &c.ev);
-  c.push_us = (uint32_t)(now_us_() - t0);
-  c.processed = true;
-  last_end_pos_ = h.end_pos;
+  front_->step(x_, h.t_end_us, &out->f);  // leaves out->f.gap as set above
+  out->front_us = (uint32_t)(now_us_() - t0);
+  out->gen = h.gen;
+  out->end_pos = h.end_pos;
+  out->arrival_us = h.arrival_us;
+  out->level_dbfs = front_->level_dbfs();
+  out->gain_db = front_->gain_db();
+  out->gate = front_->gate_open();
+  out->gate_opened_us = front_->gate_opened_us();
+  out->gate_closed_us = front_->gate_closed_us();
+  out->discontinuities = disc_total_ + front_->stats().count;
+  out->full_resets = resets_total_ + front_->stats().full_resets;
+  return true;
+}
 
-  c.rec.gen = h.gen;
-  c.rec.end_pos = h.end_pos;
-  c.rec.act = trk_->activation();
+BackConsumer::BackConsumer(music::TrackerBack* back, const music::TrackerConfig& cfg, int64_t (*now_us)())
+    : back_(back), cfg_(cfg), now_us_(now_us), gain_db_(cfg.agc ? 0.f : cfg.fixed_gain_db) {}
+
+Consumed BackConsumer::consume(const Frame& fr, uint32_t live_gen) {
+  Consumed c = {};
+  if (fr.gen != live_gen) return c;  // in flight at a takeover
+  if (fr.new_session) {
+    back_->~TrackerBack();
+    new (back_) music::TrackerBack(cfg_);
+    gen_ = fr.gen;
+    last_end_pos_ = 0;
+    sessions_reset_++;
+    c.new_session = true;
+  }
+  back_->apply_gap(fr.f.gap);
+  const int64_t t0 = now_us_();
+  c.emitted = back_->step(fr.f, &c.ev);
+  c.back_us = (uint32_t)(now_us_() - t0);
+  c.front_us = fr.front_us;
+  c.push_us = c.front_us + c.back_us;
+  c.processed = true;
+  last_end_pos_ = fr.end_pos;
+  level_dbfs_ = fr.level_dbfs;
+  gain_db_ = fr.gain_db;
+  gate_ = fr.gate;
+  discontinuities_ = fr.discontinuities;
+  full_resets_ = fr.full_resets;
+
+  c.rec.gen = fr.gen;
+  c.rec.end_pos = fr.end_pos;
+  c.rec.act = back_->activation();
   c.rec.beat = c.emitted;
   c.rec.down = c.emitted && c.ev.downbeat;
   c.rec.period_s = c.emitted ? c.ev.period_s : 0.f;
@@ -45,22 +81,22 @@ Consumed HopConsumer::consume(const Hop& h, uint32_t live_gen) {
   return c;
 }
 
-Snapshot HopConsumer::snapshot() const {
+Snapshot BackConsumer::snapshot() const {
   Snapshot s = {};
   s.gen = gen_;
   s.processed = last_end_pos_;
-  s.level_dbfs = trk_->level_dbfs();
-  s.gain_db = trk_->gain_db();
-  s.contrast = trk_->contrast();
-  s.periodicity = trk_->periodicity();
-  s.strength = trk_->strength();
-  s.gate = trk_->gate_open();
-  s.calm = trk_->calm();
-  s.stopped = trk_->stopped();
-  s.ended = trk_->ended();
-  s.meter = trk_->vote().meter();
-  s.discontinuities = disc_total_ + trk_->stats().count;
-  s.full_resets = resets_total_ + trk_->stats().full_resets;
+  s.level_dbfs = level_dbfs_;
+  s.gain_db = gain_db_;
+  s.contrast = back_->confidence().contrast();
+  s.periodicity = back_->confidence().periodicity();
+  s.strength = back_->confidence().strength();
+  s.gate = gate_;
+  s.calm = back_->confidence().calm();
+  s.stopped = back_->confidence().stopped();
+  s.ended = back_->confidence().ended();
+  s.meter = back_->vote().meter();
+  s.discontinuities = discontinuities_;
+  s.full_resets = full_resets_;
   return s;
 }
 

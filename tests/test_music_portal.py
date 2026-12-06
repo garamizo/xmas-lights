@@ -253,14 +253,14 @@ def test_frames_give_the_same_beats_as_hops(host, portal_host, fix):
         assert np.array_equal(got, ref)
 
 
-def _consume(exe, audio, script):
+def _consume(exe, audio, script, **kw):
     """script: ("live", gen) | ("hop", gen, lost) | ("seek", hop_index). Rows per hop: processed, new_session,
     emitted, discontinuities, full_resets, frame, downbeat, period_s, meter, snapshot.processed (see portal_host.cpp)."""
     recs = []
     for r in script:
         recs.append((1, r[1], 0) if r[0] == "live" else (2, r[1], r[2]) if r[0] == "hop" else (3, r[1], 0))
     data = np.concatenate([[len(audio)], audio, np.array(recs, np.float32).ravel()])
-    out = music.run_host(exe, "consume", data, cols=10)
+    out = music.run_host(exe, "consume", data, cols=10, **kw)
     return out
 
 
@@ -391,3 +391,33 @@ def test_gen_page_roundtrip(tmp_path):
     again = tmp_path / "again.h"
     subprocess.run(gen + [str(again)], check=True)
     assert again.read_bytes() == out.read_bytes()
+
+
+@needs_cxx
+def test_two_stages_match_sequential(portal_host, fix):
+    """The board runs the front stage on core 0 and the back stage on core 1 with frames in flight between
+    them. Without a takeover in flight, any lag gives the sequential rows exactly: gaps (short, long and a
+    storm) are carried to the back half in the next frame."""
+    x = _quantised(fix)
+    n = len(x) // 441
+    script = [("live", 1)] + [("hop", 1, 0)] * 200 + [("hop", 1, 441 * 3)] + [("hop", 1, 0)] * 100
+    script += [("hop", 1, 50000)] + [("hop", 1, 0)] * 100
+    script += ([("hop", 1, 441)] + [("hop", 1, 0)] * 5) * 11  # 11 short gaps within 10 s: a storm
+    script += [("hop", 1, 0)] * (n - 200 - 1 - 100 - 1 - 100 - 66 - 400)
+    want = _consume(portal_host, x, script)
+    assert want[:, 2].sum() >= 10 and want[-1, 4] >= 2 and want[-1, 3] >= 13  # beats, 2 full resets, gaps
+    for lag in (0, 1, 4):
+        assert np.array_equal(_consume(portal_host, x, script, lag=lag), want), lag
+
+
+@needs_cxx
+def test_two_stages_takeover_drops_frames_in_flight(portal_host, fix):
+    """A takeover while frames are in flight: the back stage drops the old phone's frames (none is processed
+    after the switch), and the new session is the sequential one's, row for row."""
+    x = _quantised(fix)
+    script = [("live", 1)] + [("hop", 1, 0)] * 300 + [("live", 2), ("seek", 0)] + [("hop", 2, 0)] * 400
+    want = _consume(portal_host, x, script)
+    got = _consume(portal_host, x, script, lag=4)
+    assert len(got) == len(want) == 700
+    assert want[:300, 0].all() and got[:296, 0].all() and not got[296:300, 0].any()  # 4 in flight: dropped
+    assert got[300, 1] == 1 and np.array_equal(got[300:], want[300:])

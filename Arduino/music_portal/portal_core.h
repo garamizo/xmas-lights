@@ -34,7 +34,85 @@ struct Consumed {
   bool emitted;      // ev holds a beat event
   music::BeatEvent ev;
   Record rec;
-  uint32_t push_us;  // duration of push_hop only (the hop-time definition used in production)
+  uint32_t push_us;            // tracker time for this hop: front half + back half (the hop-time definition)
+  uint32_t front_us, back_us;  // the two halves (they run on two cores on the board)
+};
+
+// One hop through the front stage: the back stage's whole input. The tracker's two halves run on two cores
+// (front: core 0 with WiFi; back: core 1 with the LEDs); this is the message between them.
+struct Frame {
+  music::FrontFrame f;
+  uint32_t gen, end_pos;
+  bool new_session;  // the back stage rebuilds its half before this frame
+  int64_t arrival_us;
+  uint32_t front_us;
+  // Front-half observations after this hop, for the snapshot and the show status.
+  float level_dbfs, gain_db;
+  bool gate;
+  int64_t gate_opened_us, gate_closed_us;
+  uint32_t discontinuities, full_resets;  // cumulative across sessions
+};
+
+// Front stage: the session fence (a new generation rebuilds the front half), gaps (the front half's share
+// at once, the back half's share in the frame), the front half itself.
+class FrontConsumer {
+ public:
+  // front points at storage the consumer may rebuild in place (destroy + placement new): no allocation.
+  FrontConsumer(music::TrackerFront* front, const music::TrackerConfig& cfg, int64_t (*now_us)())
+      : front_(front), cfg_(cfg), now_us_(now_us) {}
+  // false: the hop's generation is not the live one (the tracker is not touched, *out is not written).
+  bool consume(const Hop& h, uint32_t live_gen, Frame* out);
+
+ private:
+  music::TrackerFront* front_;
+  music::TrackerConfig cfg_;
+  int64_t (*now_us_)();
+  uint32_t gen_ = 0;
+  bool have_gen_ = false;
+  int64_t prev_t_end_ = 0;
+  uint32_t disc_total_ = 0, resets_total_ = 0;  // of the sessions already rebuilt away
+  float x_[kHop];  // the hop as float: a member, not 1.7 kB on the task's stack
+};
+
+// Back stage: rebuilds the back half on a new session, applies the frame's gap, runs the back half,
+// builds the record and keeps the snapshot. A frame whose generation is no longer live when it arrives
+// (in flight at a takeover) is dropped: the old phone's audio never reaches the new session.
+class BackConsumer {
+ public:
+  BackConsumer(music::TrackerBack* back, const music::TrackerConfig& cfg, int64_t (*now_us)());
+  Consumed consume(const Frame& fr, uint32_t live_gen);
+  Snapshot snapshot() const;
+  uint32_t sessions_reset() const { return sessions_reset_; }
+
+ private:
+  music::TrackerBack* back_;
+  music::TrackerConfig cfg_;
+  int64_t (*now_us_)();
+  uint32_t gen_ = 0;
+  uint32_t last_end_pos_ = 0, sessions_reset_ = 0;
+  // The last frame's front-half observations (a fresh front half's values before the first).
+  float level_dbfs_ = -120.f, gain_db_ = 0.f;
+  bool gate_ = false;
+  uint32_t discontinuities_ = 0, full_resets_ = 0;
+};
+
+// Both stages in sequence (host tests; the board runs them on two tasks).
+class HopConsumer {
+ public:
+  HopConsumer(music::TrackerFront* front, music::TrackerBack* back, const music::TrackerConfig& cfg,
+              int64_t (*now_us)())
+      : front_(front, cfg, now_us), back_(back, cfg, now_us) {}
+  Consumed consume(const Hop& h, uint32_t live_gen) {
+    if (!front_.consume(h, live_gen, &fr_)) return Consumed{};
+    return back_.consume(fr_, live_gen);
+  }
+  Snapshot snapshot() const { return back_.snapshot(); }
+  uint32_t sessions_reset() const { return back_.sessions_reset(); }
+
+ private:
+  FrontConsumer front_;
+  BackConsumer back_;
+  Frame fr_;
 };
 
 // Board-side health numbers, reported under "board" in the stats JSON.
@@ -46,28 +124,6 @@ struct BoardStats {
   int rssi;
   float lateness_max_ms;
   uint32_t uptime_s;
-};
-
-class HopConsumer {
- public:
-  // trk points at storage the consumer may rebuild in place (destroy + placement new): no allocation.
-  HopConsumer(music::BeatTracker* trk, const music::TrackerConfig& cfg, int64_t (*now_us)())
-      : trk_(trk), cfg_(cfg), now_us_(now_us) {}
-
-  Consumed consume(const Hop& h, uint32_t live_gen);
-  Snapshot snapshot() const;
-  uint32_t sessions_reset() const { return sessions_reset_; }
-
- private:
-  music::BeatTracker* trk_;
-  music::TrackerConfig cfg_;
-  int64_t (*now_us_)();
-  uint32_t gen_ = 0;
-  bool have_gen_ = false;
-  int64_t prev_t_end_ = 0;
-  uint32_t last_end_pos_ = 0, sessions_reset_ = 0;
-  uint32_t disc_total_ = 0, resets_total_ = 0;  // of the sessions already rebuilt away
-  float x_[kHop];  // the hop as float: a member, not 1.7 kB on the audio task's stack
 };
 
 // Writes the JSON for GET /stats and the WebSocket telemetry. Returns the length (NUL-terminated), or 0 when
