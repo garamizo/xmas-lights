@@ -29,9 +29,14 @@ WebSocket protocol, unchanged). Alexa (Sinric Pro) turns the tree on and off and
 - Explosions on top: the wave show's bursts (one per beat, centred on a hashed bulb, radius and brightness
   scaled by the beat's strength, colour by bar: red, green, gold, ice blue), added to the composited frame
   with saturating adds.
-- Explosions are gated by the existing `ShowMix`: drawn at gain `1 - m`. So none in silence, none while the
-  tracker is unsure (`calm`), a 0.25 s fade on a sudden stop, a 1.5 s fade when it goes quiet, a 0.3 s fade in
-  on confirmed beats. This reuses tested logic instead of a new gate.
+- Strict silence (owner's choice, 2026-12-05): a beat draws an explosion only if the tracker is confident
+  when the draw loop takes it: the latest status says gate open, not `calm`, not stopped. Otherwise the beat is
+  dropped (not drawn, not counted for the bar colour). The tracker turns confident after two regular beats, so
+  the first beat or two of a song draw nothing; that is accepted.
+- Explosions already on screen fade with the existing `ShowMix`: drawn at gain `1 - m` (a 0.25 s fade on a
+  sudden stop, 1.5 s when it goes quiet or unsure, a 0.3 s fade in on confirmed beats).
+- If the quiet-room board test still shows explosions, the next lever is a minimum beat strength (option B,
+  pre-agreed): beats below it draw nothing, `-DMIN_BURST_STRENGTH` (default 0: off).
 - The phone portal as in `music_portal`: `GET /` page, `GET /data`, `GET /log`, `/ws?rate=22000` audio,
   stats JSON, one session at a time.
 - Alexa on/off and brightness through `common/alexa.h`, Alexa's 100 % = `LED_BRIGHTNESS`.
@@ -154,7 +159,13 @@ if gain > 0: for each bulb: leds[i] += burst colour * g_i * gain   (saturating, 
   `esp_timer_get_time()` (int64 us, the tracker's capture clock), as in `music_portal`. They are not mixed.
 - `ShowMix::update` gets the same inputs as in `music_portal` (the status mailbox, the last beat time). Its
   `breath` output is unused.
-- Beat events are drained into `WaveShow::on_beat` every frame as in `music_portal`.
+- Each frame: peek the status first, then drain the beat events; each event goes to `WaveShow::on_beat` only
+  if that status has `gate_open && !calm && !stopped` (and, with the lever on, its strength is at least
+  `MIN_BURST_STRENGTH`). The net-audio back task sends a hop's beat before it overwrites that hop's status, so
+  the status the loop sees is at most one hop (10 ms) older than the beat; confidence changes only when a beat
+  is scored (3 frames after it) or after 4 s without beats, so a one-hop lag is harmless. `last_beat_us` (for
+  `ShowMix`) takes every beat, accepted or not, as in `music_portal` (`ShowMix` itself ignores beats while
+  calm). The accept rule is a small pure function in `layered_music.h`.
 - Alexa off (brightness 0): the frame is still computed and shown; FastLED's brightness does the dark.
 
 ### Brightness
@@ -246,8 +257,10 @@ Host (pytest, `tests/test_music_layered.py`, plus additions to `tests/test_music
   `clip(base + bursts)`; checked over a beat sequence and many instants.
 - The composite (`layered_music.h`, compiled with `patterns_layered`'s FastLED host stub): with `m = 1` the
   frame is byte-identical to `compose()` alone; with beats and `m = 0` bulbs near a burst centre get brighter
-  and none get darker; adds saturate at 255; a quiet status sequence (gate closed, then stray weak beats with
-  `calm` true) leaves the frame identical to `compose()` (the flicker regression).
+  and none get darker; adds saturate at 255; status/beat sequences for the accept rule leave the frame identical to `compose()` when
+  every beat arrives with the gate closed, `calm` true or stopped (the flicker regression), including an
+  active-to-calm transition (beats after the flip draw nothing; bursts already on screen fade with `1 - m`);
+  beats with a confident status draw; `MIN_BURST_STRENGTH` drops weaker beats only.
 - `alexa.h`: the existing firmwares still build (`pio run` for `patterns_layered`, `patterns_3d`,
   `patterns_1d`, `music_3d`).
 - Build: `pio run -d Arduino/music_layered` succeeds from a clean tree (the page header generated); the app
@@ -271,8 +284,9 @@ before the polish, and measures it.
   not above `music_portal`'s.
 - Alexa: on, off, a level, "brighten" while streaming; the boot ramp is not overridden by a restored state
   above `LED_BRIGHTNESS`.
-- Flicker: a session with the phone in a quiet room for 2 minutes: no explosions and no visible change from the
-  playlist alone. Then music: explosions on the beats within a few seconds.
+- Flicker (pass/fail): the phone streaming in a quiet room for 2 minutes: zero explosions and no visible
+  change from the playlist alone. If it fails, set `MIN_BURST_STRENGTH` from the logged beat strengths and
+  repeat. Then music: explosions on the beats within a few seconds.
 - If the heap fails: `-DNO_ALEXA` build to confirm, then shrink `SINRIC_STACK`.
 
 ## Risks
