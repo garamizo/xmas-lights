@@ -20,6 +20,7 @@ music = ["librosa", "soxr"]
 [project.scripts]
 xmas-calibrate = "xmas_lights.cli:main"
 xmas-music-export = "xmas_lights.music:main"
+xmas-board-relay = "xmas_lights.board_relay:main"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
