@@ -210,7 +210,7 @@ def test_event_lines(t):
 **Interfaces:**
 - Consumes: Task 1's `alexa_restore_window`, `alexa_*_seq`, `alexa_window_hit`; Task 2's `gate::LedGate`,
   `gate::restore_window_open`; Task 3's `tele::*`; existing `portal::boot_brightness`, `portal::reset_reason_name`,
-  `g_boot_log`/`boot_rec` (`seq`, previous record), `show.current()->name`, `detector.music()`, `audio_live`,
+  `g_boot_log`/`boot_rec` (`seq`, previous record; `boot_log.cpp`'s `stage_name` is file-static, so the sketch keeps its own 6-name `BootStage` table with a `static_assert` on `kStreaming == 5`), `show.current()->name`, `detector.music()`, `audio_live`,
   `net_audio_live_gen()`, `portal_begin()`.
 
 - [ ] **Step 1: Write the failing guard test** in `tests/test_music_layered.py`:
