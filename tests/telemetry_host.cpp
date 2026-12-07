@@ -3,7 +3,35 @@
 #include <stdio.h>
 #include <string.h>
 
+#include <mutex>
+#include <thread>
+#include <vector>
+
 #include "led_gate.h"
+#include "telemetry.h"
+
+struct MutexLock {
+  std::mutex m;
+  void lock() { m.lock(); }
+  void unlock() { m.unlock(); }
+};
+
+static void print_line(const char* key, const char* line) {  // spaces as ~
+  printf("%s=", key);
+  for (const char* p = line; *p; p++) putchar(*p == ' ' ? '~' : *p);
+  putchar('\n');
+}
+
+static tele::Event ev(tele::Ev k, int32_t a = 0, int32_t b = 0, int32_t c = 0, int32_t d = 0, const char* text = "",
+                      const char* text2 = "") {
+  tele::Event e{};
+  e.up_ms = 5000;
+  e.ev = k;
+  e.a = a, e.b = b, e.c = c, e.d = d;
+  snprintf(e.text, sizeof e.text, "%s", text);
+  snprintf(e.text2, sizeof e.text2, "%s", text2);
+  return e;
+}
 
 #define CHECK(cond, ...) do { if (!(cond)) { fprintf(stderr, "FAIL: " __VA_ARGS__); fputc('\n', stderr); return 1; } } while (0)
 
@@ -52,6 +80,93 @@ int main(int argc, char** argv) {
     printf("why=%s\ndecided_ms=%lld\n", gate::why_name(g.why), (long long)(g.decided_us / 1000));
   } else if (!strcmp(s, "gate_once")) {
     printf("decisions=%d\n", run_gate(true, 2000, 9000, 80000, nullptr, 0, nullptr));
+  } else if (!strcmp(s, "status_line")) {
+    tele::Window w;
+    for (int i = 0; i < 10; i++) w.add({70000, 52000, 30000, 75.f, 14.f, 0, 2, 3, 0.4f});
+    const tele::Now now{-61, 19.5f, 1, 1, 100, 64, 1, 1, 121.3f, "rings", 0, 0};
+    char line[tele::kMaxLine];
+    const int n = tele::format_status(line, sizeof line, {0xdeadbeef, 688, 123456, 7}, now, w);
+    CHECK(n > 0, "format_status %d", n);
+    print_line("line", line);
+    printf("len=%d\n", n);
+  } else if (!strcmp(s, "window_dip")) {
+    tele::Window w;
+    for (int i = 0; i < 10; i++)
+      w.add(i == 2 ? tele::Second{41000, 40000, 20000, 4.f, 250.f, 0, 1, 0, 0}
+                   : tele::Second{60000, 40000, 30000, 75.f, 13.f, 0, 1, 0, 0});
+    printf("heap_min_10s=%u\nframe_max=%.1f\nfps_min=%.1f\n", (unsigned)w.heap_min_10s, w.frame_max_ms, w.fps_min);
+  } else if (!strcmp(s, "ring_overflow")) {
+    tele::EventRing<MutexLock> r;
+    for (int i = 1; i <= 40; i++) { tele::Event e = ev(tele::Ev::kMusic); e.up_ms = i; r.push(e); }
+    tele::Event e;
+    int count = 0;
+    uint64_t first = 0;
+    while (r.pop(&e)) { if (count++ == 0) first = e.up_ms; }
+    printf("first_up=%llu\ncount=%d\ndropped=%u\n", (unsigned long long)first, count, (unsigned)r.take_dropped());
+  } else if (!strcmp(s, "ring_threads")) {
+    static tele::EventRing<MutexLock> r;
+    std::vector<std::thread> th;
+    for (int p = 0; p < 3; p++)
+      th.emplace_back([p] {
+        for (int i = 0; i < 10000; i++) { tele::Event e = ev(tele::Ev::kMusic, p); e.up_ms = i; r.push(e); }
+      });
+    int popped = 0;
+    uint32_t dropped = 0;
+    int64_t last[3] = {-1, -1, -1};
+    bool order_ok = true;
+    auto drain = [&] {
+      tele::Event e;
+      while (r.pop(&e)) {
+        popped++;
+        if ((int64_t)e.up_ms <= last[e.a]) order_ok = false;
+        last[e.a] = (int64_t)e.up_ms;
+      }
+      dropped += r.take_dropped();
+    };
+    for (int k = 0; k < 2000; k++) drain();
+    for (auto& x : th) x.join();
+    drain();
+    printf("popped=%d\ndropped=%u\norder_ok=%d\n", popped, (unsigned)dropped, order_ok ? 1 : 0);
+  } else if (!strcmp(s, "window_overruns")) {
+    tele::Window w;
+    const uint32_t readings[] = {5, 6, 6, 6, 6, 6, 6, 6, 6, 6};
+    uint32_t last = readings[0];
+    for (uint32_t r : readings) w.add({60000, 40000, 30000, 75.f, 13.f, tele::counter_delta(last, r), 1, 0, 0});
+    printf("overruns=%u\n", (unsigned)w.overruns);
+  } else if (!strcmp(s, "long_uptime")) {
+    char line[tele::kMaxLine];
+    CHECK(tele::format_event(line, sizeof line, {1, 2, 4320000000ull, 3}, ev(tele::Ev::kMusic, 1)) > 0, "format");
+    for (char* tok = strtok(line, " "); tok; tok = strtok(nullptr, " ")) if (strchr(tok, '=')) printf("%s\n", tok);
+  } else if (!strcmp(s, "pattern_spaces")) {
+    char line[tele::kMaxLine];
+    CHECK(tele::format_event(line, sizeof line, {1, 2, 3, 4},
+                             ev(tele::Ev::kPattern, 0, 0, 0, 0, "candy cane twist with a very long name")) > 0, "fmt");
+    print_line("line", line);
+  } else if (!strcmp(s, "event_lines")) {
+    const tele::Event evs[] = {
+        ev(tele::Ev::kBoot, 43, 0, 0, 0, "power_on", "streaming"),
+        ev(tele::Ev::kLed, 0, 80, 310, -1, "restored"),
+        ev(tele::Ev::kAlexa, 1, 50, 0),
+        ev(tele::Ev::kSinric, 1),
+        ev(tele::Ev::kWifi, 0, 201),
+        ev(tele::Ev::kServer, 1),
+        ev(tele::Ev::kAudio, 1, 3),
+        ev(tele::Ev::kMusic, 1),
+        ev(tele::Ev::kPattern, 0, 0, 0, 0, "rings"),
+    };
+    for (int i = 0; i < 9; i++) {
+      char line[tele::kMaxLine], key[8];
+      CHECK(tele::format_event(line, sizeof line, {1, 2, 5000, (uint32_t)i}, evs[i]) > 0, "format %d", i);
+      snprintf(key, sizeof key, "l%d", i);
+      print_line(key, line);
+    }
+  } else if (!strcmp(s, "boot_first")) {
+    char line[tele::kMaxLine];
+    CHECK(tele::format_event(line, sizeof line, {1, 2, 3, 4}, ev(tele::Ev::kBoot, 0, -1, 0, 0, "power_on")) > 0, "f");
+    print_line("line", line);
+  } else if (!strcmp(s, "too_small")) {
+    char line[16];
+    printf("n=%d\n", tele::format_event(line, sizeof line, {1, 2, 3, 4}, ev(tele::Ev::kPattern, 0, 0, 0, 0, "rings")));
   } else {
     CHECK(false, "unknown scenario %s", s);
   }
