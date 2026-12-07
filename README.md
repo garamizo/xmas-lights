@@ -181,6 +181,23 @@ the commit recorded in `model_data.h` (`music.MADMOM_COMMIT`); `just setup` inst
 The output is deterministic: `test_regenerates_byte_for_byte` (skipped without madmom
 at the pinned commit) checks it.
 
+### Board telemetry (music_layered)
+
+`music_layered` sends a status line every 10 s (WiFi signal, free memory, frame rate, Alexa state, pattern) and an
+event line whenever something happens (boot and its reset reason, the dark-boot decision, Alexa commands, Sinric
+and WiFi connects and drops, phone sessions, music, pattern changes) over UDP to the home PC. A relay there dates
+them and appends them to `~/.local/share/xmas-lights/board-log/status.txt` and `events.txt`, with its own
+`relay silent` / `relay heard` lines when the board goes quiet.
+
+```bash
+just board-relay install     # systemd user service; survives reboots (reinstall from the main checkout after a merge)
+just board-relay tail        # follow both files
+sudo ufw allow from 192.168.1.0/24 to any port 5140 proto udp   # once, so the board's lines get in
+```
+
+The board sends to `192.168.1.131` (`-DLOG_HOST`); a DHCP reservation for the PC keeps that address. At boot the
+tree stays dark until Alexa's stored on/off state arrives (on after 5 s without one, or after 60 s offline).
+
 ### Live portal on the ESP32
 
 `just lights-portal /dev/ttyUSB0` flashes `Arduino/music_portal`: the same beat tracker and wave show as the

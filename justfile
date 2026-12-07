@@ -188,6 +188,32 @@ live-portal action="up" port="8767":
       *) echo "usage: just live-portal [up|down] [port]" >&2; exit 2 ;;
     esac
 
+# Board relay: music_layered's UDP telemetry (port 5140) -> ~/.local/share/xmas-lights/board-log/{events,status}.txt.
+# `just board-relay install` writes and starts a systemd user service (survives reboots: the user lingers) that runs
+# this checkout's .env; `up`, `down`, `status`, `tail` (both files). Reinstall from the main checkout after a merge.
+# The firewall must let the board in once: sudo ufw allow from 192.168.1.0/24 to any port 5140 proto udp
+board-relay action="status":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    unit=xmas-board-relay.service; logs=~/.local/share/xmas-lights/board-log
+    case "{{action}}" in
+      install)
+        [[ -x .env/bin/xmas-board-relay ]] || .env/bin/pip install -e . --no-deps -q
+        mkdir -p ~/.config/systemd/user
+        printf '%s\n' "[Unit]" "Description=xmas-lights board telemetry relay (UDP 5140)" "After=network-online.target" "" \
+          "[Service]" "ExecStart=$PWD/.env/bin/xmas-board-relay" "Restart=always" "RestartSec=5" "" \
+          "[Install]" "WantedBy=default.target" > ~/.config/systemd/user/$unit
+        systemctl --user daemon-reload
+        systemctl --user enable --now $unit
+        systemctl --user restart $unit
+        systemctl --user --no-pager status $unit | head -5 ;;
+      up) systemctl --user start $unit ;;
+      down) systemctl --user stop $unit ;;
+      status) systemctl --user --no-pager status $unit | head -8 ;;
+      tail) touch $logs/events.txt $logs/status.txt; exec tail -F $logs/events.txt $logs/status.txt ;;
+      *) echo "usage: just board-relay [install|up|down|status|tail]" >&2; exit 2 ;;
+    esac
+
 # Render a pattern or the whole playlist (default, 40 s) on the PC into build/preview_<name>.mp4: `just preview [pattern|playlist] [seconds] [--out P] [--fps N] [--front-deg D] [--orbit]`
 preview *args: _env
     .env/bin/python -m xmas_lights.firmware_preview "$@"

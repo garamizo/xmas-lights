@@ -66,9 +66,16 @@ of every bulb, so the firmware can draw space-dependent patterns.
     `portal_server`, `boot_log`; `beat_tracker.cpp` from `../music_3d`); never edit them for this firmware. Its
     pre-script `gen_page.py` regenerates `../music_portal/portal_page.h` (the copy `portal_server.cpp` includes)
     with `music_portal/gen_page.py`'s `generate()`. `music_layered.ino` is `music_portal.ino`'s setup (boot
-    allocations first, boot log, WiFi with TX power, server retry, 3 s ramp, stats line) plus Alexa: state-only
-    `alexa_begin_sinric` after `WiFi.begin`; brightness each frame `min(boot ramp, Alexa level)`, Alexa's 100 % =
-    `LED_BRIGHTNESS`. Sinric Pro without TLS (`-DSINRICPRO_NOSSL` in its `platformio.ini` only: plain WebSocket,
+    allocations first, boot log, WiFi with TX power, server retry, stats line) plus Alexa: state-only
+    `alexa_begin_sinric` after `WiFi.begin`; brightness each frame `min(ramp, Alexa level)`, Alexa's 100 % =
+    `LED_BRIGHTNESS`. Dark boot (`led_gate.h`, host-tested in `tests/test_telemetry.py` and, with `alexa.h`'s
+    restore window, `tests/test_alexa.py`): brightness 0 until Sinric Pro's restore delivers a power callback
+    (`restored`), or 5 s after the first connect without one (`no_state`, on), or 60 s after boot (`offline`, on),
+    or at once without Alexa (`no_alexa`); then a 0 -> level ramp over 3 s. Telemetry (`telemetry.h`, host-tested
+    in `tests/test_telemetry.py`): a status line every 10 s (aggregated over the 10 one-second stats ticks) and
+    event lines (boot, led, alexa, sinric, wifi, server, audio, music, pattern; queued in a 32-deep drop-oldest
+    ring from any task, at most 8 sent per second) over UDP (lwIP socket, non-blocking `sendto`, numeric
+    `LOG_HOST` only) to the board relay (`src/xmas_lights/board_relay.py`, `just board-relay`). Sinric Pro without TLS (`-DSINRICPRO_NOSSL` in its `platformio.ini` only: plain WebSocket,
     messages HMAC-signed; a TLS handshake needs heap this firmware lacks). Boot log in NVS namespace `"mlayered"`.
     The music frame (`layered_music.h`, host-compilable): each frame peeks the status, then drains the beat events
     through `handle_beat` (explosion only if `accept_beat`: gate open, not calm, not stopped, strength >=
@@ -82,7 +89,8 @@ of every bulb, so the firmware can draw space-dependent patterns.
     cap), serial line `song: change <gap|tempo|cap> after <s> s, tempo <old> -> <new> bpm` (`after`: the
     pattern's on-screen time; `-` for an unknown tempo, always the new one of a gap or cap). The stats line adds
     `sinric <0/1> stack_free <B>`, `music <0/1> live <0/1> tempo <bpm>` and `bursts <total> (+<n>, max str <s>)`.
-    Flags `-DLED_PIN`, `-DLED_BRIGHTNESS` (64), `-DBOOT_BRIGHTNESS` (8), `-DWIFI_TX_POWER`, `-DSILENCE_DBFS`,
+    Flags `-DLED_PIN`, `-DLED_BRIGHTNESS` (64), `-DWIFI_TX_POWER` (`WIFI_POWER_19_5dBm`; 8.5 dBm if brownouts return),
+    `-DLOG_HOST` (`"192.168.1.131"`), `-DLOG_PORT` (5140), `-DNO_TELEMETRY`, `-DSILENCE_DBFS`,
     `-DPATTERN_SPEED` (50: the playlist's animation speed in percent, `Show::set_speed`; slow under the
     explosions; rotation and crossfades stay real time), `-DLED_DITHER=0`, `-DFRONT_DEG` (0), `-DSINRIC_STACK` (8192), `-DPOWER_LIMIT_MA` (FastLED 5 V cap, unset), `-DBURST_GAIN` (1.0),
     `-DMIN_BURST_STRENGTH` (0: off; the quiet-room flicker lever), `-DSONG_GAP_MS` (2000), `-DSONG_END_MS` (8000),
@@ -98,7 +106,9 @@ of every bulb, so the firmware can draw space-dependent patterns.
   - `common/` — shared by `patterns_3d`, `patterns_layered`, `patterns_1d`, `music_3d` and `music_layered` (`music_portal` uses only `credentials.h`): `alexa.h` (Alexa on/off + brightness,
     background WiFi, Sinric Pro in its own core-0 task; patterns run without WiFi; `music_layered` owns WiFi and
     calls `alexa_begin_sinric(max, stack, true)` instead: state-only, it reads `alexa_brightness()`,
-    `alexa_connected()`, `alexa_task()`) and
+    `alexa_connected()`, `alexa_task()`; state-only mode also has a restore window, open from boot until the
+    firmware closes it, in which brightness requests set the level only, and an observer called from each
+    callback with the resulting state) and
     `credentials.h` (`WIFI_SSID`, `WIFI_PASS`, `APP_KEY`, `APP_SECRET`, `LIGHT_ID`; gitignored,
     template `credentials.example.h`).
   - `strip_test/` — PlatformIO strip test: one 50-bulb block lit per second, color changes
@@ -109,7 +119,9 @@ of every bulb, so the firmware can draw space-dependent patterns.
     red/green, candy cane; 30 s each). Alexa via `common/alexa.h` (needs
     `common/credentials.h` to build; same Sinric Pro device). `just lights-1d <port> [-DLED_PIN=N] [-DLED_COUNT=N] [-DLED_BRIGHTNESS=1..255]`.
   - `pulsing/`, `test_blink/` — small hardware test sketches.
-- `src/xmas_lights/` — Python calibration library (installed editable). Moving-camera
+- `src/xmas_lights/` — Python calibration library (installed editable); also `board_relay.py`
+  (`xmas-board-relay`: music_layered's UDP telemetry, dated, into `~/.local/share/xmas-lights/board-log/`
+  `events.txt` and `status.txt`; systemd user service via `just board-relay install`). Moving-camera
   pipeline: `cli.py` (`xmas-calibrate`), `track_decode.py` (video pass: blob tracks,
   keyframes), `blinkcode.py` (blink code encode/decode), `sfm_triangulate.py` (bulb-only pycolmap SfM,
   per-bulb triangulation), `export.py` (orientation, gates, header writing). Legacy

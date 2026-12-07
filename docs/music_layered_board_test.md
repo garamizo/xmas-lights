@@ -82,10 +82,14 @@ Default build, streaming music.
 
 1. "Alexa, turn on / off <device>", "set <device> to 30 %", "brighten <device>" (the Sinric Pro device
    name). Each acts within a few seconds; the music and the page keep running.
-2. Set Alexa to 100 %, power-cycle the board: the tree must stay dim (8) until `server up`, then ramp over 3 s.
-   No bright flash before the ramp (a restored state must not override it).
+2. Dark boot. Run `just board-relay tail` on the home PC (the firewall rule in the README first).
+   - Alexa on at 100 %, reset the board: dark, then a 3 s ramp; `events.txt` has `ev=led why=restored power=1`.
+   - "Alexa, turn off <device>", reset the board: it stays dark; `ev=led why=restored power=0`. The `pwr_ms` and
+     `lvl_ms` fields say how long after connecting Sinric sent the stored state.
+   - Router off, reset the board: dark for 60 s, then on; with the router back, `ev=led why=offline` arrives
+     (queued meanwhile).
 
-Pass: all commands act; the boot ramp is never skipped.
+Pass: all commands act; no light before the decision; a restored "off" stays dark.
 
 ## 6. Flicker (pass/fail), then music
 
@@ -129,6 +133,12 @@ seconds, then on, and restart streaming on the page if it stopped.
 
 Pass: no `song: change` line from it. During the drop the stats show `live 0`; `music` stays 1 if the drop is
 shorter than 8 s.
+
+## 9. Telemetry
+
+A day with the relay running (`just board-relay status`: active). `status.txt` has a line every 10 s while the
+board is up; `events.txt` has its boots, Alexa commands, WiFi drops, phone sessions, music and patterns.
+`sendms` in the status lines stays under a few ms (sending never stalls the draw loop).
 
 ## Results
 
