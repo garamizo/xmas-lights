@@ -11,5 +11,6 @@ struct StubState {
   unsigned task_stack = 0;
   std::function<bool(const std::string &, bool &)> on_power;
   std::function<bool(const std::string &, int &)> on_brightness, on_adjust;
+  void (*on_connected)() = nullptr, (*on_disconnected)() = nullptr;
 };
 inline StubState stub;

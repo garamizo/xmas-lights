@@ -52,3 +52,31 @@ def test_task_failure_reported(host):
 def test_level_semantics_kept(host):
     o = host("levels")
     assert (o["a"], o["b"], o["c"], o["d"]) == ("0", "100", "100", "0")
+
+
+def test_window_starts_open_before_any_frame(host):
+    o = host("restore_off_then_level")   # no window call at all; power off; brightness 80
+    assert o["bright"] == "0"
+    assert o["cb0"] == "power,0,100,1" and o["cb1"] == "level,0,80,1"
+
+
+def test_restore_window_brightness_then_off_stays_off(host):
+    assert host("restore_level_then_off")["bright"] == "0"
+
+
+def test_restore_window_on_takes_restored_level(host):
+    assert host("restore_level_then_on")["bright"] == "80"
+
+
+def test_after_window_brightness_turns_on_as_before(host):
+    o = host("window_closed")            # power off; window closed; brightness 50
+    assert o["bright"] == "50" and o["cb1"] == "level,1,50,0"
+
+
+def test_observer_sees_connects(host):
+    o = host("connects")
+    assert (o["cb0"], o["cb1"], o["cb2"]) == ("connected,1,100,1", "disconnected,1,100,1", "connected,1,100,1")
+
+
+def test_legacy_ignores_window(host):
+    assert host("legacy_window")["fastled"] == "102"   # brightness 40 of 255 with the window open: on as before

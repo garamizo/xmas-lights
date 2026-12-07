@@ -13,11 +13,19 @@ static void fire(int kind, int v) {  // 0 power, 1 brightness, 2 adjust
   else stub.on_adjust("", v);
 }
 
+static int n_cb = 0;
+static void observe(AlexaCb what, uint32_t packed, bool in_window) {  // prints cb<i>=<what>,<power>,<level>,<win>
+  static const char *names[] = {"power", "level", "connected", "disconnected"};
+  printf("cb%d=%s,%d,%d,%d\n", n_cb++, names[(int)what], alexa_power_of(packed) ? 1 : 0, alexa_level_of(packed),
+         in_window ? 1 : 0);
+}
+
 int main(int argc, char **argv) {
   CHECK(argc == 2, "usage: alexa_host <scenario>");
   const char *s = argv[1];
   if (!strcmp(s, "state_only")) {
     CHECK(alexa_begin_sinric(64, 8192, true), "begin_sinric returned false");
+    alexa_restore_window(false);  // live commands (the restore window starts open)
     fire(0, 0);
     printf("b0=%d\n", alexa_brightness());
     fire(1, 40);
@@ -42,6 +50,7 @@ int main(int argc, char **argv) {
     printf("ok=%d\nhandle_null=%d\n", ok, alexa_task() == nullptr);
   } else if (!strcmp(s, "levels")) {  // legacy semantics: 0 turns off, turn-on after 0 gives 100, adjust clamps
     CHECK(alexa_begin_sinric(100, 8192, true), "begin");
+    alexa_restore_window(false);
     fire(1, 0);
     printf("a=%d\n", alexa_brightness());
     fire(0, 1);
@@ -50,6 +59,41 @@ int main(int argc, char **argv) {
     printf("c=%d\n", alexa_brightness());
     fire(2, -500);
     printf("d=%d\n", alexa_brightness());
+  } else if (!strcmp(s, "restore_off_then_level")) {  // no window call: it starts open
+    alexa_set_observer(observe);
+    CHECK(alexa_begin_sinric(100, 8192, true), "begin");
+    fire(0, 0);
+    fire(1, 80);
+    printf("bright=%d\n", alexa_brightness());
+  } else if (!strcmp(s, "restore_level_then_off")) {
+    CHECK(alexa_begin_sinric(100, 8192, true), "begin");
+    fire(1, 80);
+    fire(0, 0);
+    printf("bright=%d\n", alexa_brightness());
+  } else if (!strcmp(s, "restore_level_then_on")) {
+    CHECK(alexa_begin_sinric(100, 8192, true), "begin");
+    fire(1, 80);
+    fire(0, 1);
+    printf("bright=%d\n", alexa_brightness());
+  } else if (!strcmp(s, "window_closed")) {
+    alexa_set_observer(observe);
+    CHECK(alexa_begin_sinric(100, 8192, true), "begin");
+    fire(0, 0);
+    alexa_restore_window(false);
+    fire(1, 50);
+    printf("bright=%d\n", alexa_brightness());
+  } else if (!strcmp(s, "connects")) {
+    alexa_set_observer(observe);
+    CHECK(alexa_begin_sinric(100, 8192, true), "begin");
+    CHECK(stub.on_connected && stub.on_disconnected, "no connect callbacks");
+    stub.on_connected();
+    stub.on_disconnected();
+    stub.on_connected();
+  } else if (!strcmp(s, "legacy_window")) {  // the window is open, but alexa_begin is not state-only
+    alexa_begin(255);
+    fire(0, 0);
+    fire(1, 40);
+    printf("fastled=%d\n", stub.last_fastled_brightness);
   } else {
     CHECK(false, "unknown scenario %s", s);
   }

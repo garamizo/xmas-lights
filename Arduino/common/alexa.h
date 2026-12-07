@@ -5,6 +5,12 @@
 // The callbacks only set FastLED's brightness (one byte); loop() keeps drawing and showing on core 1.
 // State-only mode (alexa_begin_sinric(.., true)) leaves FastLED alone: the firmware owns WiFi and the LED
 // brightness and reads alexa_brightness() (power + level, one atomic word) in its draw loop.
+// State-only mode also has a restore window (open from boot; the firmware closes it with
+// alexa_restore_window(false)): Sinric Pro's restore sends the stored power and brightness as two ordinary
+// requests in no known order, and a brightness request normally switches the power too. While the window is
+// open, brightness and adjust requests set the level only, so a restored "off" stays off. An optional
+// observer (alexa_set_observer, before alexa_begin_sinric) is called from inside each callback, on the Sinric
+// task, with the resulting state and whether the window was open.
 #pragma once
 #include <atomic>
 #include <FastLED.h>
@@ -20,6 +26,14 @@ static uint8_t alexa_max = 255;
 static bool alexa_state_only = false;
 static TaskHandle_t alexa_task_handle = nullptr;
 static std::atomic<bool> alexa_link{false};  // Sinric Pro connected (set by its task, read by the stats line)
+static std::atomic<bool> alexa_window{true};  // restore window (state-only mode only), open from boot
+
+enum class AlexaCb : uint8_t { kPower, kLevel, kConnected, kDisconnected };
+using AlexaObserver = void (*)(AlexaCb what, uint32_t packed_state, bool in_window);
+static std::atomic<AlexaObserver> alexa_observer{nullptr};
+
+static void alexa_set_observer(AlexaObserver f) { alexa_observer = f; }
+static void alexa_restore_window(bool open) { alexa_window = open; }
 
 static uint32_t alexa_pack(bool power, int level) { return (power ? 1u << 8 : 0u) | (uint32_t)level; }
 static bool alexa_power_of(uint32_t s) { return s & (1u << 8); }
@@ -37,25 +51,39 @@ static void alexa_apply() {
   if (!alexa_state_only) FastLED.setBrightness(alexa_brightness());
 }
 
+static bool alexa_in_window() { return alexa_state_only && alexa_window.load(); }
+
+static void alexa_notify(AlexaCb what, bool in_window) {
+  if (AlexaObserver f = alexa_observer.load()) f(what, alexa_state.load(), in_window);
+}
+
+// A brightness or adjust request: sets the level, and the power from it (0 is off) unless the window is open.
+static void alexa_set_level(int level) {
+  const bool win = alexa_in_window();
+  const bool power = win ? alexa_power_of(alexa_state.load()) : level > 0;
+  alexa_state = alexa_pack(power, level);
+  alexa_apply();
+  alexa_notify(AlexaCb::kLevel, win);
+}
+
 static bool alexa_on_power(const String &, bool &state) {
   int level = alexa_level_of(alexa_state.load());
   if (state && level == 0) level = 100;  // "turn on" after dimming to 0 must light up
   alexa_state = alexa_pack(state, level);
   alexa_apply();
+  alexa_notify(AlexaCb::kPower, alexa_in_window());
   return true;
 }
 
 static bool alexa_on_brightness(const String &, int &brightness) {
   brightness = constrain(brightness, 0, 100);
-  alexa_state = alexa_pack(brightness > 0, brightness);  // a brightness command also turns it on/off
-  alexa_apply();
+  alexa_set_level(brightness);  // a brightness command also turns it on/off (outside the restore window)
   return true;
 }
 
 static bool alexa_on_adjust(const String &, int &delta) {
   delta = constrain(alexa_level_of(alexa_state.load()) + delta, 0, 100);  // Sinric Pro wants the new absolute level back
-  alexa_state = alexa_pack(delta > 0, delta);
-  alexa_apply();
+  alexa_set_level(delta);
   return true;
 }
 
@@ -68,8 +96,16 @@ static bool alexa_begin_sinric(uint8_t max_brightness, uint32_t stack_bytes, boo
   light.onPowerState(alexa_on_power);
   light.onBrightness(alexa_on_brightness);
   light.onAdjustBrightness(alexa_on_adjust);
-  SinricPro.onConnected([] { alexa_link = true; Serial.println("Connected to SinricPro"); });
-  SinricPro.onDisconnected([] { alexa_link = false; Serial.println("Disconnected from SinricPro"); });
+  SinricPro.onConnected([] {
+    alexa_link = true;
+    Serial.println("Connected to SinricPro");
+    alexa_notify(AlexaCb::kConnected, alexa_in_window());
+  });
+  SinricPro.onDisconnected([] {
+    alexa_link = false;
+    Serial.println("Disconnected from SinricPro");
+    alexa_notify(AlexaCb::kDisconnected, alexa_in_window());
+  });
   SinricPro.restoreDeviceStates(true);
   SinricPro.begin(APP_KEY, APP_SECRET);
   // Connect attempts block for seconds (WebSockets TCP + TLS); keep them off the drawing core.
