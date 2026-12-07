@@ -4,7 +4,9 @@ The board has no clock, so every line carries its boot id (`id`, hex), uptime (`
 (`n`). Status lines (`s ...`) are built when they are sent, so `arrival - up` is the boot's clock offset plus
 the network delay; the smallest seen is the best offset. Events (`e ...`) may have waited in the board's queue
 (WiFi down), so they never set the offset: they are dated `offset + up`, and held (at most 15 s) until their
-boot has a status line. Held lines that never get one are written dated by arrival, marked `~`.
+boot has a status line. Held lines that never get one are written dated by arrival, marked `~`. The offset may
+creep up by CREEP (100 ppm) of the time between status lines, so a board whose crystal runs slow does not leave
+every later line dated early; a status line that would date its boot before 2020 or in the future is bad.
 
 Files, in --dir (default ~/.local/share/xmas-lights/board-log): `status.txt` (status lines) and `events.txt`
 (event lines and the relay's own `relay ...` lines: start, silent after 30 s without lines, heard, hourly
@@ -35,6 +37,8 @@ MAX_DATAGRAM = 512
 MAX_UP_MS = 2**53
 MAX_N = 2**32 - 1
 SEEN_KEEP = 4096  # line numbers remembered per boot, for duplicates
+CREEP = 100e-6    # the offset's allowed rise per second between status lines (ESP32 crystals: tens of ppm)
+MIN_OFFSET = datetime(2020, 1, 1).timestamp()
 
 _HEX = re.compile(r"[0-9a-f]{1,8}")
 _DEC = re.compile(r"[0-9]{1,16}")
@@ -74,6 +78,7 @@ def parse(data: bytes) -> _Line:
 @dataclass
 class _Boot:
     offset: float | None = None     # wall time of up = 0 (s)
+    offset_at: float = 0.0          # arrival of the status line the offset was last updated at
     held: list[tuple[float, _Line]] = field(default_factory=list)  # (arrival, line) before the first status
     seen: set[int] = field(default_factory=set)
     order: deque = field(default_factory=deque)
@@ -87,6 +92,7 @@ class Relay:
         self.boots: dict[str, _Boot] = {}
         self.bad = 0
         self.lines = 0
+        self.started = now()
         self.last_rx: float | None = None
         self.last_id: str | None = None
         self.silent = False
@@ -102,13 +108,16 @@ class Relay:
 
     def feed(self, data: bytes, arrival: float) -> None:
         try:
-            line = parse(data)
-            stamp(arrival + line.up_ms / 1000.0)  # fails here, not half-way, if it cannot be dated
-        except (ValueError, OverflowError, OSError, UnicodeDecodeError):
+            self._feed(data, arrival)
+        except (ValueError, OverflowError, OSError, UnicodeDecodeError):  # never let one datagram stop the relay
             self.bad += 1
-            return
+
+    def _feed(self, data: bytes, arrival: float) -> None:
+        line = parse(data)
+        if line.kind == "s" and not MIN_OFFSET <= arrival - line.up_ms / 1000.0 <= arrival:
+            raise ValueError("status dates its boot before 2020")
         if self.silent:
-            gap = arrival - self.last_rx if self.last_rx is not None else 0.0
+            gap = arrival - (self.last_rx if self.last_rx is not None else self.started)
             self.note(arrival, f"heard gap={gap:.1f}s boot={'same' if line.bid == self.last_id else 'new'}")
             self.silent = False
         self.last_rx, self.last_id = arrival, line.bid
@@ -122,7 +131,9 @@ class Relay:
         self.lines += 1
         if line.kind == "s":
             off = arrival - line.up_ms / 1000.0
-            boot.offset = off if boot.offset is None else min(boot.offset, off)
+            if boot.offset is not None:
+                off = min(off, boot.offset + CREEP * max(0.0, arrival - boot.offset_at))
+            boot.offset, boot.offset_at = off, arrival
             self._release(boot)
             self._write("status.txt", boot.offset + line.up_ms / 1000.0, line.text)
         elif boot.offset is None:
@@ -140,8 +151,10 @@ class Relay:
         for boot in self.boots.values():
             if boot.held and boot.offset is None and now - boot.held[0][0] >= HOLD_S:
                 self._release(boot, approx=True)
-        if self.last_rx is not None and not self.silent and now - self.last_rx >= SILENT_S:
-            self.note(now, f"silent last={stamp(self.last_rx)} id={self.last_id}")
+        last = self.last_rx if self.last_rx is not None else self.started
+        if not self.silent and now - last >= SILENT_S:
+            heard = self.last_rx is not None
+            self.note(now, f"silent last={stamp(self.last_rx) if heard else '-'} id={self.last_id or '-'}")
             self.silent = True
         if now >= self.next_alive:
             self.note(now, f"alive lines={self.lines} bad={self.bad}")

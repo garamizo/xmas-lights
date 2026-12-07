@@ -126,3 +126,36 @@ def test_udp_end_to_end(tmp_path):
     stop.set()
     th.join(timeout=3)
     assert read(tmp_path, "status.txt")[0].endswith("s id=0000abcd b=7 up=1000 n=1 rssi=-60")
+
+
+def test_status_with_absurd_uptime_is_bad_and_relay_goes_on(tmp_path):
+    r = Relay(tmp_path, now=lambda: T0)
+    r.feed(b"s id=00000001 b=7 up=100000000000000 n=0", T0)   # would date the boot ~3000 years ago
+    r.feed(b"e id=00000001 b=7 up=0 n=1 ev=music on=1", T0)    # held: the boot has no offset
+    r.tick(T0 + 16.0)                                          # released approximate, not crashing
+    r.feed(status(1_000, 1), T0 + 17.0)
+    assert r.bad == 1 and len(read(tmp_path, "status.txt")) == 1
+
+
+def test_silent_reported_when_nothing_ever_arrives(tmp_path):
+    r = Relay(tmp_path, now=lambda: T0)
+    r.tick(T0 + 29.0)
+    assert read(tmp_path, "events.txt") == []
+    r.tick(T0 + 31.0)
+    r.feed(status(1_000, 1), T0 + 40.0)
+    assert read(tmp_path, "events.txt") == [f"{fmt(T0 + 31.0)} relay silent last=- id=-",
+                                            f"{fmt(T0 + 40.0)} relay heard gap=40.0s boot=new"]
+
+
+def test_offset_follows_a_slow_board_clock(tmp_path):
+    """A board crystal 20 ppm slow: its uptime falls behind the PC's clock by ~3.5 s over two days."""
+    r = Relay(tmp_path, now=lambda: T0)
+    up_ms, n = 0, 0
+    for k in range(17_280):  # a status line every 10 s for two days
+        arrival = T0 + k * 10.0
+        up_ms = int(k * 10_000 * (1 - 20e-6))
+        r.feed(status(up_ms, n), arrival)
+        n += 1
+    r.feed(event(up_ms, n), arrival + 0.05)
+    dated = datetime.strptime(read(tmp_path, "events.txt")[-1][:23], "%Y-%m-%d %H:%M:%S.%f").timestamp()
+    assert abs(dated - arrival) < 0.5
