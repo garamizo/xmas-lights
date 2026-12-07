@@ -122,7 +122,9 @@ UDP send in the sketch). Build flags `LOG_HOST` (default `"192.168.1.131"`), `LO
   sent from the loop task once per second while WiFi is up. Events from while WiFi was down go out after
   it reconnects; their `up` dates them. Sending uses lwIP's non-blocking UDP (`WiFiUDP`); a failed send is
   counted, never retried. The destination must be a numeric address (no DNS), parsed once; one socket is
-  created once WiFi is up and kept; at most 8 events go out per second; the status line reports the longest
+  created once WiFi is up and kept; at most 3 lines (events and status) go out per
+  second, since lwIP holds only 3 packets while it looks up the PC's address and refuses the rest (found on the
+  board, 2026-12-06: events 4-6 of every boot were lost at 8 a second); the status line reports the longest
   time the sends took in any second (`sendms`).
 
 ### 2. Relay (`src/xmas_lights/board_relay.py`, this repo)

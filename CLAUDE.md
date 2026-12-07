@@ -74,7 +74,8 @@ of every bulb, so the firmware can draw space-dependent patterns.
     or at once without Alexa (`no_alexa`); then a 0 -> level ramp over 3 s. Telemetry (`telemetry.h`, host-tested
     in `tests/test_telemetry.py`): a status line every 10 s (aggregated over the 10 one-second stats ticks) and
     event lines (boot, led, alexa, sinric, wifi, server, audio, music, pattern; queued in a 32-deep drop-oldest
-    ring from any task, at most 8 sent per second) over UDP (lwIP socket, non-blocking `sendto`, numeric
+    ring from any task, at most 3 lines sent per second, status included: lwIP holds only 3 packets while it looks up
+    the PC's address) over UDP (lwIP socket, non-blocking `sendto`, numeric
     `LOG_HOST` only) to the board relay (`src/xmas_lights/board_relay.py`, `just board-relay`). Sinric Pro without TLS (`-DSINRICPRO_NOSSL` in its `platformio.ini` only: plain WebSocket,
     messages HMAC-signed; a TLS handshake needs heap this firmware lacks). Boot log in NVS namespace `"mlayered"`.
     The music frame (`layered_music.h`, host-compilable): each frame peeks the status, then drains the beat events

@@ -27,7 +27,6 @@
 #include <WiFi.h>
 #include <esp_heap_caps.h>
 #include <esp_ota_ops.h>
-#include <atomic>
 #include <esp_random.h>
 #include <esp_timer.h>
 #include <esp_wifi.h>
@@ -204,8 +203,6 @@ static tele::Window tele_window;
 static int tele_ticks = 0;
 static uint32_t tele_send_failed = 0, tele_dropped = 0, tele_last_overruns = 0;
 static float tele_carry_ms = 0;  // the last status line's send time, counted in the next second
-static std::atomic<uint32_t> tele_link_gen{0};  // WiFi "got IP" events (Arduino's event task)
-static tele::SendPacer tele_pacer;
 static void tele_push(const tele::Event& e) { tele_ring.push(e); }
 #else
 static void tele_push(const tele::Event&) {}
@@ -265,8 +262,8 @@ static bool tele_send(const char* line, int n) {  // non-blocking; false: not se
   return true;
 }
 
-// Once a second from stats_tick: queued events and every 10th second the status line, as tele_pacer allows (one
-// line in a link's first second), and the one-second numbers into the window.
+// Once a second from stats_tick: queued events and every 10th second the status line, at most 3 lines in all
+// (tele::send_plan), and the one-second numbers into the window.
 static void tele_tick(int64_t now, const portal::BoardStats& b, float fps, float frame_max_ms) {
   const int64_t t0 = esp_timer_get_time();
   const bool linked = tele_dest_ok && WiFi.status() == WL_CONNECTED;
@@ -274,7 +271,7 @@ static void tele_tick(int64_t now, const portal::BoardStats& b, float fps, float
     tele_sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     if (tele_sock >= 0) fcntl(tele_sock, F_SETFL, O_NONBLOCK);
   }
-  const tele::SendPlan plan = tele_pacer.plan(linked && tele_sock >= 0, tele_link_gen.load(), tele_ticks + 1 >= 10);
+  const tele::SendPlan plan = tele::send_plan(linked && tele_sock >= 0, tele_ticks + 1 >= 10);
   char line[tele::kMaxLine];
   tele::Event e;
   for (int i = 0; i < plan.events && tele_ring.pop(&e); i++)
@@ -595,7 +592,6 @@ void setup() {
       const int64_t now = esp_timer_get_time();
       if (id == ARDUINO_EVENT_WIFI_STA_GOT_IP) {
         linked = true, last_reason = -1;
-        tele_link_gen++;
         tele_push(tele_event(tele::Ev::kWifi, now, 1, (int32_t)WiFi.RSSI(), (int32_t)WiFi.channel()));
       } else if (id == ARDUINO_EVENT_WIFI_STA_DISCONNECTED) {
         const int reason = info.wifi_sta_disconnected.reason;

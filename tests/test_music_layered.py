@@ -758,8 +758,8 @@ def test_sketch_defaults_for_telemetry_and_dark_boot():
     assert '#define LOG_HOST "192.168.1.131"' in ino and "#define LOG_PORT 5140" in ino
 
 
-def test_sketch_paces_sends_by_link_generation():
+def test_sketch_caps_sends_per_second():
     src = (Path(__file__).resolve().parents[1] / "Arduino" / "music_layered" / "music_layered.ino").read_text()
-    assert "tele_link_gen++" in src           # counted on ARDUINO_EVENT_WIFI_STA_GOT_IP
-    assert "tele_pacer.plan(" in src           # tele_tick sends what the pacer allows
-    assert "i < 8 &&" not in src               # no fixed burst of 8 on a fresh link
+    assert "tele::send_plan(" in src           # tele_tick sends what the plan allows
+    assert "tele_link_gen" not in src          # no link counter: the cap holds whatever the event timing
+    assert "i < 8 &&" not in src               # no burst of 8
