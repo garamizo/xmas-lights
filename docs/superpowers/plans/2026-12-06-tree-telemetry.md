@@ -60,40 +60,49 @@ pytest; Python 3 stdlib (socket, datetime).
 
 **Interfaces:**
 - Produces (all `static`, in `alexa.h`):
-  - `void alexa_restore_window(bool open)`: while open (state-only mode only), brightness and adjust callbacks
-    change the level only, never the power; power callbacks behave as today.
-  - `uint32_t alexa_power_seq()`, `uint32_t alexa_level_seq()`, `uint32_t alexa_connect_seq()`: atomic counts
-    of power callbacks, brightness/adjust callbacks, and Sinric connects since boot. The sketch timestamps their changes.
-  - `bool alexa_window_hit()`: whether the last callback came while the window was open (for the `alexa` event's `win`).
+  - The restore window: `std::atomic<bool>` that starts **open** (so callbacks delivered before the sketch's
+    first frame are covered); `void alexa_restore_window(bool open)`. While open and in state-only mode,
+    brightness and adjust callbacks change the level only, never the power; power callbacks behave as today.
+    Non-state-only callers ignore the window entirely.
+  - An observer, called synchronously from inside each callback after the state is updated (on the Sinric task):
+    `enum class AlexaCb : uint8_t { kPower, kLevel, kConnected, kDisconnected };`
+    `using AlexaObserver = void (*)(AlexaCb what, uint32_t packed_state, bool in_window);`
+    `void alexa_set_observer(AlexaObserver)` (set before `alexa_begin_sinric`; null = none). The sketch stamps
+    the time and queues the event there, so several callbacks between two frames each keep their own state,
+    window flag and time. `alexa_power_of` / `alexa_level_of` already decode `packed_state`.
 
 - [ ] **Step 1: Write the failing tests** in `tests/test_alexa.py` (scenarios added to `alexa_host.cpp`; the
-  stub's `onConnected` stores the function so a scenario can call `stub.on_connected()`):
+  stub's `onConnected`/`onDisconnected` store their functions so a scenario can fire them; the scenario's
+  observer prints each call as `cb<i>=<what>,<power>,<level>,<win>`):
 
 ```python
-def test_restore_window_off_then_brightness_stays_off(host):
-    o = host("restore_off_then_level")   # window open; power off; brightness 80
-    assert o["bright"] == "0" and o["power_seq"] == "1" and o["level_seq"] == "1"
+def test_window_starts_open_before_any_frame(host):
+    o = host("restore_off_then_level")   # no window call at all; power off; brightness 80
+    assert o["bright"] == "0"
+    assert o["cb0"] == "power,0,100,1" and o["cb1"] == "level,0,80,1"
 
 def test_restore_window_brightness_then_off_stays_off(host):
-    o = host("restore_level_then_off")   # window open; brightness 80; power off
-    assert o["bright"] == "0"
+    assert host("restore_level_then_off")["bright"] == "0"     # brightness 80; power off
 
 def test_restore_window_on_takes_restored_level(host):
-    o = host("restore_level_then_on")    # max 100; window open; brightness 80; power on
-    assert o["bright"] == "80"
+    assert host("restore_level_then_on")["bright"] == "80"     # max 100; brightness 80; power on
 
 def test_after_window_brightness_turns_on_as_before(host):
-    o = host("window_closed")            # window open; power off; close; brightness 50
-    assert o["bright"] == "50"
+    o = host("window_closed")            # power off; alexa_restore_window(false); brightness 50
+    assert o["bright"] == "50" and o["cb1"] == "level,1,50,0"
 
-def test_connect_counted(host):
-    assert host("connects")["connect_seq"] == "2"   # stub.on_connected() twice
+def test_observer_sees_connects(host):
+    o = host("connects")                 # connected, disconnected, connected
+    assert (o["cb0"], o["cb1"], o["cb2"]) == ("connected,1,100,1", "disconnected,1,100,1", "connected,1,100,1")
+
+def test_legacy_ignores_window(host):
+    assert host("legacy_window")["fastled"] == "102"   # alexa_begin(255); brightness 40 with the window open: on as before
 ```
 
 - [ ] **Step 2: Run them, expect failures** (unknown scenario): `.env/bin/pytest tests/test_alexa.py -q`
-- [ ] **Step 3: Implement** the window flag (`std::atomic<bool>`), the three counters (`std::atomic<uint32_t>`,
-  bumped in the callbacks and in the existing `onConnected` lambda), and the level-only branch in
-  `alexa_on_brightness` / `alexa_on_adjust` when `alexa_state_only && window`. Update the file's header comment.
+- [ ] **Step 3: Implement** the window flag, the observer pointer (`std::atomic<AlexaObserver>`), the
+  level-only branch in `alexa_on_brightness` / `alexa_on_adjust` when `alexa_state_only && window`, and observer
+  calls in the three callbacks and the onConnected/onDisconnected lambdas. Update the file's header comment.
 - [ ] **Step 4: Run** `.env/bin/pytest tests/test_alexa.py -q`: all pass, the five existing tests unchanged.
 - [ ] **Step 5: Commit** `feat(alexa): restore window: restored brightness never switches the power`.
 
@@ -102,7 +111,8 @@ def test_connect_counted(host):
 **Files:**
 - Create: `Arduino/music_layered/led_gate.h`
 - Create: `tests/telemetry_host.cpp` (host driver for Tasks 2 and 3: `telemetry_host <scenario>`, prints key=value)
-- Create: `tests/test_telemetry.py` (builds the driver with `c++ -std=gnu++17 -Wall -I Arduino/music_layered`, as `test_alexa.py` does)
+- Create: `tests/test_telemetry.py` (builds the driver with `c++ -std=gnu++17 -Wall -pthread -I Arduino/music_layered`, as `test_alexa.py` does)
+- Modify: `tests/alexa_host.cpp`, `tests/test_alexa.py` (the combined alexa + gate scenarios below)
 
 **Interfaces:**
 - Produces (namespace `gate`, no Arduino includes):
@@ -115,9 +125,13 @@ def test_connect_counted(host):
     returns true exactly once, on the frame it decides. Order: `!alexa` -> no_alexa; `power_us >= 0` ->
     restored; `connected_us >= 0 && now - connected_us >= kNoStateUs` -> no_state; `now >= kOfflineUs` -> offline.
   - `bool restore_window_open(const Inputs&)`: `alexa && (connected_us < 0 || now - connected_us < kNoStateUs)`.
-    It does not close at the decision: a restored brightness after a restored power still only sets the level.
+    **Window policy (the spec is amended to match):** the window runs from boot until 5 s after the first
+    Sinric connect, independent of the decision. A restored brightness arriving after the restored power still
+    only sets the level. Accepted cost: a real "set brightness" command in those 5 s does not switch the tree
+    on; a restore brightness later than 5 s after connect behaves as a live command.
 
-- [ ] **Step 1: Write the failing tests** (each scenario feeds Inputs over time and prints `why`, `decided_ms`, `window`):
+- [ ] **Step 1: Write the failing tests.** Gate-only scenarios in `telemetry_host.cpp` print `why`,
+  `decided_ms`, `window`:
 
 ```python
 def test_gate_restored(t):        assert t("gate_restored") == {"why": "restored", "decided_ms": "2300", "window_at_4s": "1", "window_at_8s": "0"}  # connect 2 s, power 2.3 s
@@ -125,7 +139,32 @@ def test_gate_no_state(t):        assert t("gate_no_state")["why"] == "no_state"
 def test_gate_offline(t):         assert t("gate_offline") == {"why": "offline", "decided_ms": "60000", "window_at_70s": "1"}
 def test_gate_no_alexa(t):        assert t("gate_no_alexa") == {"why": "no_alexa", "decided_ms": "0"}
 def test_gate_decides_once(t):    assert t("gate_once")["decisions"] == "1"
-def test_gate_late_restore_off(t): assert t("late_restore_off") == {"why": "offline", "window_after_connect": "1"}  # connect at 75 s: window open to 80 s
+```
+
+  Combined behaviour: `alexa_host.cpp` also includes `../Arduino/music_layered/led_gate.h` and simulates the
+  sketch's brightness `min(ramp(now, decided), alexa_brightness())` with the window driven by the gate, at
+  `max` 64. Scenarios print `bright_at_<s>`:
+
+```python
+def test_combined_restored_off_with_level_before_first_frame(host):
+    o = host("combo_off_level_early")    # callbacks at t=0 (before any gate step), connect 2 s
+    assert o["bright_at_3"] == "0" and o["bright_at_10"] == "0"
+
+def test_combined_restored_on_ramps(host):
+    o = host("combo_on")                 # connect 2 s, brightness 50 at 2.1 s, power on at 2.2 s
+    assert o["bright_at_2.2"] == "0" and o["bright_at_6"] == "32"
+
+def test_combined_no_state_then_late_off(host):
+    o = host("combo_no_state_late_off")  # connect 2 s, nothing; power off at 9 s
+    assert o["bright_at_8"] != "0" and o["bright_at_9.1"] == "0"
+
+def test_combined_offline_then_restore_off(host):
+    o = host("combo_offline_restore")    # no connect until 75 s; power off and brightness 80 at 75.5 s
+    assert o["bright_at_65"] == "64" and o["bright_at_76"] == "0" and o["bright_at_90"] == "0"
+
+def test_combined_brightness_at_window_edge(host):
+    o = host("combo_edge")               # connect 2 s, power off 2.1 s; brightness 80 at 6.9 s and at 7.1 s
+    assert o["bright_at_7.0"] == "0" and o["bright_at_7.2"] != "0"   # the documented boundary
 ```
 
 - [ ] **Step 2: Run** `.env/bin/pytest tests/test_telemetry.py -q`: fails (no header).
@@ -142,7 +181,7 @@ def test_gate_late_restore_off(t): assert t("late_restore_off") == {"why": "offl
 **Interfaces:**
 - Produces (namespace `tele`, no Arduino includes; `<stdint.h> <stdio.h> <string.h>` only):
   - `enum class Ev : uint8_t { kBoot, kLed, kAlexa, kSinric, kWifi, kServer, kAudio, kMusic, kPattern };`
-  - `struct Event { uint32_t up_ms; Ev ev; int32_t a, b, c, d; char text[24], text2[16]; };` with per-kind meaning:
+  - `struct Event { uint64_t up_ms; Ev ev; int32_t a, b, c, d; char text[24], text2[16]; };` with per-kind meaning:
     boot `text` reset reason name (`portal::reset_reason_name`), `text2` the previous boot's furthest stage
     name, `a` the previous boot's saved up_s (formatted `rr=<text> prev_stage=<text2> prev_up=<a>`; with no
     previous record `prev_stage=- prev_up=-`, `b = -1`);
@@ -150,17 +189,22 @@ def test_gate_late_restore_off(t): assert t("late_restore_off") == {"why": "offl
     callback ms or -1; alexa `a` power, `b` level, `c` window 0/1; sinric `a` up; wifi `a` up, `b` rssi or
     reason code, `c` channel; server `a` up; audio `a` live, `b` gen; music `a` on; pattern `text` name.
   - `template <class Lock> struct EventRing { static constexpr int kDepth = 32; void push(const Event&);
-    bool pop(Event*); uint32_t take_dropped(); }`: drop-oldest when full; `Lock` has `lock()`/`unlock()`.
-  - `struct Second { uint32_t heap, heap_min, largest; float fps, frame_max_ms; uint32_t overruns, queue_peak, bursts; };`
+    bool pop(Event*); uint32_t take_dropped(); Lock lock; }`: drop-oldest when full. Push (including the
+    eviction and the dropped count), pop and take_dropped each hold the same `lock` for their whole body and
+    do nothing else inside it (only the ~60-byte copy). `Lock` has `lock()`/`unlock()`; the board's wraps one
+    statically initialised `portMUX_TYPE` (`portENTER_CRITICAL`), the host test's a `std::mutex`.
+  - `struct Second { uint32_t heap, heap_min, largest; float fps, frame_max_ms; uint32_t overruns, queue_peak, bursts;
+    float send_ms; };` (`overruns` is this second's increase: the sketch takes the difference of net_audio's
+    since-boot counter; `send_ms` the time this second's UDP sends took)
   - `struct Window { void add(const Second&); void reset(); int n; uint32_t heap_min_10s, largest_min, heap_min_all;
-    float fps_min, fps_mean, frame_max_ms; uint32_t overruns, queue_peak_max, bursts; };`
-  - `struct Header { uint32_t id, boot, up_ms, n; };`
+    float fps_min, fps_mean, frame_max_ms, send_max_ms; uint32_t overruns, queue_peak_max, bursts; };`
+  - `struct Header { uint32_t id, boot; uint64_t up_ms; uint32_t n; };` (64-bit uptime: no wrap after 49.7 days)
   - `struct Now { int rssi; float tx_dbm; int sinric, power, level, cap, live, music; float bpm; const char* pattern;
     uint32_t dropped, send_failed; };`
   - `int format_status(char* out, size_t cap, const Header&, const Now&, const Window&)`,
     `int format_event(char* out, size_t cap, const Header&, const Event&)`: return the length, or -1 if it
     would not fit; any space or non-printable in a text value becomes `_`, text values are cut at 23 chars.
-  - Key set (status): `s id b up n rssi tx heap heapmin big sinric power level cap live music bpm pat fps fpsmin fmax over qpeak bursts drop sendfail`.
+  - Key set (status): `s id b up n rssi tx heap heapmin big sinric power level cap live music bpm pat fps fpsmin fmax over qpeak bursts sendms drop sendfail`.
     Events: `e id b up n ev=<boot|led|alexa|sinric|wifi|server|audio|music|pattern>` plus the fields above.
   - `constexpr int kMaxLine = 400;`
 
@@ -182,6 +226,17 @@ def test_window_keeps_a_dip_in_second_3(t):
 def test_ring_drops_oldest(t):
     o = t("ring_overflow")  # push 40 events with up 1..40, pop all
     assert o["first_up"] == "9" and o["count"] == "32" and o["dropped"] == "8"
+
+def test_ring_concurrent_producers(t):
+    o = t("ring_threads")   # 3 threads push 10000 events each while the main thread pops
+    assert int(o["popped"]) + int(o["dropped"]) == 30000 and o["order_ok"] == "1"   # per producer, increasing
+
+def test_window_counts_overrun_deltas(t):
+    o = t("window_overruns")  # since-boot counter readings 5,6,6,6,...: deltas 0,1,0,...
+    assert o["overruns"] == "1"
+
+def test_uptime_past_49_days(t):
+    assert t("long_uptime")["up"] == "4320000000"   # 50 days in ms
 
 def test_text_values_have_no_spaces(t):
     o = t("pattern_spaces")  # pattern "candy cane twist with a very long name"
@@ -208,7 +263,7 @@ def test_event_lines(t):
 - Modify: `tests/test_music_layered.py` (one source-level guard test, below)
 
 **Interfaces:**
-- Consumes: Task 1's `alexa_restore_window`, `alexa_*_seq`, `alexa_window_hit`; Task 2's `gate::LedGate`,
+- Consumes: Task 1's `alexa_restore_window`, `alexa_set_observer`, `AlexaCb`; Task 2's `gate::LedGate`,
   `gate::restore_window_open`; Task 3's `tele::*`; existing `portal::boot_brightness`, `portal::reset_reason_name`,
   `g_boot_log`/`boot_rec` (`seq`, previous record; `boot_log.cpp`'s `stage_name` is file-static, so the sketch keeps its own 6-name `BootStage` table with a `static_assert` on `kStreaming == 5`), `show.current()->name`, `detector.music()`, `audio_live`,
   `net_audio_live_gen()`, `portal_begin()`.
@@ -227,22 +282,30 @@ def test_sketch_defaults_for_telemetry_and_dark_boot():
 - [ ] **Step 3: Implement** in the sketch:
   - Defaults: `WIFI_TX_POWER WIFI_POWER_19_5dBm` (comment: the 220 uF capacitor; lower it if brownouts return),
     `LOG_HOST`, `LOG_PORT`; remove `BOOT_BRIGHTNESS` and its prints.
-  - Gate: each frame, sample the three Alexa counters; record `connected_us` at the first connect change and
-    `power_us` at the first power change (and the first level change, for the `led` event's `lvl_ms`);
-    `alexa_restore_window(gate::restore_window_open(in))`; `if (gate.step(in)) { ramp_start_us = now; push led event; }`.
+  - Alexa observer (registered with `alexa_set_observer` before `alexa_begin_sinric`; runs on the Sinric task):
+    stamps `esp_timer_get_time()`, pushes an `alexa` or `sinric` event with that callback's own state and
+    window flag, and stores the first connect, first power and first level times (int64, written under the
+    ring's mux, read by the loop under it). The window starts open (Task 1).
+  - Gate: each frame, read those times; `alexa_restore_window(gate::restore_window_open(in))`;
+    `if (gate.step(in)) { ramp_start_us = now; push led event; }`.
     Without Alexa (`NO_ALEXA` / `!alexa_up` / `!boot_ok`) the inputs say `alexa = false`.
     Brightness: `std::min(portal::boot_brightness(now, ramp_start_us, 0, LED_BRIGHTNESS, kRampUs), alexa_level())`.
     The server no longer sets `ramp_start_us`.
   - Telemetry (all under `#ifndef NO_TELEMETRY`): `static uint32_t boot_id = esp_random()`; a `tele::EventRing`
-    with a `portMUX_TYPE` lock; a `WiFiUDP`; push events at: boot (in setup, previous record from the boot log),
-    led (gate), alexa (on a counter change: current power/level, `alexa_window_hit()`), sinric (link change,
-    sampled per frame), wifi (`WiFi.onEvent` for `ARDUINO_EVENT_WIFI_STA_GOT_IP` with RSSI and channel and
+    with a `portMUX_TYPE` lock; the destination parsed once in setup (`inet_aton(LOG_HOST)`, numeric only: a
+    `static_assert`-free runtime check prints an error and disables telemetry if it does not parse, no DNS);
+    one lwIP socket (`socket(AF_INET, SOCK_DGRAM, 0)`, `O_NONBLOCK` via `fcntl`) created once WiFi is up and
+    kept; lines formatted into a stack buffer and sent with `sendto` (no WiFiUDP: it allocates and resolves
+    names); a negative return counts `send_failed`; push events at: boot (in setup, previous record from the boot log),
+    led (gate), alexa and sinric (the observer), wifi (`WiFi.onEvent`, registered before `WiFi.begin`, for `ARDUINO_EVENT_WIFI_STA_GOT_IP` with RSSI and channel and
     `ARDUINO_EVENT_WIFI_STA_DISCONNECTED` with `info.wifi_sta_disconnected.reason`), server (`portal_begin`
     result, first failure and first success only per boot), audio (`audio_live` change, gen), music
     (`detector.music()` change), pattern (`show.current()` pointer change).
-  - In `stats_tick` (1 s): `window.add(second)` with this second's numbers; while `WiFi.status() == WL_CONNECTED`,
-    pop and send every queued event (one `beginPacket/write/endPacket` each; a 0 return counts `send_failed`);
-    every 10th tick format and send the status line, then `window.reset()`. Header `n` increments per line sent or attempted.
+  - In `stats_tick` (1 s): `window.add(second)` with this second's numbers (overruns as the difference of the
+    since-boot counter; `send_ms` measured around the sends); while `WiFi.status() == WL_CONNECTED`, pop and
+    send at most 8 queued events per tick (the rest wait for the next second); every 10th tick format and send
+    the status line, then `window.reset()`. Header `n` increments per line attempted. The status line's
+    `sendms` (max per second over the window) is the board-side check that sending never stalls the draw loop.
   - Update the sketch's header comment and the flags comment.
 - [ ] **Step 4: Run** the guard test, then build for the board: `pio run -d Arduino/music_layered` (must
   compile with no new warnings; note the app size), and `pio run -d Arduino/music_layered -e nodemcu-32s`
@@ -264,7 +327,9 @@ def test_sketch_defaults_for_telemetry_and_dark_boot():
     after 30 s of nothing, writes the hourly `relay alive lines=<n> bad=<n>`); `bad: int`.
   - `def main(argv: list[str] | None = None) -> int`: `--port` (5140), `--dir` (`~/.local/share/xmas-lights/board-log`);
     binds UDP, writes `relay start port=<p>` to events.txt, loops `recvfrom` with a 1 s timeout, calls `feed`/`tick`.
-  - Parsing: kind letter `s` or `e`, then `key=value` tokens; `id`, `up`, `n` required ints, else bad.
+  - Parsing: UTF-8 (errors -> bad), at most 512 bytes, kind letter `s` or `e`, then `key=value` tokens; `id`
+    (0..2^32-1), `up` (0..2^53 ms), `n` (0..2^32-1) required decimal ints in range, else bad. Any exception
+    while parsing, dating or formatting one datagram counts it as bad and the relay goes on.
   - Writing: status lines -> `status.txt`, event lines and the relay's own lines -> `events.txt`; line =
     `time.strftime("%Y-%m-%d %H:%M:%S", localtime(t)) + f".{ms:03d}"` + (`~` if approximate) + space + the
     received text (relay lines: `relay <what> ...`). Files opened in append mode, flushed per line.
@@ -286,8 +351,10 @@ def test_reordered_and_duplicate_lines(tmp_path):         # n=3 before n=2 of th
 def test_new_boot_id_new_offset(tmp_path): ...
 def test_silent_then_heard(tmp_path):                     # nothing for 31 s -> "relay silent"; next line -> "relay heard gap=... boot=new"
     ...
-def test_bad_datagrams_counted(tmp_path):                 # b"garbage", b"s up=x"
-    ...; assert relay.bad == 2
+def test_bad_datagrams_counted_and_relay_goes_on(tmp_path):  # b"garbage", b"s up=x", b"s id=1 up=99999999999999999999999 n=1", b"\xff\xfe"; then a valid status
+    ...; assert relay.bad == 4 and len(status) == 1
+def test_uptime_beyond_49_days(tmp_path):                 # up=4320000000 dated without overflow
+    ...
 def test_udp_end_to_end(tmp_path):                        # main() in a thread on a free port; send one status; read status.txt
     ...
 ```

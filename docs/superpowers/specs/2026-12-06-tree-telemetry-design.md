@@ -63,11 +63,14 @@ as ordinary `setPowerState` and `setBrightness` requests, separately, in an orde
 verified on the board yet). Today a brightness request also sets power (`brightness > 0`), so a restored
 "off" followed by a restored brightness of 80 would end on. So, in state-only mode:
 
-- `alexa.h` exposes a restore window the sketch opens at boot and closes when the LED gate decides. While
-  it is open, a brightness or adjust callback changes only the level, never the power; a power callback
-  sets the power and records that power was restored. Outside the window, behaviour is as today.
-- `alexa.h` records, as atomics read by the sketch: power restored yes/no, the ms after Sinric connected
-  at which the power and brightness callbacks arrived, and the Sinric connect time.
+- `alexa.h` has a restore window that starts open (before the Sinric task can deliver anything) and runs
+  until 5 s after the first Sinric connect, whatever the gate has decided. While it is open, a brightness or
+  adjust callback changes only the level, never the power; a power callback sets the power. Outside the
+  window, behaviour is as today. Accepted cost: a real "set brightness" in those 5 s does not switch the
+  tree on; a restore brightness later than 5 s after connect acts like a live command.
+- `alexa.h` calls an optional observer from inside each callback (power, level, connected, disconnected)
+  with the resulting state and the window flag; the sketch stamps the time there, so every callback keeps
+  its own time and state even when several arrive between two frames.
 - Other firmwares (not state-only) are untouched.
 
 **LED gate.** A host-testable pure state machine (`led_gate.h`: inputs are times and the atomics above,
@@ -77,7 +80,7 @@ output a brightness cap and, once, a decision) replaces the boot brightness:
   also clears whatever the bulbs latched at power-up).
 - *restored:* a power callback arrived in the window. Off: stays dark. On: ramps 0 -> Alexa's level over
   3 s (`kRampUs`). Decided at once on the power callback; a brightness that arrives after it in the window
-  only changes the level the ramp heads for.
+  only changes the level the ramp heads for (it is still inside the window).
 - *no_state:* Sinric connected, no power callback within 5 s: on, ramp (at a restored level if a
   brightness arrived).
 - *offline:* not decided 60 s after boot (WiFi or Sinric not connected): on, ramp. Without the internet
@@ -95,7 +98,7 @@ UDP send in the sketch). Build flags `LOG_HOST` (default `"192.168.1.131"`), `LO
 - One text line per UDP datagram, < 400 bytes: a kind letter, then `key=value` pairs separated by spaces
   (values never contain spaces; pattern names are already single words, checked by a test). Every line
   starts with `id=` (a random 32-bit boot id from `esp_random()`, which works even when NVS failed),
-  `b=` (the boot log's sequence, 0 if NVS failed), `up=` (uptime, ms) and `n=` (line number within the
+  `b=` (the boot log's sequence, 0 if NVS failed), `up=` (uptime, ms, 64-bit: no wrap) and `n=` (line number within the
   boot, for loss and reordering).
 - *Status* (`s`, every 10 s), aggregated over all 10 one-second stats ticks, not sampled from the last:
   current RSSI and transmit power; minimum free heap, overall minimum free heap and minimum largest free
@@ -118,7 +121,9 @@ UDP send in the sketch). Build flags `LOG_HOST` (default `"192.168.1.131"`), `LO
 - Events are queued from any task (FreeRTOS queue of fixed structs, depth 32, drop-oldest, counted) and
   sent from the loop task once per second while WiFi is up. Events from while WiFi was down go out after
   it reconnects; their `up` dates them. Sending uses lwIP's non-blocking UDP (`WiFiUDP`); a failed send is
-  counted, never retried.
+  counted, never retried. The destination must be a numeric address (no DNS), parsed once; one socket is
+  created once WiFi is up and kept; at most 8 events go out per second; the status line reports the longest
+  time the sends took in any second (`sendms`).
 
 ### 2. Relay (`src/xmas_lights/board_relay.py`, this repo)
 
@@ -136,7 +141,7 @@ UDP send in the sketch). Build flags `LOG_HOST` (default `"192.168.1.131"`), `LO
   ~2-3 MB a day; no rotation (revisit if it matters).
 - The relay adds its own lines to `events.txt`: `relay start`, `silent` when nothing has arrived for 30 s
   (with the last line's time and boot), `heard` when lines resume (gap length, same boot or a new one).
-- Malformed datagrams are counted (in the relay's own periodic line) and skipped.
+- Malformed datagrams (bad UTF-8, out-of-range numbers, missing `id`/`up`/`n`) are counted (in the relay's own periodic line) and skipped.
 - Runs as a systemd user service (`xmas-board-relay.service`; the owner's user lingers, so it survives
   reboots), controlled by `just board-relay install|up|down|status|tail`.
 
