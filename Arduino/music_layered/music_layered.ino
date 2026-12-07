@@ -15,6 +15,13 @@
 // The page needs a secure context for the microphone. Over plain http, Chrome needs the flag
 // chrome://flags/#unsafely-treat-insecure-origin-as-secure with the board's address (location.origin) added,
 // then a relaunch. Credentials: ../common/credentials.h (WiFi and the Sinric Pro keys).
+//
+// Dark boot (led_gate.h): the LEDs stay dark from power-up until Alexa's stored on/off state arrives through
+// Sinric Pro's restore (alexa.h's restore window keeps a restored brightness from switching it on), then ramp
+// to Alexa's level over 3 s; with no state 5 s after Sinric connects, or nothing decided 60 s after boot, the
+// tree turns on. Telemetry (telemetry.h): a status line every 10 s and an event line as things happen, over
+// UDP to the board relay on the home PC (LOG_HOST:LOG_PORT, src/xmas_lights/board_relay.py), which dates them
+// into events.txt and status.txt.
 #include <FastLED.h>
 #include <Preferences.h>
 #include <WiFi.h>
@@ -23,6 +30,7 @@
 #include <esp_random.h>
 #include <esp_timer.h>
 #include <esp_wifi.h>
+#include <lwip/sockets.h>
 
 #include <algorithm>
 
@@ -38,6 +46,8 @@
 #endif
 #include "net_audio.h"
 #include "portal_server.h"
+#include "led_gate.h"
+#include "telemetry.h"
 
 #ifndef LED_PIN
 #define LED_PIN 13  // LED strip control pin; override with -DLED_PIN=N
@@ -45,11 +55,16 @@
 #ifndef LED_BRIGHTNESS
 #define LED_BRIGHTNESS 64  // Alexa's 100 % (the tree's supply browns out at 255)
 #endif
-#ifndef BOOT_BRIGHTNESS
-#define BOOT_BRIGHTNESS 8  // until the web server is up (WiFi powering up under a bright tree browns out)
-#endif
 #ifndef WIFI_TX_POWER
-#define WIFI_TX_POWER WIFI_POWER_8_5dBm  // wifi_power_t (default 19.5 dBm): lower peak current on the tree's supply
+// wifi_power_t. The ESP32's default: the 220 uF capacitor across VIN-GND took care of the brownouts at boot;
+// lower it (WIFI_POWER_8_5dBm) if they come back.
+#define WIFI_TX_POWER WIFI_POWER_19_5dBm
+#endif
+#ifndef LOG_HOST
+#define LOG_HOST "192.168.1.131"  // the board relay (home PC); a numeric address only: no DNS on the draw path
+#endif
+#ifndef LOG_PORT
+#define LOG_PORT 5140
 #endif
 #ifndef SINRIC_STACK
 #define SINRIC_STACK 8192  // Sinric Pro task stack, bytes (no TLS); the stats line prints its high-water mark
@@ -77,10 +92,11 @@ static_assert(PATTERN_SPEED >= 1 && PATTERN_SPEED <= 400, "-DPATTERN_SPEED=1..40
 // -DFAKE_SINRIC_FAIL (the Sinric start is skipped and reported as failed), -DPOWER_LIMIT_MA=N (FastLED's 5 V
 // power cap; its model is for WS2812, so a board-test lever, not a guarantee), -DDRAW_PROFILE (timing at
 // boot, see draw_profile()), -DFORCE_PAIR=i,j (the playlist alternates patterns i and j of PATTERNS, a crossfade
-// every 30 s, music or not: the on-tree fps check of the slowest pair).
+// every 30 s, music or not: the on-tree fps check of the slowest pair), -DNO_TELEMETRY (no UDP lines).
 
-constexpr int64_t kRampUs = 3000000;  // then BOOT_BRIGHTNESS -> LED_BRIGHTNESS over 3 s
-static int64_t ramp_start_us = -1;    // -1: the server is not up yet
+constexpr int64_t kRampUs = 3000000;  // from the LED gate's decision: 0 -> LED_BRIGHTNESS over 3 s
+static int64_t ramp_start_us = -1;    // -1: the LED gate has not decided (dark)
+static gate::LedGate led_gate;
 static bool alexa_up = false;         // the Sinric task runs: Alexa's level caps the brightness
 
 // Boot log in NVS (survives power loss): reason, furthest stage and uptime of the last 16 boots. Saved at each
@@ -156,6 +172,42 @@ static float tx_dbm() {
   return esp_wifi_get_max_tx_power(&q) == ESP_OK ? q / 4.0f : -1.0f;
 }
 
+// The LED gate's inputs from the Alexa observer (Sinric task, core 0), read by the loop: the first connect,
+// power and level callbacks of this boot (-1: none yet).
+static portMUX_TYPE gate_mux = portMUX_INITIALIZER_UNLOCKED;
+static int64_t first_connect_us = -1, first_power_us = -1, first_level_us = -1;
+
+// Telemetry (telemetry.h). Events are queued from any task with their own time and sent from the loop.
+static tele::Event tele_event(tele::Ev k, int64_t at_us, int32_t a = 0, int32_t b = 0, int32_t c = 0,
+                              int32_t d = 0, const char* text = nullptr, const char* text2 = nullptr) {
+  tele::Event e{};
+  e.up_ms = (uint64_t)(at_us / 1000);
+  e.ev = k;
+  e.a = a, e.b = b, e.c = c, e.d = d;
+  snprintf(e.text, sizeof e.text, "%s", text ? text : "");
+  snprintf(e.text2, sizeof e.text2, "%s", text2 ? text2 : "");
+  return e;
+}
+#ifndef NO_TELEMETRY
+struct MuxLock {
+  portMUX_TYPE m = portMUX_INITIALIZER_UNLOCKED;
+  void lock() { portENTER_CRITICAL(&m); }
+  void unlock() { portEXIT_CRITICAL(&m); }
+};
+static tele::EventRing<MuxLock> tele_ring;
+static uint32_t tele_id = 0, tele_boot = 0, tele_n = 0;
+static sockaddr_in tele_dest = {};
+static bool tele_dest_ok = false;
+static int tele_sock = -1;
+static tele::Window tele_window;
+static int tele_ticks = 0;
+static uint32_t tele_send_failed = 0, tele_dropped = 0, tele_last_overruns = 0;
+static float tele_carry_ms = 0;  // the last status line's send time, counted in the next second
+static void tele_push(const tele::Event& e) { tele_ring.push(e); }
+#else
+static void tele_push(const tele::Event&) {}
+#endif
+
 // Alexa's power and level as 0..LED_BRIGHTNESS; LED_BRIGHTNESS without Alexa (NO_ALEXA, or its task failed).
 static uint8_t alexa_level() {
 #ifndef NO_ALEXA
@@ -177,11 +229,14 @@ static void network_tick(int64_t now) {
   if (!server_up && now >= next_server_try_us) {
     server_up = portal_begin();  // prints its own error
     next_server_try_us = now + kServerRetryUs;
-    if (server_up && ramp_start_us < 0) {
-      ramp_start_us = now;
+    static bool failed_once = false;  // one event for the first failure, not one per retry
+    if (server_up) {
       boot_stage(portal::BootStage::kServerUp, now);
-      Serial.printf("music_layered: server up: brightness %d -> %d over %d s\n", BOOT_BRIGHTNESS, LED_BRIGHTNESS,
-                    (int)(kRampUs / 1000000));
+      Serial.println("music_layered: server up");
+      tele_push(tele_event(tele::Ev::kServer, now, 1));
+    } else if (!failed_once) {
+      failed_once = true;
+      tele_push(tele_event(tele::Ev::kServer, now, 0));
     }
   }
 }
@@ -196,6 +251,62 @@ static void boot_log_tick(int64_t now) {  // once per second (draw loop)
     next_log_save_us += 60000000;
   }
 }
+
+#ifndef NO_TELEMETRY
+static bool tele_send(const char* line, int n) {  // non-blocking; false: not sent (counted)
+  if (n <= 0 || tele_sock < 0) return false;
+  if (sendto(tele_sock, line, n, 0, (const sockaddr*)&tele_dest, sizeof tele_dest) < 0) {
+    tele_send_failed++;
+    return false;
+  }
+  return true;
+}
+
+// Once a second from stats_tick: queued events (at most 8 a second), the one-second numbers into the window,
+// and every 10th second the status line.
+static void tele_tick(int64_t now, const portal::BoardStats& b, float fps, float frame_max_ms) {
+  const int64_t t0 = esp_timer_get_time();
+  const bool linked = tele_dest_ok && WiFi.status() == WL_CONNECTED;
+  if (linked && tele_sock < 0) {
+    tele_sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (tele_sock >= 0) fcntl(tele_sock, F_SETFL, O_NONBLOCK);
+  }
+  char line[tele::kMaxLine];
+  if (linked) {
+    tele::Event e;
+    for (int i = 0; i < 8 && tele_ring.pop(&e); i++)
+      tele_send(line, tele::format_event(line, sizeof line, {tele_id, tele_boot, e.up_ms, tele_n++}, e));
+  }
+  const float send_ms = (float)(esp_timer_get_time() - t0) * 1e-3f + tele_carry_ms;
+  tele_carry_ms = 0;
+  tele_window.add({(uint32_t)ESP.getFreeHeap(), (uint32_t)ESP.getMinFreeHeap(),
+                   (uint32_t)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT), fps, frame_max_ms,
+                   tele::counter_delta(tele_last_overruns, b.overruns), b.queue_peak, (uint32_t)bursts_sec, send_ms});
+  if (++tele_ticks < 10) return;
+  tele_ticks = 0;
+  tele_dropped += tele_ring.take_dropped();
+  if (linked) {
+    const int64_t t1 = esp_timer_get_time();
+    int sinric = 0, power = 1, level = 100;
+#ifndef NO_ALEXA
+    if (alexa_up) {
+      const uint32_t st_alexa = alexa_state.load();
+      sinric = alexa_connected() ? 1 : 0, power = alexa_power_of(st_alexa) ? 1 : 0, level = alexa_level_of(st_alexa);
+    }
+#endif
+    const tele::Now s{(int)WiFi.RSSI(), tx_dbm(), sinric, power, level, (int)FastLED.getBrightness(),
+                      audio_live ? 1 : 0, detector.music() ? 1 : 0, bpm(detector.song_tempo_s()),
+                      show.current() ? show.current()->name : "-", tele_dropped, tele_send_failed};
+    if (tele_send(line, tele::format_status(line, sizeof line, {tele_id, tele_boot, (uint64_t)(now / 1000), tele_n++},
+                                            s, tele_window))) {
+      tele_dropped = 0;
+      tele_send_failed = 0;
+    }
+    tele_carry_ms = (float)(esp_timer_get_time() - t1) * 1e-3f;
+  }
+  tele_window.reset();
+}
+#endif
 
 static void stats_tick(int64_t now) {
   portal::BoardStats b = {};
@@ -228,6 +339,9 @@ static void stats_tick(int64_t now) {
                 (unsigned)ESP.getMinFreeHeap(), (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT),
                 detector.music() ? 1 : 0, audio_live ? 1 : 0, bpm(detector.song_tempo_s()), (unsigned)bursts_total,
                 bursts_sec, burst_str_max);
+#ifndef NO_TELEMETRY
+  tele_tick(now, b, fps, fmax);
+#endif
   n_frames = n_ages = 0;
   bursts_sec = 0;
   burst_str_max = 0;
@@ -326,6 +440,55 @@ static void draw_profile() {
 }
 #endif
 
+// The dark boot: once per frame, before the brightness is set.
+static void led_gate_tick(int64_t now) {
+  gate::Inputs in{now, false, -1, -1};
+#ifndef NO_ALEXA
+  in.alexa = alexa_up;
+#endif
+  portENTER_CRITICAL(&gate_mux);
+  in.connected_us = first_connect_us, in.power_us = first_power_us;
+  const int64_t level_us = first_level_us;
+  portEXIT_CRITICAL(&gate_mux);
+#ifndef NO_ALEXA
+  if (alexa_up) alexa_restore_window(gate::restore_window_open(in));
+#endif
+  if (!led_gate.step(in)) return;
+  ramp_start_us = now;
+  int power = 1, level = 100;
+#ifndef NO_ALEXA
+  if (alexa_up) {
+    const uint32_t a = alexa_state.load();
+    power = alexa_power_of(a) ? 1 : 0, level = alexa_level_of(a);
+  }
+#endif
+  const auto after_connect_ms = [&](int64_t t) -> int32_t {
+    return t >= 0 && in.connected_us >= 0 ? (int32_t)((t - in.connected_us) / 1000) : -1;
+  };
+  Serial.printf("music_layered: LEDs %s (%s) at %.1f s\n", power ? "on" : "off", gate::why_name(led_gate.why),
+                now * 1e-6);
+  tele_push(tele_event(tele::Ev::kLed, now, power, level, after_connect_ms(in.power_us), after_connect_ms(level_us),
+                       gate::why_name(led_gate.why)));
+}
+
+// Events for changes the loop sees: the phone's audio, the song detector's music, the playlist's pattern.
+static void change_events(int64_t now) {
+  static bool was_live = false, was_music = false;
+  static const Pattern* was_pattern = nullptr;
+  if (audio_live != was_live) {
+    was_live = audio_live;
+    tele_push(tele_event(tele::Ev::kAudio, now, audio_live ? 1 : 0, (int32_t)net_audio_live_gen()));
+  }
+  if (detector.music() != was_music) {
+    was_music = detector.music();
+    tele_push(tele_event(tele::Ev::kMusic, now, was_music ? 1 : 0));
+  }
+  if (show.current() && show.current() != was_pattern) {
+    was_pattern = show.current();
+    tele_push(tele_event(tele::Ev::kPattern, now, 0, 0, 0, 0, was_pattern->name));
+  }
+}
+
 void setup() {
   // Boot allocations first, in this order, before anything (Serial, WiFi) can fragment the heap: the tracker's
   // back and front halves, the consumers, hop, frame and telemetry queues, receive and send buffers, the two
@@ -351,7 +514,7 @@ void setup() {
 #ifdef POWER_LIMIT_MA
   FastLED.setMaxPowerInVoltsAndMilliamps(5, POWER_LIMIT_MA);
 #endif
-  FastLED.setBrightness(portal::boot_brightness(0, -1, BOOT_BRIGHTNESS, LED_BRIGHTNESS, kRampUs));
+  FastLED.setBrightness(0);  // dark until the LED gate decides (led_gate.h)
   random16_add_entropy(esp_random());
   geometry_init(FRONT_DEG);
   Serial.setTxBufferSize(1024);  // before Serial.begin: prints must not stall the draw loop
@@ -371,6 +534,27 @@ void setup() {
   } else {
     Serial.println("music_layered: NVS unavailable: no boot log");
   }
+  {  // the boot event: this reset's reason and how far the previous boot got (from the boot log)
+    static const char* const kStage[] = {"booted", "wifi_starting", "wifi_connected", "server_up",
+                                         "full_brightness", "streaming"};
+    static_assert((int)portal::BootStage::kStreaming == 5, "kStage follows portal::BootStage");
+    const uint32_t seq = boot_rec ? boot_rec->seq : 0;
+    const portal::BootRecord* prev =
+        seq > 1 && g_boot_log.rec[(seq - 1) % portal::kBootLogDepth].seq == seq - 1
+            ? &g_boot_log.rec[(seq - 1) % portal::kBootLogDepth] : nullptr;
+    tele_push(tele_event(tele::Ev::kBoot, esp_timer_get_time(), prev ? prev->up_s : 0, prev ? 0 : -1, 0, 0,
+                         portal::reset_reason_name((uint8_t)reason),
+                         prev && prev->stage <= 5 ? kStage[prev->stage] : "-"));
+#ifndef NO_TELEMETRY
+    tele_id = esp_random();
+    tele_boot = seq;
+    tele_dest.sin_family = AF_INET;
+    tele_dest.sin_port = htons(LOG_PORT);
+    tele_dest_ok = inet_aton(LOG_HOST, &tele_dest.sin_addr) != 0;
+    if (tele_dest_ok) Serial.printf("music_layered: telemetry to %s:%d (UDP)\n", LOG_HOST, LOG_PORT);
+    else Serial.printf("music_layered: LOG_HOST \"%s\" is not a numeric address: no telemetry\n", LOG_HOST);
+#endif
+  }
 
   const esp_partition_t* part = esp_ota_get_running_partition();
   Serial.printf("music_layered: free heap %u bytes, largest block %u bytes at boot; partition %s (%u KB)\n",
@@ -380,8 +564,8 @@ void setup() {
   for (int i = 0; i < n_allocs; i++)
     Serial.printf("music_layered: boot allocation %s, %u bytes: %s\n", allocs[i].what, (unsigned)allocs[i].bytes,
                   allocs[i].ok ? "ok" : "FAILED");
-  Serial.printf("music_layered: %d bulbs, LED pin %d, brightness %d (%d until the server is up), silence %d dBFS, "
-                "front %d deg; free heap %u bytes\n", NUM_LEDS, LED_PIN, LED_BRIGHTNESS, BOOT_BRIGHTNESS,
+  Serial.printf("music_layered: %d bulbs, LED pin %d, brightness %d (dark until Alexa's state is known), silence %d dBFS, "
+                "front %d deg; free heap %u bytes\n", NUM_LEDS, LED_PIN, LED_BRIGHTNESS,
                 (int)(SILENCE_DBFS), (int)(FRONT_DEG), (unsigned)ESP.getFreeHeap());
 #ifdef FORCE_PAIR
   Serial.printf("music_layered: FORCE_PAIR: the playlist alternates %d (%s) and %d (%s), music or not\n", kForcePair[0],
@@ -394,7 +578,6 @@ void setup() {
     const char* what = n_allocs > 0 && !allocs[n_allocs - 1].ok ? allocs[n_allocs - 1].what : "?";
     Serial.printf("music_layered: BOOT ALLOCATION FAILED (%s); largest free block %u bytes; no WiFi, no server, "
                   "no Alexa, playlist only\n", what, (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
-    ramp_start_us = esp_timer_get_time();  // no WiFi will start: nothing to protect
   } else {
     boot_stage(portal::BootStage::kWifiStarting, esp_timer_get_time());
     WiFi.mode(WIFI_STA);  // starts the radio, so the transmit power below holds from the first association
@@ -403,6 +586,22 @@ void setup() {
     if (e != ESP_OK) Serial.printf("music_layered: setting the WiFi transmit power failed (%s)\n", esp_err_to_name(e));
     Serial.printf("music_layered: WiFi transmit power %.1f dBm\n", tx_dbm());
     WiFi.setSleep(false);  // modem sleep adds 100+ ms receive stalls
+#ifndef NO_TELEMETRY
+    WiFi.onEvent([](arduino_event_id_t id, arduino_event_info_t info) {  // Arduino's event task
+      static bool linked = false;
+      static int last_reason = -1;
+      const int64_t now = esp_timer_get_time();
+      if (id == ARDUINO_EVENT_WIFI_STA_GOT_IP) {
+        linked = true, last_reason = -1;
+        tele_push(tele_event(tele::Ev::kWifi, now, 1, (int32_t)WiFi.RSSI(), (int32_t)WiFi.channel()));
+      } else if (id == ARDUINO_EVENT_WIFI_STA_DISCONNECTED) {
+        const int reason = info.wifi_sta_disconnected.reason;
+        if (linked || reason != last_reason)  // not one per reconnect attempt
+          tele_push(tele_event(tele::Ev::kWifi, now, 0, reason));
+        linked = false, last_reason = reason;
+      }
+    });
+#endif
     WiFi.setAutoReconnect(true);
     WiFi.begin(WIFI_SSID, WIFI_PASS);  // no wait: the URL is printed when an address arrives
 #ifndef NO_ALEXA
@@ -410,6 +609,20 @@ void setup() {
 #ifdef FAKE_SINRIC_FAIL
     alexa_up = false;  // bring-up test of the failure path: the start is skipped
 #else
+    // The observer, before the task starts (the restore may come at once). Sinric task: keep it short. (A lambda:
+    // the .ino converter would prototype a named function above alexa.h's types.)
+    alexa_set_observer([](AlexaCb what, uint32_t packed, bool in_window) {
+      const int64_t now = esp_timer_get_time();
+      portENTER_CRITICAL(&gate_mux);
+      if (what == AlexaCb::kConnected && first_connect_us < 0) first_connect_us = now;
+      if (what == AlexaCb::kPower && first_power_us < 0) first_power_us = now;
+      if (what == AlexaCb::kLevel && first_level_us < 0) first_level_us = now;
+      portEXIT_CRITICAL(&gate_mux);
+      if (what == AlexaCb::kPower || what == AlexaCb::kLevel)
+        tele_push(tele_event(tele::Ev::kAlexa, now, alexa_power_of(packed) ? 1 : 0, alexa_level_of(packed), in_window));
+      else
+        tele_push(tele_event(tele::Ev::kSinric, now, what == AlexaCb::kConnected ? 1 : 0));
+    });
     alexa_up = alexa_begin_sinric(LED_BRIGHTNESS, SINRIC_STACK, true);
 #endif
     if (alexa_up)
@@ -461,8 +674,10 @@ void loop() {
     Serial.println(line);
   }
   music_frame(show, now_ms, bursts_show, mix, BURST_GAIN, now, leds);
+  change_events(now);
+  led_gate_tick(now);  // dark (0) until it decides, then a 0 -> LED_BRIGHTNESS ramp, capped by Alexa's level
   FastLED.setBrightness(
-      std::min(portal::boot_brightness(now, ramp_start_us, BOOT_BRIGHTNESS, LED_BRIGHTNESS, kRampUs), alexa_level()));
+      std::min(portal::boot_brightness(now, ramp_start_us, 0, LED_BRIGHTNESS, kRampUs), alexa_level()));
   FastLED.show();
   if (!full_bright && ramp_start_us >= 0 && now - ramp_start_us >= kRampUs) {
     full_bright = true;

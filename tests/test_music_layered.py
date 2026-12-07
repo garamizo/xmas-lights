@@ -746,3 +746,13 @@ def test_firmware_build_leaves_out_host_programs():
     ini = (Path(__file__).resolve().parents[1] / "Arduino" / "music_layered" / "platformio.ini").read_text()
     line = next(l for l in ini.splitlines() if l.startswith("build_src_filter"))
     assert "-<host/>" in line, line
+
+
+def test_sketch_defaults_for_telemetry_and_dark_boot():
+    """The dark-boot and telemetry defaults (spec 2026-12-06-tree-telemetry-design.md): normal WiFi power since
+    the 220 uF capacitor, no dim boot brightness (the LED gate keeps the tree dark until Alexa's state is
+    known), and the relay on the home PC."""
+    ino = (Path(__file__).resolve().parents[1] / "Arduino" / "music_layered" / "music_layered.ino").read_text()
+    assert "#define WIFI_TX_POWER WIFI_POWER_19_5dBm" in ino
+    assert "BOOT_BRIGHTNESS" not in ino
+    assert '#define LOG_HOST "192.168.1.131"' in ino and "#define LOG_PORT 5140" in ino
