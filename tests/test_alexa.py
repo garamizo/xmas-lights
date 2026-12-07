@@ -80,3 +80,30 @@ def test_observer_sees_connects(host):
 
 def test_legacy_ignores_window(host):
     assert host("legacy_window")["fastled"] == "102"   # brightness 40 of 255 with the window open: on as before
+
+
+# The dark boot: alexa.h's restore window driven by music_layered's LED gate (led_gate.h), brightness as the
+# sketch computes it (min of a 0 -> 64 ramp over 3 s from the decision and Alexa's level), max 64.
+def test_combined_restored_off_with_level_before_first_frame(host):
+    o = host("combo_off_level_early")    # power off and brightness 80 at t=0, connect at 2 s
+    assert o["bright_at_3"] == "0" and o["bright_at_10"] == "0"
+
+
+def test_combined_restored_on_ramps(host):
+    o = host("combo_on")                 # connect 2 s, brightness 50 at 2.1 s, power on at 2.2 s
+    assert o["bright_at_2.2"] == "0" and o["bright_at_6"] == "32"
+
+
+def test_combined_no_state_then_late_off(host):
+    o = host("combo_no_state_late_off")  # connect 2 s, nothing (on at 7 s); power off at 9 s
+    assert o["bright_at_8"] != "0" and o["bright_at_9.1"] == "0"
+
+
+def test_combined_offline_then_restore_off(host):
+    o = host("combo_offline_restore")    # first connect at 75 s; power off and brightness 80 at 75.5 s
+    assert o["bright_at_65"] == "64" and o["bright_at_76"] == "0" and o["bright_at_90"] == "0"
+
+
+def test_combined_brightness_at_window_edge(host):
+    o = host("combo_edge")               # connect 2 s, power off 2.1 s; brightness 80 at 6.9 s and 7.1 s
+    assert o["bright_at_7.0"] == "0" and o["bright_at_7.2"] != "0"   # the documented boundary

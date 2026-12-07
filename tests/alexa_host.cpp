@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "../Arduino/common/alexa.h"
+#include "../Arduino/music_layered/led_gate.h"
 
 #define CHECK(cond, ...) do { if (!(cond)) { fprintf(stderr, "FAIL: " __VA_ARGS__); fputc('\n', stderr); return 1; } } while (0)
 
@@ -19,6 +20,44 @@ static void observe(AlexaCb what, uint32_t packed, bool in_window) {  // prints 
   printf("cb%d=%s,%d,%d,%d\n", n_cb++, names[(int)what], alexa_power_of(packed) ? 1 : 0, alexa_level_of(packed),
          in_window ? 1 : 0);
 }
+
+// The sketch's dark boot, simulated in 10 ms steps: the observer keeps the first connect and power times (as
+// the sketch does), the gate drives the window, and the brightness is min(ramp 0 -> 64 over 3 s, Alexa's).
+struct Step { int ms; int kind; int v; };  // kind 0 power, 1 brightness, 3 connect
+static int64_t first_connect_us = -1, first_power_us = -1, sim_now_us = 0;
+static void sim_observe(AlexaCb what, uint32_t, bool) {
+  if (what == AlexaCb::kConnected && first_connect_us < 0) first_connect_us = sim_now_us;
+  if (what == AlexaCb::kPower && first_power_us < 0) first_power_us = sim_now_us;
+}
+static int simulate(const Step *steps, int n_steps, const int *print_ms, const char *const *labels, int n_print,
+                    int end_ms) {
+  alexa_set_observer(sim_observe);
+  if (!alexa_begin_sinric(64, 8192, true)) return 1;
+  gate::LedGate g;
+  int64_t ramp_start_us = -1;
+  for (int ms = 0; ms <= end_ms; ms += 10) {
+    sim_now_us = (int64_t)ms * 1000;
+    for (int i = 0; i < n_steps; i++)
+      if (steps[i].ms == ms) {
+        if (steps[i].kind == 3) stub.on_connected();
+        else fire(steps[i].kind, steps[i].v);
+      }
+    const gate::Inputs in{sim_now_us, true, first_connect_us, first_power_us};
+    alexa_restore_window(gate::restore_window_open(in));
+    if (g.step(in)) ramp_start_us = sim_now_us;
+    int ramp = 0;
+    if (ramp_start_us >= 0) {
+      const int64_t dt = sim_now_us - ramp_start_us;
+      ramp = dt >= 3000000 ? 64 : (int)((64 * dt + 1500000) / 3000000);
+    }
+    const int bright = ramp < alexa_brightness() ? ramp : alexa_brightness();
+    for (int i = 0; i < n_print; i++)
+      if (print_ms[i] == ms) printf("bright_at_%s=%d\n", labels[i], bright);
+  }
+  return 0;
+}
+#define SIM(steps, prints, labels, end) \
+  simulate(steps, sizeof steps / sizeof *steps, prints, labels, sizeof prints / sizeof *prints, end)
 
 int main(int argc, char **argv) {
   CHECK(argc == 2, "usage: alexa_host <scenario>");
@@ -94,6 +133,31 @@ int main(int argc, char **argv) {
     fire(0, 0);
     fire(1, 40);
     printf("fastled=%d\n", stub.last_fastled_brightness);
+  } else if (!strcmp(s, "combo_off_level_early")) {  // restored off + level 80 before the first gate step
+    const Step st[] = {{0, 0, 0}, {0, 1, 80}, {2000, 3, 0}};
+    const int pr[] = {3000, 10000};
+    const char *lb[] = {"3", "10"};
+    CHECK(!SIM(st, pr, lb, 10000), "sim");
+  } else if (!strcmp(s, "combo_on")) {
+    const Step st[] = {{2000, 3, 0}, {2100, 1, 50}, {2200, 0, 1}};
+    const int pr[] = {2200, 6000};
+    const char *lb[] = {"2.2", "6"};
+    CHECK(!SIM(st, pr, lb, 7000), "sim");
+  } else if (!strcmp(s, "combo_no_state_late_off")) {
+    const Step st[] = {{2000, 3, 0}, {9000, 0, 0}};
+    const int pr[] = {8000, 9100};
+    const char *lb[] = {"8", "9.1"};
+    CHECK(!SIM(st, pr, lb, 10000), "sim");
+  } else if (!strcmp(s, "combo_offline_restore")) {
+    const Step st[] = {{75000, 3, 0}, {75500, 0, 0}, {75500, 1, 80}};
+    const int pr[] = {65000, 76000, 90000};
+    const char *lb[] = {"65", "76", "90"};
+    CHECK(!SIM(st, pr, lb, 90000), "sim");
+  } else if (!strcmp(s, "combo_edge")) {  // window closes 5 s after the 2 s connect
+    const Step st[] = {{2000, 3, 0}, {2100, 0, 0}, {6900, 1, 80}, {7100, 1, 80}};
+    const int pr[] = {7000, 7200};
+    const char *lb[] = {"7.0", "7.2"};
+    CHECK(!SIM(st, pr, lb, 8000), "sim");
   } else {
     CHECK(false, "unknown scenario %s", s);
   }
