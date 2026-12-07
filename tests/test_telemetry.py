@@ -114,3 +114,9 @@ def test_boot_without_previous_record(t):
 
 def test_line_that_does_not_fit_is_refused(t):
     assert t("too_small")["n"] == "-1"
+
+
+def test_first_second_of_a_link_sends_one_line(t):
+    # lwIP keeps 3 packets while it looks up the PC's address and drops the rest: the first tick of each link
+    # (boot, a reconnect, even one shorter than a tick) sends one line, the status line if due, else one event.
+    assert t("pacer")["plan"] == "0.0,1.0,8.0,8.1,0.0,0.1,8.0,1.0"

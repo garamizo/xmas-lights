@@ -164,6 +164,18 @@ int main(int argc, char** argv) {
     char line[tele::kMaxLine];
     CHECK(tele::format_event(line, sizeof line, {1, 2, 3, 4}, ev(tele::Ev::kBoot, 0, -1, 0, 0, "power_on")) > 0, "f");
     print_line("line", line);
+  } else if (!strcmp(s, "pacer")) {
+    // (linked, link generation, status due) per one-second tick -> events allowed . status allowed
+    struct Tick { bool linked; uint32_t gen; bool status_due; };
+    const Tick ticks[] = {{false, 0, false}, {true, 1, false}, {true, 1, false}, {true, 1, true},
+                          {false, 1, true},  {true, 2, true},  {true, 2, false}, {true, 3, false}};
+    tele::SendPacer p;
+    printf("plan=");
+    for (const Tick& k : ticks) {
+      const tele::SendPlan sp = p.plan(k.linked, k.gen, k.status_due);
+      printf("%s%d.%d", &k == ticks ? "" : ",", sp.events, sp.status ? 1 : 0);
+    }
+    printf("\n");
   } else if (!strcmp(s, "too_small")) {
     char line[16];
     printf("n=%d\n", tele::format_event(line, sizeof line, {1, 2, 3, 4}, ev(tele::Ev::kPattern, 0, 0, 0, 0, "rings")));

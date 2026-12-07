@@ -18,6 +18,30 @@ constexpr int kMaxLine = 400;
 
 enum class Ev : uint8_t { kBoot, kLed, kAlexa, kSinric, kWifi, kServer, kAudio, kMusic, kPattern };
 
+// What one second's send may contain. lwIP keeps only 3 packets (ARP_QUEUE_LEN) while it looks up the PC's
+// hardware address and drops the rest without an error (sendto still succeeds), and the lookup starts again on
+// every new link. So the first second of a link (boot, and each reconnect: `link_gen` counts the WiFi "got IP"
+// events, so a reconnect between two ticks counts too) sends one line, the status line if due, else one event;
+// later seconds send up to kMaxEvents events, then the status line if due.
+struct SendPlan {
+  int events;
+  bool status;
+};
+
+struct SendPacer {
+  static constexpr int kMaxEvents = 8;
+  uint32_t gen = 0;  // the link generation the address lookup has been started for; 0: none
+
+  SendPlan plan(bool linked, uint32_t link_gen, bool status_due) {
+    if (!linked) return {0, false};
+    if (link_gen != gen) {
+      gen = link_gen;
+      return {status_due ? 0 : 1, status_due};
+    }
+    return {kMaxEvents, status_due};
+  }
+};
+
 // Fields by kind (formatted as):
 //   boot     text reset reason, text2 previous boot's furthest stage, a its saved up_s; b = -1: no previous boot
 //            (rr= prev_stage= prev_up=)
