@@ -91,14 +91,14 @@ pio *args:
       echo "  -DLED_BRIGHTNESS=N  1-255, calibrate_blinker, strip_test, music_3d and music_portal (default 255), patterns_1d (default 128), music_layered (default 64)"
       echo "  -DFRONT_DEG=N       patterns_layered, music_layered: front, degrees CCW seen from above from bulb 0's side (default 0)"
       echo "  -DLED_GREEN=N, -DLED_RED=N  1-255, calibrate_blinker code colours (default 255)"
-      echo "  -DMIC_SCK=N, -DMIC_WS=N, -DMIC_SD=N  music_3d, mic_test: INMP441 microphone GPIOs (default 14, 27, 4)"
-      echo "  -DMIC_SLOT_RIGHT    music_3d, mic_test: capture the right I2S slot (level stuck near -120 dBFS with the mic wired)"
+      echo "  -DMIC_SCK=N, -DMIC_WS=N, -DMIC_SD=N  music_3d, music_layered, mic_test: INMP441 microphone GPIOs (default 14, 27, 4)"
+      echo "  -DMIC_SLOT_RIGHT    music_3d, music_layered, mic_test: capture the right I2S slot (level stuck near -120 dBFS with the mic wired)"
       echo "  -DMIC_TEST_FLOOR_DB=N, -DMIC_TEST_FULL_DB=N  mic_test: level (dBFS) for LED off / full (default -75, -30)"
       echo "  -DMIC_TEST_LED=N    mic_test: LED GPIO (default LED_BUILTIN, 2)"
-      echo "  -DMIC_GAIN_DB=N     music_3d: fixed microphone gain in dB (default: automatic gain)"
+      echo "  -DMIC_GAIN_DB=N     music_3d, music_layered: fixed microphone gain in dB (default: automatic gain)"
       echo "  -DSILENCE_DBFS=N    music_3d, music_portal, music_layered: no beats below this input level (default -60)"
       echo "  -DMUSIC_DEBUG=1     music_3d: audio and draw stats on serial once per second"
-      echo "  -DMUSIC_FAKE_I2S_FAIL=N  music_3d: the first N microphone inits fail (bring-up test)"
+      echo "  -DMUSIC_FAKE_I2S_FAIL=N  music_3d, music_layered: the first N microphone inits fail (bring-up test)"
       echo "  -DSINRIC_STACK=N    music_layered: Sinric Pro task stack in bytes (default 8192)"
       echo "  -DNO_ALEXA          music_layered: build without Sinric Pro (diagnostic)"
       echo "  -DFAKE_SINRIC_FAIL  music_layered: skip the Sinric start and report it failed (bring-up test)"
@@ -156,7 +156,7 @@ lights-portal *args:
     port="$1"; shift
     exec {{just_executable()}} pio "$port" music_portal "$@"
 
-# Flash the layered playlist with Alexa and the phone portal (a phone's browser streams its mic over WiFi): `just lights-music-layered <port> [-D flags]`
+# Flash the layered playlist with Alexa, reacting to the tree's INMP441 mic; monitor page at http://<board ip>/: `just lights-music-layered <port> [-D flags]`
 lights-music-layered *args:
     #!/usr/bin/env bash
     if [[ $# -eq 0 ]]; then exec {{just_executable()}} pio; fi

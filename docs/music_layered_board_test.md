@@ -1,34 +1,68 @@
 # music_layered: board test checklist
 
-The owner's run on the tree (its own supply, brightness 64, an Android phone with Chrome). Pass marks come from
-the spec (`docs/superpowers/specs/2026-12-05-music-layered-design.md`, Testing > Board). Write the numbers in
-the results table at the end.
+The owner's run on the tree (its own supply, brightness 64, the INMP441 mic wired as `music_3d`: SCK 14, WS 27,
+SD 4, L/R to GND). Pass marks come from the spec (`docs/superpowers/specs/2026-12-08-mic-layered-design.md`,
+Tests > Board checks; the older song and flicker rules are from `2026-12-05-music-layered-design.md`). Write the
+numbers in the results table at the end. No phone is needed: the monitor page is only for watching.
 
 ## Before you start
 
 - `Arduino/common/credentials.h` filled in (WiFi and the Sinric Pro keys).
-- Chrome on the phone: `chrome://flags/#unsafely-treat-insecure-origin-as-secure`, add the board's address
-  (`http://<ip>`, printed at boot), relaunch Chrome. The page needs this for the microphone.
 - Flash: `just lights-music-layered <port> [-D flags]` (`just pio` lists the flags).
 - Serial monitor with timestamps (the song test needs them):
   `pio device monitor -d Arduino/music_layered -p <port> -f time` (115200 baud). Leave it running and save the
   output (`... | tee run.log`) for each step.
+- `just board-relay tail` on the home PC (the firewall rule in the README first): `status.txt` and `events.txt`.
 - The once-per-second stats line. These fields matter here:
-  `draw: <fps> fps, p99 <ms>, max <ms>, age p95 <ms>` | `sinric <0/1> stack_free <B>` |
-  `heap <free> min <lowest since boot> largest <block>` | `music <0/1> live <0/1> tempo <bpm>` |
-  `bursts <total> (+<this second>, max str <strongest this second>)`. Earlier in the line: `overruns`, `disc`.
+  `audio: mic <0/1> overruns <n> missed <n> init_fail <n> restarts <n>, hop <mean>/<max> ms (mean/max; front .. core 0,
+  back .. core 1) ... level <dBFS>, gain <dB> ... disc <n>` | `draw: <fps> fps, p99 <ms>, max <ms>, age p95 <ms>` |
+  `sinric <0/1> stack_free <B>` | `heap <free> min <lowest since boot> largest <block>` |
+  `music <0/1> live <0/1> tempo <bpm>` | `bursts <total> (+<this second>, max str <strongest this second>)`.
+- Telemetry status line (every 10 s) mic fields: `mic=<0/1> lvl=<dBFS> gain=<dB> disc=<delta> front=<ms> back=<ms>
+  age=<ms>`; also `over`, `heap`, `big`.
 - Patterns by index (for `FORCE_PAIR`): 0 stripes, 1 windmill, 2 fireworks, 3 spiral, 4 rings, 5 splash,
   6 rays, 7 candycane, 8 fire, 9 clouds, 10 snow, 11 fill.
+
+## M. Microphone checks (the spec's six)
+
+**M1. Boot.** Default build. Serial: every `boot allocation ... ok` (the mic DMA buffers among them),
+`music_layered: mic: SCK 14 WS 27 SD 4, left slot, gain AGC` (`fixed <n> dB` with `-DMIC_GAIN_DB`; `right slot`
+with `-DMIC_SLOT_RIGHT`), and the capture's own line `music: I2S capture started (SCK 14, WS 27, SD 4, left slot)`.
+Open `http://<ip>/log`: this boot reaches `streaming` once the LEDs are at full brightness (`streaming` needs the
+server up, full brightness and a processed mic hop; the log also saves once a minute for the first 10 minutes).
+Pass: all of that; `status.txt` has `mic=1` and `events.txt` has `ev=mic ok=1`.
+
+**M2. Music near the tree.** Explosions on the beat, the pattern holds per song. `status.txt`: `mic=1`, `over=0`,
+`front` and `back` under 10 ms, `age` under 100 ms (8 DMA buffers bound the backlog at 80 ms).
+
+**M3. Silence.** No explosions (`bursts` total unchanged), the playlist rotates every 30 s.
+
+**M4. The page, two viewers.** Open `http://<ip>/` on a phone and a PC at once. Reload it 10 times in a row (each
+load shows the page; a failed load is a fail, and say so rather than guess the cause). Both stay connected for 5
+minutes (serial: `music_layered: viewer connected (1 of 2)`, `(2 of 2)`, no `viewer send failed`); meters move with
+the music. A third browser is refused with close 1013 (serial `a third viewer refused (1013)`; the page says to try
+again later). With both open and Sinric connected: free heap >= 53 KB and largest block >= 8 KB (`status.txt`:
+`heap`, `big`).
+
+**M5. Mic failure paths.**
+1. Unplug the data wire (SD): the I2S clock runs on and the pull-down reads zeros, so this is the silent path, not a
+   re-creation: level about -120 dBFS, no beats, the tree keeps playing. Replug.
+2. Flash `-DMUSIC_FAKE_I2S_FAIL=2`: serial `music: I2S init failed: injected (MUSIC_FAKE_I2S_FAIL); retry in 5 s`
+   twice, then `music: I2S capture started (...)`; one `ev=mic ok=0 step=fake err=0` line (the two failures are the
+   same, so one event), then `ev=mic ok=1`; the stats line shows `init_fail 2`.
+
+**M6. music_3d still works.** Reflash `just lights-music <port>` on the tree: it reacts to music as before (its
+capture now runs on the shared `mic_capture.*`).
 
 ## 1. Heap gate (first: nothing else counts if it fails)
 
 Default build: `just lights-music-layered <port>`.
 
-1. Boot, no phone. Check: every `boot allocation ... ok`; the tree comes up dim, then ramps over 3 s after
-   `server up`; the playlist runs with no phone connected. Record the boot line `free heap ... largest block`.
+1. Boot. Check: every `boot allocation ... ok`; the tree comes up dim, then ramps over 3 s after
+   `server up`; the playlist runs with no viewer connected. Record the boot line `free heap ... largest block`.
 2. Record `heap` and `largest` from the first stats line after `server up`, and again from the first line
    with `sinric 1`.
-3. Open the page on the phone, start streaming music, and keep it streaming for 10 minutes. During the run:
+3. Play music near the tree for 10 minutes, with the page open on a phone and a PC. During the run:
    - turn the home router's WiFi off for 30 s, then on (Sinric must reconnect: `sinric 0` then `sinric 1`);
    - give a few Alexa commands (on, off, a level).
 4. At the end record: the last line's `min` (lowest free heap since boot), the lowest `largest` you saw,
@@ -45,7 +79,7 @@ If it fails: flash `-DNO_ALEXA` and repeat (tells a Sinric problem from the rest
 `-DSINRIC_STACK=N`; then heap lever 4 (spec "Heap levers"). If still failing, stop: the owner chooses between
 a shorter hop queue and Alexa off.
 
-## 2. Draw rate while streaming
+## 2. Draw rate with music
 
 From the 10-minute run of step 1.
 
@@ -58,30 +92,26 @@ Pass: `fps` >= 30 and `p99` <= 50 ms in every stats line of the run.
    `profile: slowest pair A -> B ...` with an estimate of the full frame (132 pairs x 50 frames: expect a
    minute or two with the tree dark). Save all of them. It then runs normally.
 2. Flash `just lights-music-layered <port> -DFORCE_PAIR=A,B` with A and B from the slowest pair. The playlist
-   alternates those two, crossfading every 30 s, also while music plays. Stream music for 3 minutes (6
+   alternates those two, crossfading every 30 s, also while music plays. Play music near the tree for 3 minutes (6
    crossfades) so explosions are on screen (`bursts (+N)` > 0 most seconds).
 
 Pass: `fps` >= 30 in every stats line of the 3 minutes (the crossfade seconds included).
 
 (`FORCE_PAIR` builds leave the other patterns out, so their heap numbers are not comparable with step 1.)
 
-## 4. Event age and audio health vs music_portal
+## 4. Event age and audio health
 
-Same phone, room, music and phone position for both.
+From the 10-minute run of step 1 and check M2.
 
-1. `just lights-portal <port>`, stream the same music for 3 minutes. Record the median of `age p95` over the
-   run, and `overruns` and `disc` at the end.
-2. `just lights-music-layered <port>`, the same 3 minutes. Record the same.
-
-Pass: music_layered's `age p95` at most 10 ms above music_portal's; its `overruns` and `disc` not above
-music_portal's.
+Pass: `age p95` (stats line) under 100 ms, `overruns` and `missed` 0 and `disc` not growing in steady state.
+(`music_portal` is not compared any more: it measures the network path, this firmware the mic.)
 
 ## 5. Alexa
 
-Default build, streaming music.
+Default build, music playing.
 
 1. "Alexa, turn on / off <device>", "set <device> to 30 %", "brighten <device>" (the Sinric Pro device
-   name). Each acts within a few seconds; the music and the page keep running.
+   name). Each acts within a few seconds; the music reaction and the page keep running.
 2. Dark boot. Run `just board-relay tail` on the home PC (the firewall rule in the README first).
    - Alexa on at 100 %, reset the board: dark, then a 3 s ramp; `events.txt` has `ev=led why=restored power=1`.
    - "Alexa, turn off <device>", reset the board: it stays dark; `ev=led why=restored power=0`. The `pwr_ms` and
@@ -95,7 +125,7 @@ Pass: all commands act; no light before the decision; a restored "off" stays dar
 
 Default build.
 
-1. Quiet room (no music, normal room noise), the phone streaming, 2 minutes. Watch the tree and the stats.
+1. Quiet room (no music, normal room noise), the music off, 2 minutes. Watch the tree and the stats.
    Pass: `bursts <total>` does not change over the 2 minutes (every line `+0`), and the tree looks the same as
    the playlist alone (no flashes, no dimming).
 2. If it fails: note the `max str` values of the lines with `+N` > 0. Rebuild with
@@ -108,7 +138,7 @@ Record: pass/fail, the `max str` values seen, the `MIN_BURST_STRENGTH` used (if 
 
 Default build (with the `MIN_BURST_STRENGTH` from step 6, if one was needed).
 
-Playlist of 5 songs, each at least 30 s, played from another device near the phone: pauses of at least 3 s
+Playlist of 5 songs, each at least 30 s, played from another device near the tree: pauses of at least 3 s
 between most songs, and one pair crossfaded with no pause at clearly different tempi (both at least 70 bpm).
 Note the wall time of each song boundary (start of each pause, end of each pause, the crossfade).
 
@@ -128,16 +158,16 @@ Record: each boundary's time, each switch line, and which rule each one meets.
 
 ## 8. WiFi drop mid-song
 
-Still streaming music (any song, at least 20 s since the last switch). Turn the phone's WiFi off for a few
-seconds, then on, and restart streaming on the page if it stopped.
+Music playing (any song, at least 20 s since the last switch). Turn the home router's WiFi off for a few
+seconds, then on. The mic does not depend on WiFi.
 
-Pass: no `song: change` line from it. During the drop the stats show `live 0`; `music` stays 1 if the drop is
-shorter than 8 s.
+Pass: no `song: change` line from it; `live 1` and `music 1` throughout (the stats line keeps coming on serial; the
+page and telemetry reconnect when WiFi returns).
 
 ## 9. Telemetry
 
 A day with the relay running (`just board-relay status`: active). `status.txt` has a line every 10 s while the
-board is up; `events.txt` has its boots, Alexa commands, WiFi drops, phone sessions, music and patterns.
+board is up; `events.txt` has its boots, Alexa commands, WiFi drops, microphone init failures and restarts, music and patterns.
 `sendms` in the status lines stays under a few ms (sending never stalls the draw loop).
 
 ## Results
@@ -153,8 +183,12 @@ board is up; `events.txt` has its boots, Alexa commands, WiFi drops, phone sessi
 | `/log` resets | |
 | profile: slowest pair, mean / max ms, estimated frame | |
 | `FORCE_PAIR` run: worst fps | |
-| age p95: music_portal / music_layered | |
-| overruns, disc: music_portal / music_layered | |
+| age p95, `age=` in status.txt | |
+| overruns, missed, disc | |
+| M1 boot lines, `streaming` in `/log` | |
+| M4 page loads (of 10), viewers, heap / big with two viewers | |
+| M5 SD unplugged level, FAKE_I2S_FAIL events | |
+| M6 music_3d reacts | |
 | Alexa commands, boot ramp | |
 | flicker: pass/fail, max str, `MIN_BURST_STRENGTH` | |
 | song changes: boundaries, switches, pass/fail | |

@@ -190,11 +190,20 @@ the commit recorded in `model_data.h` (`music.MADMOM_COMMIT`); `just setup` inst
 The output is deterministic: `test_regenerates_byte_for_byte` (skipped without madmom
 at the pinned commit) checks it.
 
+### Music show with the layered playlist (music_layered)
+
+`just lights-music-layered /dev/ttyUSB0` flashes `Arduino/music_layered`: the layered playlist (`patterns_layered`)
+with Alexa, reacting to the music through the tree's own INMP441 microphone (wiring and `-DMIC_*` flags as in
+"Music show"; no phone and no browser microphone). It needs `Arduino/common/credentials.h`. Explosions follow the
+beats, the pattern holds while a song plays and changes between songs. Open `http://<board ip>/` (the address is
+printed at boot) for a read-only monitor: mic level, tracker meters, show and board numbers; two viewers at once
+(a third is refused), `/log` shows the boot list. Board checks: `docs/music_layered_board_test.md`.
+
 ### Board telemetry (music_layered)
 
 `music_layered` sends a status line every 10 s (WiFi signal, free memory, frame rate, Alexa state, pattern) and an
 event line whenever something happens (boot and its reset reason, the dark-boot decision, Alexa commands, Sinric
-and WiFi connects and drops, phone sessions, music, pattern changes) over UDP to the home PC. A relay there dates
+and WiFi connects and drops, microphone init failures and restarts, music, pattern changes) over UDP to the home PC. A relay there dates
 them and appends them to `~/.local/share/xmas-lights/board-log/status.txt` and `events.txt`, with its own
 `relay silent` / `relay heard` lines when the board goes quiet.
 

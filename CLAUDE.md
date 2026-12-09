@@ -34,8 +34,9 @@ of every bulb, so the firmware can draw space-dependent patterns.
   - `music_3d/` — PlatformIO music-reactive show: INMP441 I2S mic (SCK 14, WS 27, SD 4, L/R to GND; `common/mic_pins.h`) ->
     "madmom lite" beat tracker on core 0 at 22 kHz (madmom's online network 7 of 8, `music.MODEL_NET`, since 2026-12-06: it
     held the beat where network 0 slid onto a 3:2 grid; calm below beat contrast 0.45) (`audio_rate.h`: `kRate` 22000, `kHop` 220, 1024-sample frames; madmom's 22 kHz
-    filterbank, 74 bands into the network's 81 inputs; `audio_task.cpp`: IDF std I2S driver, 8 x 220-frame DMA, hops dated
-    by `sample_clock.h` from DMA completion stamps, gaps -> `BeatTracker::discontinuity`, init retry every 5 s)
+    filterbank, 74 bands into the network's 81 inputs; `audio_task.cpp`: the tracker loop over the shared capture, `mic_capture.h/.cpp` (IDF std I2S driver, 8 x 220-frame DMA, hops dated
+    by `sample_clock.h` from DMA completion stamps; also compiled by `music_layered`) and its host-compilable state machine `mic_capture_core.h`
+    (hop assembly, gaps, 500 ms unavailable / 2 s re-create / 5 s init retry); gaps -> `BeatTracker::discontinuity`)
     -> beat events (queue, depth 16) and a one-slot `ShowStatus` mailbox -> the draw loop on core 1 (`wave.h`:
     wave show mixed with the calm show). Host-compilable core (no Arduino/IDF includes): `beat_tracker.h/.cpp`
     (front end, LSTM, online DBN, downbeat vote, level/AGC/silence gate, beat confidence, stop gate), `fft.h`,
@@ -62,19 +63,25 @@ of every bulb, so the firmware can draw space-dependent patterns.
     furthest stage and uptime of the last 16 boots, kept in NVS (`Preferences`), printed at boot and at `/log`;
     no Alexa/Sinric; WiFi from `common/credentials.h`. `just lights-portal <port>`.
   - `music_layered/` — PlatformIO: `patterns_layered`'s playlist (headers from `../patterns_layered`, via
-    `-I`; `coordinates.h` only through `geometry.h`) with Alexa and `music_portal`'s phone streaming and tracker.
-    Compiles `music_portal`'s sources unchanged through one-line wrapper `.cpp` files (`net_audio`, `portal_core`,
-    `portal_server`, `boot_log`; `beat_tracker.cpp` from `../music_3d`); never edit them for this firmware. Its
-    pre-script `gen_page.py` regenerates `../music_portal/portal_page.h` (the copy `portal_server.cpp` includes)
-    with `music_portal/gen_page.py`'s `generate()`. `music_layered.ino` is `music_portal.ino`'s setup (boot
-    allocations first, boot log, WiFi with TX power, server retry, stats line) plus Alexa: state-only
+    `-I`; `coordinates.h` only through `geometry.h`) with Alexa, reacting to the tree's own INMP441 mic (as `music_3d`; the phone page and WebSocket audio are gone from it).
+    Audio: `../music_3d/mic_capture.cpp` (via the one-line wrapper `mic_capture.cpp`; the shared IDF I2S capture over
+    `mic_capture_core.h`), `mic_hops.h` (raw 32-bit hops -> `portal::Hop`), `mic_audio.h/.cpp` (front task on core 0:
+    capture -> `portal::FrontConsumer`; back task on core 1: `BackConsumer`, events, `ShowStatus`, snapshot; mic stats).
+    Compiles music_portal's and music_3d's sources unchanged through one-line wrapper `.cpp` files (`portal_core`,
+    `boot_log` from `../music_portal`; `beat_tracker`, `mic_capture` from `../music_3d`); never edit them for this
+    firmware. Web: `monitor_server.h/.cpp` (esp_http_server; `/` the monitor page sent in 1 KB chunks, `/data`, `/log`,
+    `/ws`: at most 2 viewers (`monitor_json.h` `Viewers`), a third is closed with 1013; every 100 ms one JSON text frame:
+    `portal::stats_json` plus a spliced `"layered"` object; viewers send a `k` keepalive every 5 s), `monitor.html`
+    (read-only: mic level, tracker meters, activation trace, show and board panels; no microphone in the browser)
+    gzipped by the pre-script `gen_page.py` into the generated, gitignored `monitor_page.h`. `music_layered.ino` is
+    `music_portal.ino`'s setup (boot allocations first, Serial after the reserves, boot log, WiFi with TX power, server retry, stats line) plus Alexa: state-only
     `alexa_begin_sinric` after `WiFi.begin`; brightness each frame `min(ramp, Alexa level)`, Alexa's 100 % =
     `LED_BRIGHTNESS`. Dark boot (`led_gate.h`, host-tested in `tests/test_telemetry.py` and, with `alexa.h`'s
     restore window, `tests/test_alexa.py`): brightness 0 until Sinric Pro's restore delivers a power callback
     (`restored`), or 5 s after the first connect without one (`no_state`, on), or 60 s after boot (`offline`, on),
     or at once without Alexa (`no_alexa`); then a 0 -> level ramp over 3 s. Telemetry (`telemetry.h`, host-tested
     in `tests/test_telemetry.py`): a status line every 10 s (aggregated over the 10 one-second stats ticks) and
-    event lines (boot, led, alexa, sinric, wifi, server, audio, music, pattern; queued in a 32-deep drop-oldest
+    event lines (boot, led, alexa, sinric, wifi, server, audio, mic, music, pattern; queued in a 32-deep drop-oldest
     ring from any task, at most 3 lines sent per second, status included: lwIP holds only 3 packets while it looks up
     the PC's address) over UDP (lwIP socket, non-blocking `sendto`, numeric
     `LOG_HOST` only) to the board relay (`src/xmas_lights/board_relay.py`, `just board-relay`). Sinric Pro without TLS (`-DSINRICPRO_NOSSL` in its `platformio.ini` only: plain WebSocket,
@@ -90,9 +97,15 @@ of every bulb, so the firmware can draw space-dependent patterns.
     cap) or when the pattern has been on screen `SONG_MAX_MS` (the per-pattern cap, held or not, reported as
     cap), serial line `song: change <gap|tempo|cap> after <s> s, tempo <old> -> <new> bpm` (`after`: the
     pattern's on-screen time; `-` for an unknown tempo, always the new one of a gap or cap). The stats line adds
-    `sinric <0/1> stack_free <B>`, `music <0/1> live <0/1> tempo <bpm>` and `bursts <total> (+<n>, max str <s>)`.
+    `sinric <0/1> stack_free <B>`, `music <0/1> live <0/1> tempo <bpm>` and `bursts <total> (+<n>, max str <s>)`; its audio part
+    starts `mic <0/1> overruns <n> missed <n> init_fail <n> restarts <n>`. Telemetry status adds `mic= lvl= gain= disc= front=
+    back= age=` (`over` = overruns + missed delta); events `ev=mic ok=1`, `ev=mic ok=0 step=<id> err=<n>` (once per distinct
+    step/error until the next success), `ev=mic restart=1`. Boot stage `streaming` (the last) is marked only when the server
+    is up, brightness is full and the tracker has processed a mic hop (`layered::streaming_due`); the minute saves run for
+    the first 10 min whether or not audio runs.
     Flags `-DLED_PIN`, `-DLED_BRIGHTNESS` (64), `-DWIFI_TX_POWER` (`WIFI_POWER_19_5dBm`; 8.5 dBm if brownouts return),
-    `-DLOG_HOST` (`"192.168.1.131"`), `-DLOG_PORT` (5140), `-DNO_TELEMETRY`, `-DSILENCE_DBFS`,
+    `-DLOG_HOST` (`"192.168.1.131"`), `-DLOG_PORT` (5140), `-DNO_TELEMETRY`, `-DSILENCE_DBFS` (-60),
+    mic flags as `music_3d`: `-DMIC_SCK/WS/SD` (`common/mic_pins.h`), `-DMIC_SLOT_RIGHT`, `-DMIC_GAIN_DB` (unset = AGC), `-DMUSIC_FAKE_I2S_FAIL=N`,
     `-DPATTERN_SPEED` (50: the playlist's animation speed in percent, `Show::set_speed`; slow under the
     explosions; rotation and crossfades stay real time), `-DLED_DITHER=0`, `-DFRONT_DEG` (0), `-DSINRIC_STACK` (8192), `-DPOWER_LIMIT_MA` (FastLED 5 V cap, unset), `-DBURST_GAIN` (1.0),
     `-DMIN_BURST_STRENGTH` (0: off; the quiet-room flicker lever), `-DSONG_GAP_MS` (2000), `-DSONG_END_MS` (8000),
@@ -112,7 +125,7 @@ of every bulb, so the firmware can draw space-dependent patterns.
     firmware closes it, in which brightness requests set the level only, and an observer called from each
     callback with the resulting state) and
     `credentials.h` (`WIFI_SSID`, `WIFI_PASS`, `APP_KEY`, `APP_SECRET`, `LIGHT_ID`; gitignored,
-    template `credentials.example.h`); `mic_pins.h` (INMP441 GPIO defaults, shared by `music_3d` and `mic_test`).
+    template `credentials.example.h`); `mic_pins.h` (INMP441 GPIO defaults, shared by `music_3d`, `music_layered` and `mic_test`).
   - `strip_test/` — PlatformIO strip test: one 50-bulb block lit per second, color changes
     each pass; checks data pin, bulb count and fading. `just pio <port> strip_test [-DLED_PIN=N]
     [-DLED_COUNT=N]`. Override macros are `LED_PIN`/`LED_COUNT`, never `DATA_PIN`/`NUM_LEDS`:
