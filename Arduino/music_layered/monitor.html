@@ -1,0 +1,195 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Tree monitor</title>
+<style>
+:root{--w:min(96vw,520px)}
+body{background:#0b0d14;color:#ddd;font:14px system-ui;margin:0;display:flex;flex-direction:column;align-items:center;padding-bottom:12px}
+body>*{flex:none}
+#stats{color:#9c9;font:11px ui-monospace,monospace;min-height:14px;text-align:center;padding:1px 8px}
+#meter{width:var(--w);height:6px;background:#1a1a22;border-radius:3px;overflow:hidden;margin:3px 0;position:relative}
+#lvl{height:100%;width:0;background:#3c9;transition:width .05s}
+#sil{position:absolute;top:0;bottom:0;width:2px;background:#fff8}
+#trace{width:var(--w);height:auto}
+#conf{width:var(--w);display:grid;grid-template-columns:auto 1fr auto;gap:1px 8px;align-items:center;font-size:11px;color:#aaa;margin:1px 0 3px}
+#conf .b{height:7px;background:#1a1a22;border-radius:5px;position:relative;overflow:hidden}
+#conf .f{height:100%;width:0;border-radius:5px;transition:width .15s}
+#conf .th{position:absolute;top:0;bottom:0;width:2px;background:#fff8}
+#mode{font-weight:600;padding:1px 8px;border-radius:9px}
+.lab{color:#888;font-size:10px;width:var(--w);margin-top:2px}
+#conn{font-weight:600;text-align:center;padding:6px 8px 2px}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:1px 12px;width:var(--w);font:11px ui-monospace,monospace;color:#9ab;padding:2px 0 6px}
+.grid b{color:#dde;font-weight:600}
+#micline{width:var(--w);font:11px ui-monospace,monospace;color:#9ab}
+a{color:#8ad}
+details{color:#888;max-width:720px;font-size:12px;padding:4px 10px 10px}summary{cursor:pointer;text-align:center}
+</style></head>
+<body>
+<div id="conn">connecting...</div>
+<div id="stats">waiting for the board</div>
+<div class="lab">Microphone level (dBFS; white tick = silence gate)</div>
+<div id="meter"><div id="lvl"></div><div id="sil"></div></div>
+<div id="micline"></div>
+<div id="conf">
+  <span>beat contrast</span><div class="b"><div class="f" id="cf"></div><div class="th" id="ct"></div></div><span id="cv">-</span>
+  <span>beat regularity</span><div class="b"><div class="f" id="pf"></div><div class="th" id="pt"></div></div><span id="pv">-</span>
+  <span>beat strength</span><div class="b"><div class="f" id="sf"></div></div><span id="sv">-</span>
+  <span>mode</span><span id="hold" style="color:#888"></span><span id="mode">-</span>
+  <span>tempo</span><span id="tempo" style="color:#ddd"></span><span id="meterv">-</span>
+</div>
+<div class="lab">Board: beat probability of each 10 ms frame (cyan), fired beats (white; red = downbeat), last 5 s</div>
+<canvas id="trace" width="600" height="62"></canvas>
+<div class="lab">Show</div>
+<div id="show" class="grid"></div>
+<div class="lab">Board health</div>
+<div id="board" class="grid"></div>
+<div class="lab"><a href="log">boot log</a></div>
+<details><summary>how it works</summary>The tree's I2S microphone feeds the board's beat tracker (madmom lite: one int8 network + madmom's online
+beat tracker + the causal downbeat vote), which drives the real tree; this page only watches. conf = beat contrast /
+regularity (white tick = threshold): calm after 8 beats in a row with both below their ticks, or 4 s without a
+beat; back to the show after 2 sure beats. Stop gate: when the sound stays 18 dB below its recent peak for 1 s the
+show fades out in 0.25 s; stopped for over 2 s counts as the end (calm). Up to two viewers at once.
+Model CC BY-NC-SA 4.0 (non-commercial).</details>
+<script id="monitor-logic">
+// Pure monitor logic (no DOM): also run by node in tests/test_monitor_page.py.
+const RATE = 22000  // the board's tracker rate: stream positions in the JSON are samples at this rate
+const KEEPALIVE_MS = 5000  // the board's LRU purge counts only received data as use
+
+function wsUrl(protocol, host) { return (protocol === 'https:' ? 'wss://' : 'ws://') + host + '/ws' }
+
+// 500 ms doubling to 8 s
+function reconnectDelay(attempt) { return Math.min(500 * 2 ** attempt, 8000) }
+
+function modeName(s) {
+  const l = s.layered, mic = l && l.mic
+  if (!mic || !mic.capturing) return 'no audio'
+  if (!s.gate) return 'quiet'
+  if (s.calm) return 'calm'
+  if (s.stopped) return 'stopped'
+  return 'tracking'
+}
+
+function micText(m) {
+  if (!m) return 'no mic data'
+  const t = `${m.capturing ? 'capturing' : 'not capturing'}, overruns ${m.overruns}, missed ${m.missed}, ` +
+    `init failures ${m.init_failures}, restarts ${m.restarts}`
+  return m.err ? t + ', last error: ' + m.err : t
+}
+
+function meterFraction(level, floor = -90, top = 0) {
+  const f = (level - floor) / (top - floor)
+  return Number.isFinite(f) ? Math.max(0, Math.min(1, f)) : 0
+}
+</script>
+<script>
+const $ = id => document.getElementById(id)
+const acts = []  // [stream position, beat probability]
+const evs = []   // {pos, down, period, s}
+let info = null, ws = null, attempt = 0, retryTimer = 0, newest = 0, firstAt = 0
+const conn = s => { $('conn').textContent = s }
+const sec = pos => pos / RATE
+
+function openSocket() {
+  conn(attempt ? 'reconnecting...' : 'connecting...')
+  const s = new WebSocket(wsUrl(location.protocol, location.host))
+  ws = s
+  s.onopen = () => { if (ws === s) { acts.length = evs.length = 0; newest = 0 } }
+  s.onmessage = e => {
+    if (ws !== s || typeof e.data !== 'string') return
+    let j
+    try { j = JSON.parse(e.data) } catch { return }
+    attempt = 0
+    info = j
+    for (const v of j.events || []) { evs.push(v); newest = Math.max(newest, v.pos) }
+    for (const [p, a] of j.acts || []) { acts.push([p, a]); newest = Math.max(newest, p) }
+    while (acts.length > 700) acts.shift()
+    while (evs.length > 100) evs.shift()
+    conn('live')
+  }
+  s.onclose = e => {
+    if (ws !== s) return
+    ws = null
+    const d = reconnectDelay(attempt++)
+    conn((e.code === 1013 ? 'two viewers already connected' : 'disconnected') + `; retrying in ${(d / 1000).toFixed(1)} s`)
+    retryTimer = setTimeout(openSocket, d)
+  }
+}
+setInterval(() => { if (ws && ws.readyState === 1) ws.send('k') }, KEEPALIVE_MS)
+
+function confMeter() {
+  const [cmin, pmin, after, leave] = info.th || [0.45, 0.35, 8, 2], sure = !(info.contrast < cmin && info.periodicity < pmin)
+  const bar = (f, t, v, min) => {
+    $(f).style.width = Math.max(0, Math.min(1, v)) * 100 + '%'
+    $(f).style.background = v >= min ? '#3c9' : '#a84'
+    $(t).style.left = min * 100 + '%'
+  }
+  bar('cf', 'ct', info.contrast, cmin); bar('pf', 'pt', info.periodicity, pmin)
+  $('cv').textContent = info.contrast.toFixed(2); $('pv').textContent = info.periodicity.toFixed(2)
+  $('sf').style.width = info.strength * 100 + '%'; $('sf').style.background = `hsl(${40 + 100 * info.strength},60%,45%)`
+  $('sv').textContent = info.strength.toFixed(2)
+  const name = modeName(info), m = $('mode')
+  m.textContent = name.toUpperCase()
+  m.style.background = { 'no audio': '#5a1d1d', quiet: '#333', stopped: '#5a2a4a', calm: '#6a5320', tracking: '#1f6a3a' }[name]
+  $('hold').textContent = name === 'no audio' ? 'the microphone is not delivering audio' : name === 'quiet' ? `below ${silenceDb()} dBFS` :
+    name === 'stopped' ? (info.ended ? 'music ended: calm until sure beats' : 'sound down 18 dB for 1 s: show paused') :
+      name === 'calm' ? (sure ? `sure beats (back to beats after ${leave})` : 'unsure beats') :
+        (sure ? 'sure beats' : `unsure beats (calm after ${after} in a row)`)
+}
+const silenceDb = () => (info && Number.isFinite(info.silence_dbfs) ? info.silence_dbfs : -60)
+
+const tctx = $('trace').getContext('2d')
+function trace() {
+  const w = 600, h = 62, past = 5, t = sec(newest), x = tt => (tt - t + past) / past * w, y = a => h - 6 - a * (h - 12)
+  tctx.fillStyle = '#101018'; tctx.fillRect(0, 0, w, h)
+  tctx.strokeStyle = '#333'; tctx.beginPath(); tctx.moveTo(0, y(0.5)); tctx.lineTo(w, y(0.5)); tctx.stroke()
+  for (let k = evs.length - 1; k >= 0 && sec(evs[k].pos) > t - past; k--) {
+    tctx.strokeStyle = evs[k].down ? '#ff3c3c' : '#cccccc'; tctx.lineWidth = 2
+    tctx.beginPath(); tctx.moveTo(x(sec(evs[k].pos)), 0); tctx.lineTo(x(sec(evs[k].pos)), h); tctx.stroke()
+  }
+  tctx.strokeStyle = '#3cf'; tctx.lineWidth = 1.5; tctx.beginPath()
+  acts.forEach(([p, a], i) => { if (i) tctx.lineTo(x(sec(p)), y(a)); else tctx.moveTo(x(sec(p)), y(a)) })
+  tctx.stroke()
+}
+
+const BOARD = [
+  ['hop mean ms', b => b.hop_mean_ms.toFixed(2)], ['hop max ms', b => b.hop_max_ms.toFixed(2)],
+  ['heap free', b => b.heap_free], ['heap min', b => b.heap_min], ['heap largest', b => b.heap_largest],
+  ['stack free', b => b.stack_free],
+  ['discontinuities', () => info.discontinuities], ['full resets', () => info.full_resets],
+  ['fps', b => b.fps.toFixed(1)], ['draw p99 ms', b => b.draw_p99_ms.toFixed(2)], ['draw max ms', b => b.draw_max_ms.toFixed(2)],
+  ['event age p95 ms', b => b.age_p95_ms.toFixed(1)], ['overruns', b => b.overruns], ['queue peak', b => b.queue_peak],
+  ['stale hops', b => b.stale_hops], ['sends skipped', b => b.sends_skipped], ['ring overflow', b => b.ring_overflow],
+  ['RSSI dBm', b => b.rssi], ['lateness max ms', b => b.lateness_max_ms.toFixed(1)], ['uptime s', b => b.uptime_s],
+]
+const SHOW = [
+  ['pattern', l => l.pattern], ['music', l => l.music ? 'on' : 'off'], ['live audio', l => l.live ? 'yes' : 'no'],
+  ['song tempo', l => l.bpm ? l.bpm.toFixed(0) + ' bpm' : '-'], ['bursts', l => l.bursts],
+  ['Alexa power', l => l.power], ['Alexa level', l => l.level], ['brightness', l => l.bright],
+  ['LED gate', l => l.led], ['Sinric', l => l.sinric ? 'connected' : 'no'],
+  ['mic front ms', l => l.mic.front_ms.toFixed(2)], ['mic back ms', l => l.mic.back_ms.toFixed(2)],
+]
+const grid = (id, rows, o) => { $(id).innerHTML = rows.map(([k, f]) => `<div>${k} <b>${f(o)}</b></div>`).join('') }
+let panelAt = 0
+
+function loop() {
+  requestAnimationFrame(loop)  // first: an exception below must not stop the drawing
+  trace()
+  if (!info || !info.board) return
+  const wall = performance.now(), l = info.layered
+  const n = evs.length, bpm = n > 1 ? 60 / evs[n - 1].period : 0
+  $('stats').textContent = `level ${info.level.toFixed(0)} dBFS · gain ${info.gain >= 0 ? '+' : ''}${info.gain.toFixed(0)} dB · ` +
+    `${modeName(info)} · conf ${info.contrast.toFixed(2)}/${info.periodicity.toFixed(2)} · up ${info.board.uptime_s} s`
+  confMeter()
+  $('tempo').textContent = bpm ? bpm.toFixed(0) + ' bpm' : '-'; $('meterv').textContent = info.meter + '/4'
+  $('lvl').style.width = meterFraction(info.level) * 100 + '%'
+  $('lvl').style.background = info.gate ? '#3c9' : '#555'
+  $('sil').style.left = meterFraction(silenceDb()) * 100 + '%'
+  if (wall - panelAt < 250) return
+  panelAt = wall
+  $('micline').textContent = l ? micText(l.mic) : ''
+  grid('board', BOARD, info.board)
+  if (l) grid('show', SHOW, l)
+}
+openSocket()
+requestAnimationFrame(loop)
+</script>
+</body></html>

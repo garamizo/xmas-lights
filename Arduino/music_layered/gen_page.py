@@ -1,9 +1,8 @@
-"""Regenerates ../music_portal/portal_page.h (generated, gitignored) for the music_layered firmware.
+"""Regenerates monitor_page.h (generated, gitignored) from monitor.html for the music_layered firmware.
 
-portal_server.cpp, compiled here through a wrapper, includes "portal_page.h" from its own directory
-(music_portal/), so that is the copy this firmware uses: regenerating it before every build keeps a fresh
-clone building and a stale page out. The work is music_portal/gen_page.py's generate(), loaded by path: in
-that module `Import` is undefined (it is SCons's, not a builtin), so its own PlatformIO branch does not run.
+The work is music_portal/gen_page.py's render(), loaded by path (in that module `Import` is undefined -- it is
+SCons's, not a builtin -- so its own PlatformIO branch does not run); its text is renamed for the monitor page.
+The header is rewritten only when its text changed.
 
 PlatformIO pre-script (`extra_scripts = pre:gen_page.py`) or stand-alone: `python gen_page.py`.
 """
@@ -26,4 +25,12 @@ try:
     spec.loader.exec_module(gen_page)
 finally:
     sys.dont_write_bytecode = dont_write
+
+text = (gen_page.render((here / "monitor.html").read_bytes())
+        .replace("kPortalPage", "kMonitorPage").replace("portal.html", "monitor.html"))
+out = here / "monitor_page.h"
+if not out.exists() or out.read_text() != text:
+    out.write_text(text)
+
+# Task 6 drops this line (with portal_server.cpp, the only user of portal_page.h in this firmware).
 gen_page.generate(portal / "portal.html", portal / "portal_page.h")
