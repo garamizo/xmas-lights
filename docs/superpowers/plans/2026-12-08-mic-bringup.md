@@ -36,7 +36,7 @@ blocks -> RMS dBFS -> LEDC PWM on `LED_BUILTIN`, a serial line once per second.
    not noise and not the error blink (data does arrive, it is zeros). Task 2, Step 4.
 2. L/R tied high (data in the right slot): LED stays dark with sound; `-DMIC_SLOT_RIGHT` build must light it.
    Task 2, Step 4 (build check) and the README paragraph.
-3. I2S init failing (e.g. `-DMIC_SCK=34`, an input-only pin): serial names the failing IDF call, LED blinks
+3. I2S init failing (e.g. `-DMIC_SCK=40`, not a GPIO on the ESP32): serial names the failing IDF call, LED blinks
    2 Hz, init retried every 5 s, no reboot loop. Task 2, Step 4.
 4. `-DMIC_*` overrides still reach `music_3d` after the move to the shared header (a stale copy of the old
    defaults must not win). Task 1, Step 1.
@@ -151,7 +151,7 @@ Expected: `SUCCESS`, then `restored`.
 
 - [ ] **Step 4: Variant builds** (Review Focus 2, 3) — each `SUCCESS`:
   `PLATFORMIO_BUILD_FLAGS="-DMIC_SLOT_RIGHT" pio run -d Arduino/mic_test`,
-  `PLATFORMIO_BUILD_FLAGS="-DMIC_SCK=34" pio run -d Arduino/mic_test` (builds; on the board it must blink).
+  `PLATFORMIO_BUILD_FLAGS="-DMIC_SCK=40" pio run -d Arduino/mic_test` (builds; on the board it must blink).
   Read the code once against Review Focus 1-3: a zero block gives `-inf`, LED off, no blink; an init
   failure blinks and retries; a timeout discards only the partial block; the decay uses float math.
   The behaviour itself is checked on the board (Final verification), not by a host test: the sketch is a
@@ -178,7 +178,7 @@ git commit -m "feat(mic_test): onboard LED follows the INMP441 level; just mic-t
 - `pio run -d Arduino/music_3d` and `pio run -d Arduino/mic_test`: `SUCCESS`.
 - `/home/garamizo/xmas-lights/.env/bin/pytest -q -m "not slow"` from the worktree (the main checkout's venv: no Python changes on this branch, so its editable install is equivalent; expected all pass).
 - Board checks are the owner's (spec "Testing"): bench with `just mic-test` (sound brightens the LED and it
-  fades within a second; SD wire pulled: LED off, level `-inf`, no blink; `just mic-test <port> -DMIC_SCK=34`:
+  fades within a second; SD wire pulled: LED off, level `-inf`, no blink; `just mic-test <port> -DMIC_SCK=40`:
   serial names the failing call, 2 Hz blink, a retry line every 5 s; optional: L/R to 3.3 V -> dark with sound,
   `-DMIC_SLOT_RIGHT` -> works again), then
   `just lights-music <port> -DLED_BRIGHTNESS=64 -DMUSIC_DEBUG=1`.
