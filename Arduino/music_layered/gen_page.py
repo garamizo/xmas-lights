@@ -31,6 +31,3 @@ text = (gen_page.render((here / "monitor.html").read_bytes())
 out = here / "monitor_page.h"
 if not out.exists() or out.read_text() != text:
     out.write_text(text)
-
-# Task 6 drops this line (with portal_server.cpp, the only user of portal_page.h in this firmware).
-gen_page.generate(portal / "portal.html", portal / "portal_page.h")

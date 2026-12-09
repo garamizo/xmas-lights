@@ -763,3 +763,22 @@ def test_sketch_caps_sends_per_second():
     assert "tele::send_plan(" in src           # tele_tick sends what the plan allows
     assert "tele_link_gen" not in src          # no link counter: the cap holds whatever the event timing
     assert "i < 8 &&" not in src               # no burst of 8
+
+
+def test_layered_takes_audio_from_the_mic():
+    d = Path(__file__).resolve().parents[1] / "Arduino/music_layered"
+    assert not (d / "net_audio.cpp").exists() and not (d / "portal_server.cpp").exists()
+    assert (d / "mic_capture.cpp").read_text().strip() == '#include "../music_3d/mic_capture.cpp"  // music_3d\'s source, compiled unchanged into this firmware'
+    ino = (d / "music_layered.ino").read_text()
+    assert "mic_audio_begin(" in ino and "net_audio" not in ino and "portal_begin(" not in ino
+
+
+def test_page_is_sent_in_small_chunks():
+    src = (Path(__file__).resolve().parents[1] / "Arduino/music_layered/monitor_server.cpp").read_text()
+    assert "httpd_resp_send_chunk" in src and "kPageChunk = 1024" in src
+    assert "max_open_sockets = 4" in src
+
+
+def test_mic_init_runs_on_the_front_task():
+    src = (Path(__file__).resolve().parents[1] / "Arduino/music_layered/mic_audio.cpp").read_text()
+    assert "mic_driver()" in src and "xSemaphoreTake" in src  # begin waits for the task's first init

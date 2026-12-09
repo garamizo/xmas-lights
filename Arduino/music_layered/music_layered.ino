@@ -1,10 +1,12 @@
-// music_layered: patterns_layered's playlist (warm glow + rotating 3D patterns) with Alexa, and music_portal's
-// phone streaming. The board serves the page (GET /), the bulb positions (GET /data), the boot log (GET /log)
-// and a WebSocket (/ws, int16 audio frames in, stats JSON out); the audio tasks run madmom lite (madmom's
-// online beat network and DBN ported to C++, model CC BY-NC-SA 4.0, non-commercial) on the stream. All of that
-// is music_portal's code, compiled here unchanged through the one-line wrapper .cpp files. Alexa (Sinric Pro,
-// ../common/alexa.h, state-only: this loop alone sets the brightness) runs on a plain WebSocket
-// (SINRICPRO_NOSSL, platformio.ini): a TLS handshake needs more heap than this firmware has.
+// music_layered: patterns_layered's playlist (warm glow + rotating 3D patterns) with Alexa, reacting to the tree's
+// INMP441 microphone (I2S, pins from ../common/mic_pins.h; capture shared with music_3d through the one-line
+// wrapper mic_capture.cpp). The audio tasks (mic_audio.h) run madmom lite (madmom's online beat network and DBN
+// ported to C++, model CC BY-NC-SA 4.0, non-commercial) in two halves, with music_portal's consumers
+// (portal_core.cpp, compiled here unchanged through its wrapper). The board serves a monitor (monitor_server.h):
+// the page (GET /), the bulb positions (GET /data), the boot log (GET /log) and a WebSocket (/ws, the monitor
+// JSON every 100 ms to up to two viewers). Alexa (Sinric Pro, ../common/alexa.h, state-only: this loop alone
+// sets the brightness) runs on a plain WebSocket (SINRICPRO_NOSSL, platformio.ini): a TLS handshake needs more
+// heap than this firmware has.
 //
 // The playlist always runs. On top, each beat the tracker is confident about (gate open, not calm, not stopped,
 // strength >= MIN_BURST_STRENGTH) draws an explosion (the wave show's burst), faded by ShowMix's 1 - m. While
@@ -12,9 +14,7 @@
 // (a gap, a tempo jump or the 4-minute cap); with no music the 30 s rotation runs. Whatever the music does, no
 // pattern stays on screen longer than SONG_MAX_MS (song_frame in layered_music.h).
 //
-// The page needs a secure context for the microphone. Over plain http, Chrome needs the flag
-// chrome://flags/#unsafely-treat-insecure-origin-as-secure with the board's address (location.origin) added,
-// then a relaunch. Credentials: ../common/credentials.h (WiFi and the Sinric Pro keys).
+// Credentials: ../common/credentials.h (WiFi and the Sinric Pro keys).
 //
 // Dark boot (led_gate.h): the LEDs stay dark from power-up until Alexa's stored on/off state arrives through
 // Sinric Pro's restore (alexa.h's restore window keeps a restored brightness from switching it on), then ramp
@@ -44,8 +44,8 @@
 #ifndef NO_ALEXA
 #include "../common/alexa.h"
 #endif
-#include "net_audio.h"
-#include "portal_server.h"
+#include "mic_audio.h"
+#include "monitor_server.h"
 #include "led_gate.h"
 #include "telemetry.h"
 
@@ -221,13 +221,12 @@ static void network_tick(int64_t now) {
   const IPAddress ip = WiFi.localIP();
   if ((uint32_t)ip != 0 && (uint32_t)ip != shown_ip) {
     shown_ip = (uint32_t)ip;
-    Serial.printf("music_layered: open http://%s/ (Chrome flag: chrome://flags/#unsafely-treat-insecure-origin-as-secure)\n",
-                  ip.toString().c_str());
+    Serial.printf("music_layered: open http://%s/\n", ip.toString().c_str());
     Serial.printf("music_layered: connected, WiFi transmit power %.1f dBm\n", tx_dbm());
     boot_stage(portal::BootStage::kWifiConnected, now);
   }
   if (!server_up && now >= next_server_try_us) {
-    server_up = portal_begin();  // prints its own error
+    server_up = monitor_begin();  // prints its own error
     next_server_try_us = now + kServerRetryUs;
     static bool failed_once = false;  // one event for the first failure, not one per retry
     if (server_up) {
@@ -242,7 +241,7 @@ static void network_tick(int64_t now) {
 }
 
 static void boot_log_tick(int64_t now) {  // once per second (draw loop)
-  if (!streamed && net_audio_live_gen() != 0) {
+  if (!streamed && mic_audio_live_gen() != 0) {
     streamed = true;
     boot_stage(portal::BootStage::kStreaming, now);
   }
@@ -307,17 +306,45 @@ static void tele_tick(int64_t now, const portal::BoardStats& b, float fps, float
 }
 #endif
 
+// The show's and the mic's state for the monitor page (once a second).
+static layered::ShowInfo show_info(float front_ms, float back_ms) {
+  layered::ShowInfo li = {};
+  snprintf(li.pattern, sizeof li.pattern, "%s", show.current() ? show.current()->name : "-");
+  li.music = detector.music();
+  li.live = audio_live;
+  li.bpm = bpm(detector.song_tempo_s());
+  li.bursts = bursts_total;
+  li.power = 1, li.level = 100;
+#ifndef NO_ALEXA
+  if (alexa_up) {
+    const uint32_t a = alexa_state.load();
+    li.power = alexa_power_of(a) ? 1 : 0, li.level = alexa_level_of(a);
+    li.sinric = alexa_connected();
+  }
+#endif
+  li.bright = FastLED.getBrightness();
+  snprintf(li.led, sizeof li.led, "%s", ramp_start_us < 0 ? "-" : gate::why_name(led_gate.why));
+  const MicAudioStats m = mic_audio_stats();
+  li.capturing = m.capturing;
+  li.overruns = m.overruns, li.missed = m.missed, li.init_failures = m.init_failures, li.restarts = m.restarts;
+  li.front_ms = front_ms, li.back_ms = back_ms;
+  if (!m.last_init.ok && strcmp(m.last_init.id, "none") != 0)  // the last attempt failed: its short step id and error
+    snprintf(li.err, sizeof li.err, "%s: %s", m.last_init.id,
+             strcmp(m.last_init.id, "fake") ? esp_err_to_name((esp_err_t)m.last_init.err) : "MUSIC_FAKE_I2S_FAIL");
+  return li;
+}
+
 static void stats_tick(int64_t now) {
   portal::BoardStats b = {};
   float front_ms = 0, back_ms = 0;
-  net_audio_board_stats(&b, &front_ms, &back_ms);
+  mic_audio_board_stats(&b, &front_ms, &back_ms);
   float fmax = 0;
   for (int i = 0; i < n_frames; i++) fmax = std::max(fmax, frame_ms[i]);
   const float fps = n_frames * 1e6f / (float)(now - stats_us);
   const float fp99 = percentile(frame_ms, n_frames, 0.99f);
   const float ap95 = percentile(age_ms, n_ages, 0.95f);
-  portal_set_draw_stats(b, fps, fp99, fmax, ap95);
-  const portal::Snapshot s = net_audio_snapshot();
+  monitor_set_info(b, fps, fp99, fmax, ap95, show_info(front_ms, back_ms));
+  const portal::Snapshot s = mic_audio_snapshot();
   // Sinric Pro: connected, and its task's stack high-water mark (bytes). Never pass a null handle: FreeRTOS
   // would report the calling task's stack.
   int sinric_link = 0;
@@ -470,13 +497,13 @@ static void led_gate_tick(int64_t now) {
                        gate::why_name(led_gate.why)));
 }
 
-// Events for changes the loop sees: the phone's audio, the song detector's music, the playlist's pattern.
+// Events for changes the loop sees: the mic's audio, the song detector's music, the playlist's pattern.
 static void change_events(int64_t now) {
   static bool was_live = false, was_music = false;
   static const Pattern* was_pattern = nullptr;
   if (audio_live != was_live) {
     was_live = audio_live;
-    tele_push(tele_event(tele::Ev::kAudio, now, audio_live ? 1 : 0, (int32_t)net_audio_live_gen()));
+    tele_push(tele_event(tele::Ev::kAudio, now, audio_live ? 1 : 0, (int32_t)mic_audio_live_gen()));
   }
   if (detector.music() != was_music) {
     was_music = detector.music();
@@ -490,11 +517,12 @@ static void change_events(int64_t now) {
 
 void setup() {
   // Boot allocations first, in this order, before anything (Serial, WiFi) can fragment the heap: the tracker's
-  // back and front halves, the consumers, hop, frame and telemetry queues, receive and send buffers, the two
-  // audio tasks.
+  // back and front halves, the consumers, frame and telemetry queues, the snapshot mailbox, the monitor's send
+  // buffer, the event and status queues, the two audio tasks and the mic's DMA buffers (the front task's first
+  // I2S init; mic_audio_begin waits up to 1 s for it).
   const unsigned free_before = ESP.getFreeHeap();
   const unsigned largest_before = heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);
-  bool ok = net_audio_reserve() && portal_reserve();
+  bool ok = mic_audio_reserve() && monitor_reserve();
   if (ok) {
     events = xQueueCreate(kEventQueueDepth, sizeof(PortalEvent));
     boot_alloc_record("event queue", kEventQueueDepth * sizeof(PortalEvent), events != nullptr);
@@ -502,7 +530,20 @@ void setup() {
       status = xQueueCreate(1, sizeof(music::ShowStatus));
       boot_alloc_record("status mailbox", sizeof(music::ShowStatus), status != nullptr);
     }
-    ok = events && status && net_audio_begin(events, status);
+    // Init results and re-creations as telemetry events (front task, core 0; the filter lives on that task).
+    // A lambda: the .ino converter would prototype a named function above mic_audio.h's types.
+    mic_audio_set_event_fn([](const music::MicInit& init, music::MicStep step, int64_t at_us) {
+      static tele::MicEventFilter filter;  // one failure event per distinct (step, err) until a success
+      if (step == music::MicStep::kInitOk) {
+        filter.on_success();
+        tele_push(tele_event(tele::Ev::kMic, at_us, 1));
+      } else if (step == music::MicStep::kInitFailed) {
+        if (filter.on_failure(init.id, init.err)) tele_push(tele_event(tele::Ev::kMic, at_us, 0, init.err, 0, 0, init.id));
+      } else if (step == music::MicStep::kRestart) {
+        tele_push(tele_event(tele::Ev::kMic, at_us, 2));
+      }
+    });
+    ok = events && status && mic_audio_begin(events, status);
   }
   boot_ok = ok;
   st = music::safe_status(esp_timer_get_time());
@@ -566,6 +607,23 @@ void setup() {
   Serial.printf("music_layered: %d bulbs, LED pin %d, brightness %d (dark until Alexa's state is known), silence %d dBFS, "
                 "front %d deg; free heap %u bytes\n", NUM_LEDS, LED_PIN, LED_BRIGHTNESS,
                 (int)(SILENCE_DBFS), (int)(FRONT_DEG), (unsigned)ESP.getFreeHeap());
+  {  // the mic, and its first I2S init as mic_audio_begin saw it (the front task retries every 5 s after a failure)
+#ifdef MIC_GAIN_DB
+    char gain[24];
+    snprintf(gain, sizeof gain, "fixed %.1f dB", (double)(MIC_GAIN_DB));
+#else
+    const char* gain = "AGC";
+#endif
+    char first[80];
+    music::MicInit fi;
+    if (!ok) snprintf(first, sizeof first, "not started (boot allocation failed)");
+    else if (!mic_audio_first_init(&fi)) snprintf(first, sizeof first, "no I2S init result within 1 s; still trying");
+    else if (fi.ok) snprintf(first, sizeof first, "I2S capture started");
+    else if (!strcmp(fi.id, "fake")) snprintf(first, sizeof first, "I2S init failed: injected (MUSIC_FAKE_I2S_FAIL); retry in 5 s");
+    else snprintf(first, sizeof first, "I2S init failed: %s: %s; retry in 5 s", fi.step, esp_err_to_name((esp_err_t)fi.err));
+    Serial.printf("music_layered: mic: SCK %d WS %d SD %d, %s slot, gain %s; %s\n", MIC_SCK, MIC_WS, MIC_SD,
+                  mic_slot_name(), gain, first);
+  }
 #ifdef FORCE_PAIR
   Serial.printf("music_layered: FORCE_PAIR: the playlist alternates %d (%s) and %d (%s), music or not\n", kForcePair[0],
                 kForced[0]->name, kForcePair[1], kForced[1]->name);
@@ -659,8 +717,8 @@ void loop() {
   const int64_t now = esp_timer_get_time();
   const uint32_t now_ms = millis();  // the playlist's clock; beats, mix and bursts use `now`
   mix.update(now, st, last_beat_us);
-  const portal::Snapshot snap = net_audio_snapshot();
-  audio_live = audio_live_step(live_state, net_audio_live_gen(), snap.gen, snap.processed, now);
+  const portal::Snapshot snap = mic_audio_snapshot();
+  audio_live = audio_live_step(live_state, mic_audio_live_gen(), snap.gen, snap.processed, now);
 #ifdef FORCE_PAIR
   constexpr bool kDriveShow = false;  // a forced pair keeps its 30 s crossfades (the fps check needs them with bursts on screen)
 #else
