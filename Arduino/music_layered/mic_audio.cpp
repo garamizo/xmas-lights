@@ -233,7 +233,7 @@ bool mic_audio_reserve() {
 void mic_audio_set_event_fn(MicEventFn fn) { s_event_fn = fn; }
 
 bool mic_audio_begin(QueueHandle_t events, QueueHandle_t status) {
-  if (!s_snapshot || !events || !status || s_front_task) return false;
+  if (!s_snapshot || !events || !status || s_front_task || s_back_task || s_first) return false;  // once only
   s_events = events;
   s_status = status;
   s_first = xSemaphoreCreateBinary();

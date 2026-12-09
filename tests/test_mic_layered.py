@@ -107,7 +107,8 @@ def test_monitor_json_is_valid_and_complete(exes):
     assert {"gen", "processed", "acts", "events", "th", "level", "gain"} <= set(d)
     lay = d["layered"]
     assert set(lay) == {"pattern", "music", "live", "bpm", "bursts", "power", "level", "bright", "led", "sinric",
-                        "mic"}
+                        "silence_dbfs", "mic"}
+    assert lay["silence_dbfs"] == -55.5
     assert lay["pattern"] == "rin_gs_" and lay["led"] == "restored" and lay["music"] is True
     assert lay["bpm"] == 121.3 and lay["bursts"] == 17 and lay["bright"] == 64
     assert lay["mic"] == {"capturing": True, "overruns": 2, "missed": 3, "init_failures": 4, "restarts": 5,
@@ -121,6 +122,7 @@ def test_monitor_json_widest_values_fit_3072(exes):
     assert 0 < int(h["len"]) == len(body) < 3072
     assert d["layered"]["pattern"] == "p" * 24 and d["layered"]["led"] == "l" * 12
     assert d["layered"]["mic"]["err"] == "e" * 48 and len(d["acts"]) == 16
+    assert d["layered"]["silence_dbfs"] == -999.9
 
 
 def test_monitor_json_state_only_fits(exes):

@@ -782,3 +782,28 @@ def test_page_is_sent_in_small_chunks():
 def test_mic_init_runs_on_the_front_task():
     src = (Path(__file__).resolve().parents[1] / "Arduino/music_layered/mic_audio.cpp").read_text()
     assert "mic_driver()" in src and "xSemaphoreTake" in src  # begin waits for the task's first init
+
+
+def test_boot_log_streaming_waits_for_full_brightness():
+    ino = (Path(__file__).resolve().parents[1] / "Arduino/music_layered/music_layered.ino").read_text()
+    assert "streaming_due(" in ino and "!streamed && now >= next_log_save_us" not in ino
+
+
+def test_stats_line_reports_the_mic():
+    ino = (Path(__file__).resolve().parents[1] / "Arduino/music_layered/music_layered.ino").read_text()
+    assert "init_fail %u restarts %u" in ino and "gen %u pos %u" not in ino
+
+
+def test_status_line_gets_the_mic():
+    """The telemetry status line's mic fields and age are filled, not left zeroed."""
+    ino = (Path(__file__).resolve().parents[1] / "Arduino/music_layered/music_layered.ino").read_text()
+    assert "MicNow{}" not in ino and "tele::MicNow mn{" in ino and "age_p95_ms});" in ino
+
+
+def test_serial_starts_before_the_mic_task():
+    """mic_capture.cpp's own first-init lines (front task) need Serial up before mic_audio_begin."""
+    ino = (Path(__file__).resolve().parents[1] / "Arduino/music_layered/music_layered.ino").read_text()
+    setup = ino[ino.index("void setup()"):]
+    assert setup.index("Serial.begin(") < setup.index("mic_audio_begin(")
+    assert setup.index("mic_audio_reserve()") < setup.index("Serial.begin(")
+    assert setup.index("xQueueCreate(1, sizeof(music::ShowStatus))") < setup.index("Serial.begin(")

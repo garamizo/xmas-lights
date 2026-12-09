@@ -32,8 +32,8 @@ struct PortalEvent {
   int64_t arrival_us;
 };
 
-// Boot allocations, recorded before Serial starts (the tracker block must come first, before anything can
-// fragment the heap) and printed in the .ino's boot report.
+// Boot allocations, recorded as they happen (the tracker block first, before anything can fragment the heap;
+// most of them before Serial starts) and printed in the .ino's boot report.
 struct BootAlloc {
   const char* what;
   uint32_t bytes;
@@ -42,7 +42,10 @@ struct BootAlloc {
 void boot_alloc_record(const char* what, uint32_t bytes, bool ok);
 int boot_allocs(const BootAlloc** list);  // returns the count
 
-// The capture's state as the front task last copied it (after each of its steps).
+// The capture's state as the front task last copied it (after each of its steps). `capturing` (and had_hop,
+// init_failures, restarts, last_init) can be stale while the front task blocks on a full frame queue (the back
+// task behind): it copies them only between steps. overruns and missed still count then (read fresh from the
+// driver).
 struct MicAudioStats {
   bool capturing, had_hop;  // capturing: a hop within the last 500 ms
   uint32_t overruns, missed, init_failures, restarts, yields;  // overruns/missed: DMA buffers, since boot
@@ -50,8 +53,8 @@ struct MicAudioStats {
 };
 
 // Init results and re-creations, for telemetry: called on the front task (core 0) for kInitOk, kInitFailed and
-// kRestart, with the attempt (`init`, meaningful for the two init steps) and the time. Keep it short; it may
-// run before Serial starts (the first init happens during mic_audio_begin).
+// kRestart, with the attempt (`init`, meaningful for the two init steps) and the time. Keep it short (the first
+// init happens during mic_audio_begin, inside setup()).
 using MicEventFn = void (*)(const music::MicInit& init, music::MicStep step, int64_t at_us);
 
 // Allocates, in this order, the tracker's back half (~51 kB contiguous) and front half (~30 kB), the two

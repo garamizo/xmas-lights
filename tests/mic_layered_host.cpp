@@ -85,6 +85,7 @@ static int run_json(const char* which) {
     li.bpm = 999.9f, li.bursts = 4294967295u, li.power = 1, li.level = 100, li.bright = 255;
     li.overruns = li.missed = li.init_failures = li.restarts = 4294967295u;
     li.front_ms = li.back_ms = 9999.99f;
+    li.silence_dbfs = -999.9f;
     li.music = li.live = li.sinric = li.capturing = true;
   } else {
     snprintf(li.pattern, sizeof li.pattern, "rin\"gs\\");  // rin"gs\ : escapes must not break the JSON
@@ -93,6 +94,7 @@ static int run_json(const char* which) {
     li.music = true, li.bpm = 121.3f, li.bursts = 17, li.power = 1, li.level = 80, li.bright = 64;
     li.capturing = true, li.overruns = 2, li.missed = 3, li.init_failures = 4, li.restarts = 5;
     li.front_ms = 2.5f, li.back_ms = 4.25f;
+    li.silence_dbfs = -55.5f;
   }
   const int n = !strcmp(which, "state") ? 0 : layered::kMaxRecordsPerSend;
   portal::Record r[layered::kMaxRecordsPerSend];

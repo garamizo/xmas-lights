@@ -134,7 +134,7 @@ function confMeter() {
       name === 'calm' ? (sure ? `sure beats (back to beats after ${leave})` : 'unsure beats') :
         (sure ? 'sure beats' : `unsure beats (calm after ${after} in a row)`)
 }
-const silenceDb = () => (info && Number.isFinite(info.silence_dbfs) ? info.silence_dbfs : -60)
+const silenceDb = () => (info && info.layered && Number.isFinite(info.layered.silence_dbfs) ? info.layered.silence_dbfs : -60)
 
 const tctx = $('trace').getContext('2d')
 function trace() {

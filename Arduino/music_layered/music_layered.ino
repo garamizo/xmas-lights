@@ -100,8 +100,10 @@ static gate::LedGate led_gate;
 static bool alexa_up = false;         // the Sinric task runs: Alexa's level caps the brightness
 
 // Boot log in NVS (survives power loss): reason, furthest stage and uptime of the last 16 boots. Saved at each
-// stage and once a minute for the first 10 min, but never once a session has streamed: a flash write stalls
-// both cores' flash cache, and the tracker reads its tables from flash every hop.
+// stage and once a minute for the first 10 min, audio or not (the mic runs from boot). A flash write stalls both
+// cores' flash cache for a few to tens of ms; the 8 DMA buffers (80 ms) absorb it, and a longer stall shows as a
+// counted discontinuity. `streaming`, the last stage, waits for the whole firmware: server up, full brightness
+// and a processed mic hop (layered::streaming_due), so a mic that works from boot does not hide the later stages.
 portal::BootLog g_boot_log = {};
 static portal::BootRecord* boot_rec = nullptr;
 static Preferences prefs;
@@ -201,7 +203,8 @@ static bool tele_dest_ok = false;
 static int tele_sock = -1;
 static tele::Window tele_window;
 static int tele_ticks = 0;
-static uint32_t tele_send_failed = 0, tele_dropped = 0, tele_last_overruns = 0;
+static uint32_t tele_send_failed = 0, tele_dropped = 0, tele_last_overruns = 0, tele_last_disc = 0;
+static float tele_front_sum = 0, tele_back_sum = 0;  // the window's per-second hop means of each tracker half
 static float tele_carry_ms = 0;  // the last status line's send time, counted in the next second
 static void tele_push(const tele::Event& e) { tele_ring.push(e); }
 #else
@@ -241,11 +244,11 @@ static void network_tick(int64_t now) {
 }
 
 static void boot_log_tick(int64_t now) {  // once per second (draw loop)
-  if (!streamed && mic_audio_live_gen() != 0) {
+  if (!streamed && layered::streaming_due(server_up, full_bright, mic_audio_snapshot().processed != 0)) {
     streamed = true;
     boot_stage(portal::BootStage::kStreaming, now);
   }
-  if (!streamed && now >= next_log_save_us && now < 600000000) {
+  if (now >= next_log_save_us && now < 600000000) {
     boot_log_save(now);
     next_log_save_us += 60000000;
   }
@@ -262,8 +265,11 @@ static bool tele_send(const char* line, int n) {  // non-blocking; false: not se
 }
 
 // Once a second from stats_tick: queued events and every 10th second the status line, at most 3 lines in all
-// (tele::send_plan), and the one-second numbers into the window.
-static void tele_tick(int64_t now, const portal::BoardStats& b, float fps, float frame_max_ms) {
+// (tele::send_plan), and the one-second numbers into the window. `over` is the mic's dropped DMA buffers
+// (b.overruns: overruns + missed since boot) as a delta, `qpeak` the frame queue's peak; the mic fields: front and
+// back are the window's means, disc its delta, age its worst one-second p95 (Window::age_p95_max_ms).
+static void tele_tick(int64_t now, const portal::BoardStats& b, float fps, float frame_max_ms, float age_p95_ms,
+                      float front_ms, float back_ms, const portal::Snapshot& snap, const MicAudioStats& mic) {
   const int64_t t0 = esp_timer_get_time();
   const bool linked = tele_dest_ok && WiFi.status() == WL_CONNECTED;
   if (linked && tele_sock < 0) {
@@ -279,10 +285,17 @@ static void tele_tick(int64_t now, const portal::BoardStats& b, float fps, float
   tele_carry_ms = 0;
   tele_window.add({(uint32_t)ESP.getFreeHeap(), (uint32_t)ESP.getMinFreeHeap(),
                    (uint32_t)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT), fps, frame_max_ms,
-                   tele::counter_delta(tele_last_overruns, b.overruns), b.queue_peak, (uint32_t)bursts_sec, send_ms});
+                   tele::counter_delta(tele_last_overruns, b.overruns), b.queue_peak, (uint32_t)bursts_sec, send_ms,
+                   age_p95_ms});
+  tele_front_sum += front_ms, tele_back_sum += back_ms;
   if (++tele_ticks < 10) return;
   tele_ticks = 0;
   tele_dropped += tele_ring.take_dropped();
+  const int secs = std::max(tele_window.n, 1);
+  const tele::MicNow mn{mic.capturing ? 1 : 0, snap.level_dbfs, snap.gain_db,
+                        tele::counter_delta(tele_last_disc, snap.discontinuities), tele_front_sum / secs,
+                        tele_back_sum / secs, 0};
+  tele_front_sum = tele_back_sum = 0;
   if (plan.status) {
     const int64_t t1 = esp_timer_get_time();
     int sinric = 0, power = 1, level = 100;
@@ -296,7 +309,7 @@ static void tele_tick(int64_t now, const portal::BoardStats& b, float fps, float
                       audio_live ? 1 : 0, detector.music() ? 1 : 0, bpm(detector.song_tempo_s()),
                       show.current() ? show.current()->name : "-", tele_dropped, tele_send_failed};
     if (tele_send(line, tele::format_status(line, sizeof line, {tele_id, tele_boot, (uint64_t)(now / 1000), tele_n++},
-                                            s, tele_window, tele::MicNow{}))) {
+                                            s, tele_window, mn))) {
       tele_dropped = 0;
       tele_send_failed = 0;
     }
@@ -307,7 +320,7 @@ static void tele_tick(int64_t now, const portal::BoardStats& b, float fps, float
 #endif
 
 // The show's and the mic's state for the monitor page (once a second).
-static layered::ShowInfo show_info(float front_ms, float back_ms) {
+static layered::ShowInfo show_info(float front_ms, float back_ms, const MicAudioStats& m) {
   layered::ShowInfo li = {};
   snprintf(li.pattern, sizeof li.pattern, "%s", show.current() ? show.current()->name : "-");
   li.music = detector.music();
@@ -324,7 +337,7 @@ static layered::ShowInfo show_info(float front_ms, float back_ms) {
 #endif
   li.bright = FastLED.getBrightness();
   snprintf(li.led, sizeof li.led, "%s", ramp_start_us < 0 ? "-" : gate::why_name(led_gate.why));
-  const MicAudioStats m = mic_audio_stats();
+  li.silence_dbfs = (float)(SILENCE_DBFS);
   li.capturing = m.capturing;
   li.overruns = m.overruns, li.missed = m.missed, li.init_failures = m.init_failures, li.restarts = m.restarts;
   li.front_ms = front_ms, li.back_ms = back_ms;
@@ -343,7 +356,8 @@ static void stats_tick(int64_t now) {
   const float fps = n_frames * 1e6f / (float)(now - stats_us);
   const float fp99 = percentile(frame_ms, n_frames, 0.99f);
   const float ap95 = percentile(age_ms, n_ages, 0.95f);
-  monitor_set_info(b, fps, fp99, fmax, ap95, show_info(front_ms, back_ms));
+  const MicAudioStats m = mic_audio_stats();
+  monitor_set_info(b, fps, fp99, fmax, ap95, show_info(front_ms, back_ms, m));
   const portal::Snapshot s = mic_audio_snapshot();
   // Sinric Pro: connected, and its task's stack high-water mark (bytes). Never pass a null handle: FreeRTOS
   // would report the calling task's stack.
@@ -353,20 +367,20 @@ static void stats_tick(int64_t now) {
   sinric_link = alexa_connected() ? 1 : 0;
   if (TaskHandle_t t = alexa_task()) snprintf(sinric_free, sizeof sinric_free, "%u", (unsigned)uxTaskGetStackHighWaterMark(t));
 #endif
-  Serial.printf("audio: gen %u pos %u, hop %.2f/%.2f ms (mean/max; front %.2f core 0, back %.2f core 1), overruns %u, queue peak %u, ring overflow %u, "
+  // overruns/missed: the mic's dropped DMA buffers since boot (b.overruns, the telemetry's source, is their sum).
+  Serial.printf("audio: mic %d overruns %u missed %u init_fail %u restarts %u, hop %.2f/%.2f ms (mean/max; front %.2f core 0, back %.2f core 1), queue peak %u, ring overflow %u, "
                 "level %.1f dBFS, gain %.1f dB, gate %d calm %d stop %d, meter %d, disc %u (full %u), stack free %u B | "
                 "draw: %.1f fps, p99 %.1f ms, max %.1f ms, age p95 %.1f ms (%d) | sinric %d stack_free %s | "
                 "heap %u min %u largest %u | music %d live %d tempo %.1f | bursts %u (+%d, max str %.2f)\n",
-                (unsigned)s.gen, (unsigned)s.processed, b.hop_mean_ms, b.hop_max_ms, front_ms, back_ms,
-                (unsigned)b.overruns,
-                (unsigned)b.queue_peak, (unsigned)b.ring_overflow, s.level_dbfs, s.gain_db, s.gate, s.calm,
-                s.stopped, s.meter, (unsigned)s.discontinuities, (unsigned)s.full_resets, (unsigned)b.stack_free,
+                m.capturing ? 1 : 0, (unsigned)m.overruns, (unsigned)m.missed, (unsigned)m.init_failures,
+                (unsigned)m.restarts, b.hop_mean_ms, b.hop_max_ms, front_ms, back_ms, (unsigned)b.queue_peak,
+                (unsigned)b.ring_overflow, s.level_dbfs, s.gain_db, s.gate, s.calm, s.stopped, s.meter, (unsigned)s.discontinuities, (unsigned)s.full_resets, (unsigned)b.stack_free,
                 fps, fp99, fmax, ap95, n_ages, sinric_link, sinric_free, (unsigned)ESP.getFreeHeap(),
                 (unsigned)ESP.getMinFreeHeap(), (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT),
                 detector.music() ? 1 : 0, audio_live ? 1 : 0, bpm(detector.song_tempo_s()), (unsigned)bursts_total,
                 bursts_sec, burst_str_max);
 #ifndef NO_TELEMETRY
-  tele_tick(now, b, fps, fmax);
+  tele_tick(now, b, fps, fmax, ap95, front_ms, back_ms, s, m);
 #endif
   n_frames = n_ages = 0;
   bursts_sec = 0;
@@ -518,8 +532,10 @@ static void change_events(int64_t now) {
 void setup() {
   // Boot allocations first, in this order, before anything (Serial, WiFi) can fragment the heap: the tracker's
   // back and front halves, the consumers, frame and telemetry queues, the snapshot mailbox, the monitor's send
-  // buffer, the event and status queues, the two audio tasks and the mic's DMA buffers (the front task's first
-  // I2S init; mic_audio_begin waits up to 1 s for it).
+  // buffer, the event and status queues. Then Serial (its buffers are small), so the front task's own lines
+  // (mic_capture.cpp: the first I2S init, read errors) print and it never prints while Serial is being set up.
+  // Then, still before WiFi, the two audio tasks and the mic's DMA buffers (the front task's first I2S init;
+  // mic_audio_begin waits up to 1 s for it).
   const unsigned free_before = ESP.getFreeHeap();
   const unsigned largest_before = heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);
   bool ok = mic_audio_reserve() && monitor_reserve();
@@ -530,6 +546,11 @@ void setup() {
       status = xQueueCreate(1, sizeof(music::ShowStatus));
       boot_alloc_record("status mailbox", sizeof(music::ShowStatus), status != nullptr);
     }
+    ok = events && status;
+  }
+  Serial.setTxBufferSize(1024);  // before Serial.begin: prints must not stall the draw loop
+  Serial.begin(115200);
+  if (ok) {
     // Init results and re-creations as telemetry events (front task, core 0; the filter lives on that task).
     // A lambda: the .ino converter would prototype a named function above mic_audio.h's types.
     mic_audio_set_event_fn([](const music::MicInit& init, music::MicStep step, int64_t at_us) {
@@ -543,7 +564,7 @@ void setup() {
         tele_push(tele_event(tele::Ev::kMic, at_us, 2));
       }
     });
-    ok = events && status && mic_audio_begin(events, status);
+    ok = mic_audio_begin(events, status);
   }
   boot_ok = ok;
   st = music::safe_status(esp_timer_get_time());
@@ -557,8 +578,6 @@ void setup() {
   FastLED.setBrightness(0);  // dark until the LED gate decides (led_gate.h)
   random16_add_entropy(esp_random());
   geometry_init(FRONT_DEG);
-  Serial.setTxBufferSize(1024);  // before Serial.begin: prints must not stall the draw loop
-  Serial.begin(115200);
   static_assert(ESP_RST_POWERON == 1 && ESP_RST_PANIC == 4 && ESP_RST_BROWNOUT == 9, "boot_log.cpp's reason names");
   const esp_reset_reason_t reason = esp_reset_reason();
   Serial.printf("music_layered: reset reason: %s\n", portal::reset_reason_name((uint8_t)reason));
@@ -607,21 +626,19 @@ void setup() {
   Serial.printf("music_layered: %d bulbs, LED pin %d, brightness %d (dark until Alexa's state is known), silence %d dBFS, "
                 "front %d deg; free heap %u bytes\n", NUM_LEDS, LED_PIN, LED_BRIGHTNESS,
                 (int)(SILENCE_DBFS), (int)(FRONT_DEG), (unsigned)ESP.getFreeHeap());
-  {  // the mic, and its first I2S init as mic_audio_begin saw it (the front task retries every 5 s after a failure)
+  {  // the mic's setup. The first I2S init printed its own line ("music: I2S capture started (...)" or "music:
+     // I2S init failed: ..."); only the cases where it printed nothing are added here.
 #ifdef MIC_GAIN_DB
     char gain[24];
     snprintf(gain, sizeof gain, "fixed %.1f dB", (double)(MIC_GAIN_DB));
 #else
     const char* gain = "AGC";
 #endif
-    char first[80];
     music::MicInit fi;
-    if (!ok) snprintf(first, sizeof first, "not started (boot allocation failed)");
-    else if (!mic_audio_first_init(&fi)) snprintf(first, sizeof first, "no I2S init result within 1 s; still trying");
-    else if (fi.ok) snprintf(first, sizeof first, "I2S capture started");
-    else if (!strcmp(fi.id, "fake")) snprintf(first, sizeof first, "I2S init failed: injected (MUSIC_FAKE_I2S_FAIL); retry in 5 s");
-    else snprintf(first, sizeof first, "I2S init failed: %s: %s; retry in 5 s", fi.step, esp_err_to_name((esp_err_t)fi.err));
-    Serial.printf("music_layered: mic: SCK %d WS %d SD %d, %s slot, gain %s; %s\n", MIC_SCK, MIC_WS, MIC_SD,
+    const char* first = !ok ? "; not started (boot allocation failed)"
+                        : !mic_audio_first_init(&fi) ? "; no I2S init result within 1 s, still trying"
+                                                     : "";
+    Serial.printf("music_layered: mic: SCK %d WS %d SD %d, %s slot, gain %s%s\n", MIC_SCK, MIC_WS, MIC_SD,
                   mic_slot_name(), gain, first);
   }
 #ifdef FORCE_PAIR

@@ -22,6 +22,7 @@ struct ShowInfo {
   int power, level, bright;
   char led[12];
   bool sinric;
+  float silence_dbfs;  // the build's SILENCE_DBFS (the page's silence-gate tick)
   bool capturing;
   uint32_t overruns, missed, init_failures, restarts;
   float front_ms, back_ms;
@@ -63,11 +64,12 @@ inline size_t monitor_json(char* buf, size_t cap, const portal::Snapshot& s, con
   const int m = snprintf(
       buf + len - 1, cap - (len - 1),
       ",\"layered\":{\"pattern\":\"%s\",\"music\":%s,\"live\":%s,\"bpm\":%.1f,\"bursts\":%u,\"power\":%d,"
-      "\"level\":%d,\"bright\":%d,\"led\":\"%s\",\"sinric\":%s,\"mic\":{\"capturing\":%s,\"overruns\":%u,"
-      "\"missed\":%u,\"init_failures\":%u,\"restarts\":%u,\"front_ms\":%.2f,\"back_ms\":%.2f,\"err\":\"%s\"}}}",
+      "\"level\":%d,\"bright\":%d,\"led\":\"%s\",\"sinric\":%s,\"silence_dbfs\":%.1f,\"mic\":{\"capturing\":%s,"
+      "\"overruns\":%u,\"missed\":%u,\"init_failures\":%u,\"restarts\":%u,\"front_ms\":%.2f,\"back_ms\":%.2f,"
+      "\"err\":\"%s\"}}}",
       pat, tf[li.music], tf[li.live], detail::fin(li.bpm), (unsigned)li.bursts, li.power, li.level, li.bright, led,
-      tf[li.sinric], tf[li.capturing], (unsigned)li.overruns, (unsigned)li.missed, (unsigned)li.init_failures,
-      (unsigned)li.restarts, detail::fin(li.front_ms), detail::fin(li.back_ms), err);
+      tf[li.sinric], detail::fin(li.silence_dbfs), tf[li.capturing], (unsigned)li.overruns, (unsigned)li.missed,
+      (unsigned)li.init_failures, (unsigned)li.restarts, detail::fin(li.front_ms), detail::fin(li.back_ms), err);
   if (m < 0 || (size_t)m >= cap - (len - 1)) {
     buf[0] = 0;
     return 0;
