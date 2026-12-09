@@ -43,7 +43,7 @@ i2s_chan_handle_t chan = nullptr;
 int32_t buf[kBlock];
 int fill = 0;                         // samples in buf
 uint32_t last_block_ms = 0, last_init_ms = 0, last_print_ms = 0, last_blink_ms = 0;
-bool blink_on = false;
+bool blink_on = false, was_failing = false;
 float duty = 0;                       // LED envelope, 0..255
 float level_db = -INFINITY;           // last block's RMS level
 float peak = 0;                       // this second's peak |x|
@@ -99,11 +99,14 @@ void on_block() {
   for (int i = 0; i < kBlock; i++) {
     x[i] = (float)(buf[i] >> 8) * (1.0f / 8388608.0f);  // INMP441: 24-bit data in a 32-bit slot
     mean += x[i];
-    peak = fmaxf(peak, fabsf(x[i]));
   }
   mean /= kBlock;
   float ss = 0;
-  for (int i = 0; i < kBlock; i++) ss += (x[i] - mean) * (x[i] - mean);
+  for (int i = 0; i < kBlock; i++) {
+    const float d = x[i] - mean;  // without the INMP441's DC offset, which would dominate a quiet room's peak
+    ss += d * d;
+    peak = fmaxf(peak, fabsf(d));
+  }
   const float rms = sqrtf(ss / kBlock);
   level_db = rms > 0 ? 20.0f * log10f(rms) : -INFINITY;
 
@@ -145,14 +148,19 @@ void loop() {
 
   const bool failing = !chan || millis() - last_block_ms >= kNoDataMs;
   if (failing) {
-    if (millis() - last_blink_ms >= kBlinkMs) {
-      last_blink_ms = millis();
+    if (!was_failing) {
+      last_blink_ms = millis();  // a new failure starts with the LED on
+      blink_on = true;
+    }
+    while (millis() - last_blink_ms >= kBlinkMs) {  // fixed schedule: 100 ms read timeouts do not stretch it
+      last_blink_ms += kBlinkMs;
       blink_on = !blink_on;
     }
     ledcWrite(MIC_TEST_LED, blink_on ? 255 : 0);
   } else {
     ledcWrite(MIC_TEST_LED, (uint32_t)(duty + 0.5f));
   }
+  was_failing = failing;
 
   if (millis() - last_print_ms >= 1000) {
     last_print_ms = millis();

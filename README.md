@@ -122,14 +122,14 @@ The firmware enables the ESP32's pull-down on SD, so a loose data wire reads sil
 
 Test the microphone on the bench first (USB power, no strip): `just mic-test /dev/ttyUSB0` flashes
 `Arduino/mic_test`, which lights the board's onboard LED with the microphone level. Talk or clap about 30 cm
-away: the LED brightens and fades within a second, and `pio device monitor -d Arduino/mic_test` prints the
+away: the LED brightens and fades out over about a second, and `pio device monitor -d Arduino/mic_test` prints the
 level once per second (it should move by tens of dB between silence and a clap). Dark with sound: check the
 wiring (SD unplugged reads `-inf`), then try `-DMIC_SLOT_RIGHT`. Blinking at 2 Hz: the I2S init failed (wrong
 pin; retried every 5 s) or no data arrives; serial says which. If the LED is always dark or always full, move
 its range with `-DMIC_TEST_FLOOR_DB=N` (default -75, LED off) and `-DMIC_TEST_FULL_DB=N` (default -30, full).
 The test takes the same `-DMIC_SCK/WS/SD` flags as the show.
 
-Flags (after the port, as for `just pio`):
+Show flags (`music_3d`; after the port, as for `just pio`):
 
 - `-DMIC_SCK=N`, `-DMIC_WS=N`, `-DMIC_SD=N`: other microphone pins (default 14, 27, 4; set in `Arduino/common/mic_pins.h`);
   `-DLED_PIN=N` (default 13), `-DLED_BRIGHTNESS=N` (Alexa's 100 %, default 255).
