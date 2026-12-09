@@ -195,14 +195,14 @@ rate check, audio capture and encoding, the browser spectrum and the tree previe
   one-second p95 of mic-to-light event age). The line must stay under `tele::kMaxLine` (400 B) with every
   field at its widest; a host test checks that.
 - **Telemetry events**: new `ev=mic ok=1` on the first successful init and after each re-creation;
-  `ev=mic ok=0 step=<i2s step> err=<esp_err name>` on an init failure: once per distinct (step, error)
+  `ev=mic ok=0 step=<short step id> err=<esp_err_t number>` on an init failure: once per distinct (step, error)
   until the next successful init, which resets the dedupe (the count of attempts is in the `init_fail`
   counter); `ev=mic restart=1` when the channel is re-created after 2 s without audio.
   `ev=audio live=<0/1>` stays (now: mic hops flowing), with `gen` always 1.
 - **Boot log**: the stages only move forward and `streaming` (music_portal's enum, its `/log` text
   unchanged) is the last, so it must not be marked at the first mic hop (that would happen before WiFi and
-  hide every later stage). It is marked only once the boot has reached `full_brightness` and the mic has
-  processed a hop: "the whole firmware came up, audio included". A boot whose mic never works stops at
+  hide every later stage). It is marked only once the server is up, the boot has reached `full_brightness` and the
+  tracker has processed a mic hop (the offline LED gate can reach full brightness without WiFi): "the whole firmware came up, audio included". A boot whose mic never works stops at
   `full_brightness`; the mic's own state is in telemetry and on the page. The saves continue at each stage
   and once a minute for the first 10 minutes whether or not audio runs (today they stop once a phone
   streams): with the mic, audio runs from boot, so the old rule would leave every boot's uptime at a few

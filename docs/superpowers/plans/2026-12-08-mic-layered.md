@@ -96,7 +96,9 @@ esp_http_server, plain JS page tested with node, pytest.
 
 `step()` is `audio_task.cpp`'s loop (lines 187-278 at 5ea26f9) minus the tracker: with no channel, before the
 retry time it sleeps 50 ms and returns `kIdle`; at the retry time it calls `start()` (or fails without calling
-it while `fake_failures` remain, step `"MUSIC_FAKE_I2S_FAIL"`), returning `kInitOk`/`kInitFailed`; after
+it while `fake_failures` remain, step `"fake"`), returning `kInitOk`/`kInitFailed`; a successful init calls `HopAssembler::reset()` (the driver reset the
+clock; today's `start_channel` resets both together), keeping the pending gap and counted loss in the state
+machine, not the assembler; after
 500 ms without a hop it returns `kUnavailable` once (until the next hop); after 2 s it stops the channel,
 discards the partial hop into the gap count and returns `kRestart` (the re-init waits for the retry time:
 attempts stay >= 5 s apart). A read accumulates into the hop; a counted drop or an error/timeout marks a gap
@@ -124,6 +126,9 @@ def test_counted_drop_is_a_gap_and_a_yield(cap):  # drop 220 mid-stream -> next 
 def test_unavailable_once_after_500ms(cap):   # no hop for 600 ms -> exactly one kUnavailable
 def test_restart_after_2s_and_retry_spacing(cap):  # no hop 2.1 s -> kRestart; no start() before 5 s after the last attempt
 def test_failed_reinit_retries_every_5s_then_recovers(cap):  # init fail, fail, ok at 5 s spacing; the hop after has gap=1
+def test_recovery_after_hops_and_a_drop_dates_exactly(cap):  # 5 hops, a counted drop, 2 s silence, restart, re-init:
+    # the first hop after re-init ends at the new clock's first stamp (not in the future) and its lost is
+    # gap_lost_samples(prev_end, t_end, counted) with counted = the discarded partial + drop (no unsigned wrap)
 def test_fake_failures_fail_without_calling_start(cap):  # fake_failures=2 -> two kInitFailed, start() called once
 def test_four_unblocked_hops_yield(cap):      # 4 hops whose reads took < 500 us -> one yield; a blocked read resets
 def test_first_hop_after_boot_has_no_gap(cap):
@@ -210,6 +215,9 @@ def test_capture_code_lives_in_mic_capture():
     void convert(const music::MicHop& in, portal::Hop* h);
     uint32_t end_pos() const;
   };
+  // music_3d's make_config: silence_dbfs = SILENCE_DBFS; with MIC_GAIN_DB defined, agc = false and
+  // fixed_gain_db = MIC_GAIN_DB (net_audio's copy ignores MIC_GAIN_DB). Used for both halves and both consumers.
+  inline music::TrackerConfig tracker_config();
   }
   ```
   The first hop has `lost` 0 and `end_pos` 220; each later one adds `lost + 220`.
@@ -225,6 +233,8 @@ def test_positions_without_gaps():   # 3 hops -> end_pos 220, 440, 660; lost 0; 
 def test_gap_uses_capture_times():   # hop at t, then gap with counted 220 and t_end + 30 ms -> lost 440, end_pos += 660
 def test_gap_counted_exceeds_times():  # counted 1000, times say 220 -> lost 1000
 def test_end_pos_wraps():      # start near 2**32 - 220: next end_pos wraps to the low value, no crash
+def test_fixed_gain_config():  # driver also built with -DMIC_GAIN_DB=20: agc false, fixed 20 dB, and a FrontConsumer
+    # fed 100 hops of a -50 dBFS tone reports gain_db == 20.0; the default build reports agc true
 ```
 - [ ] **Step 2: Run to verify they fail** — `pytest -q tests/test_mic_layered.py`. Expected: FAIL (compile).
 - [ ] **Step 3: Implement `mic_hops.h`**; the driver gets a setter for the starting `end_pos` (test-only
@@ -237,9 +247,8 @@ def test_end_pos_wraps():      # start near 2**32 - 220: next end_pos wraps to t
 ### Task 4: Host-tested pieces for the server and diagnostics
 
 **Files:**
-- Create: `Arduino/music_layered/monitor_json.h` (the `"layered"` splice)
-- Modify: `Arduino/music_layered/telemetry.h` (status fields, `mic` event, dedupe), `Arduino/music_layered/led_gate.h`
-  or a new `Arduino/music_layered/boot_stage.h` (the `streaming` rule)
+- Create: `Arduino/music_layered/monitor_json.h` (the `"layered"` splice, the `Viewers` table, `streaming_due`)
+- Modify: `Arduino/music_layered/telemetry.h` (status fields, `mic` event, dedupe), `Arduino/music_layered/music_layered.ino` (the `format_status` call)
 - Modify: `tests/mic_layered_host.cpp`, `tests/test_mic_layered.py`, `tests/telemetry_host.cpp`, `tests/test_telemetry.py`
 
 **Interfaces:**
@@ -254,12 +263,26 @@ def test_end_pos_wraps():      # start near 2**32 - 220: next end_pos wraps to t
   // stats_json(...) into buf, then ",\"layered\":{...}}" replacing its final '}'. 0 (buf "") if it does not fit.
   size_t monitor_json(char* buf, size_t cap, const portal::Snapshot& s, const portal::Record* r, int n,
                       const portal::BoardStats& b, const ShowInfo& li);
-  // true once both have happened (either order): the boot reached full brightness and a mic hop was processed.
-  inline bool streaming_due(bool full_bright, bool mic_hop_seen) { return full_bright && mic_hop_seen; }
+  class Viewers {          // up to 2 WebSocket viewer fds
+   public:
+    bool add(int fd);       // false: full (the caller closes it with 1013); re-adding a known fd is a no-op true
+    void remove(int fd);    // on close or a failed send; unknown fds ignored
+    int count() const;
+    int at(int i) const;
+  };
+  // true once all three have happened (any order): the server is up, the LEDs reached full brightness and the
+  // back half processed a mic hop (snapshot.processed != 0). The offline LED gate can ramp at ~63 s without
+  // WiFi, so full brightness alone does not imply the network stages.
+  inline bool streaming_due(bool server_up, bool full_bright, bool hop_processed) {
+    return server_up && full_bright && hop_processed;
+  }
   }
   namespace tele {
   enum class Ev : uint8_t { kBoot, kLed, kAlexa, kSinric, kWifi, kServer, kAudio, kMusic, kPattern, kMic };
-  // kMic: a = 1 ok / 0 failed / 2 restart; text = step, text2 = error name.
+  // kMic: a = 1 ok / 0 failed / 2 restart; text = a short step id (<= 12 chars: new_channel, init_std,
+  // pulldown, callbacks, enable, fake), b = the esp_err_t as a number. Event::text (24) and text2 (16) are
+  // too short for IDF names such as i2s_channel_register_event_callback / ESP_ERR_INVALID_STATE; the serial
+  // line keeps the full names.
   struct MicNow { int mic; float lvl, gain; uint32_t disc; float front_ms, back_ms, age_ms; };
   class MicEventFilter {   // one failure event per distinct (step, err) until the next success
    public:
@@ -270,29 +293,34 @@ def test_end_pos_wraps():      # start near 2**32 - 220: next end_pos wraps to t
   ```
   `format_status` gains a `const MicNow&` argument and appends ` mic=%d lvl=%.1f gain=%.1f disc=%u front=%.2f
   back=%.2f age=%.0f` after `sendfail` ; `Window` keeps the worst one-second `age_p95`; `format_event` prints
-  `ev=mic ok=1`, `ev=mic ok=0 step=<text> err=<text2>`, `ev=mic restart=1`.
+  `ev=mic ok=1`, `ev=mic ok=0 step=<id> err=<number>`, `ev=mic restart=1`.
 
 - [ ] **Step 1: Write the failing tests.**
   `tests/test_mic_layered.py` (mode `json`, `stage`):
   ```python
   def test_monitor_json_is_valid_and_complete():  # json.loads; every board key of stats_json; layered keys:
       # pattern music live bpm bursts power level bright led sinric mic{capturing overruns missed init_failures restarts front_ms back_ms err}
-  def test_monitor_json_widest_values_fit_3072():  # 10 records, 64-char-ish strings clipped to their fields
+  def test_monitor_json_widest_values_fit_3072():  # kMaxRecordsPerSend (16) widest records + widest strings fit
+  def test_monitor_json_state_only_fits():         # n = 0 always fits (the fallback when a batch does not)
   def test_monitor_json_refuses_small_buffer():    # cap 200 -> length 0, buf ""
-  def test_streaming_due_either_order():           # (F,F)->0 (T,F)->0 (F,T)->0 (T,T)->1
+  def test_viewers_lifecycle():  # add 5, add 7 -> ok; add 9 -> full; remove 5 -> 7 kept; add 9 ok; remove 99 no-op;
+      # fd reuse: remove 7, add 7 -> one entry; failed send on 9 -> remove -> count 1
+  def test_streaming_due_needs_all_three():        # all 8 combinations: only (T,T,T) -> 1, incl. WiFi after the offline ramp
   ```
   `tests/test_telemetry.py`:
   ```python
   def test_status_line_has_mic_fields_and_fits():  # keys mic lvl gain disc front back age; widest values < 400 B
-  def test_mic_event_lines():   # 'ev=mic ok=1', 'ev=mic ok=0 step=i2s_channel_enable err=ESP_ERR_NO_MEM', 'ev=mic restart=1'
+  def test_mic_event_lines():   # 'ev=mic ok=1', 'ev=mic ok=0 step=callbacks err=259', 'ev=mic restart=1';
+      # every step id fits Event::text unclipped
   def test_mic_failure_dedupe_resets_on_success():  # fail A, fail A -> 1; fail B -> 2; success; fail A -> 3
   ```
   Update `test_status_line_keys_and_length` and `telemetry_host.cpp`'s `status_line` scenario for the new
-  signature.
+  signature, and the sketch's `format_status` call (passing a zeroed `MicNow` until Task 7 fills it), so
+  `pio run -d Arduino/music_layered` still builds at the end of this task.
 - [ ] **Step 2: Run to verify they fail** — `pytest -q tests/test_mic_layered.py tests/test_telemetry.py`. Expected: FAIL.
 - [ ] **Step 3: Implement** `monitor_json.h` (header-only; uses `portal::stats_json` from `portal_core.cpp`),
   `streaming_due`, and the `telemetry.h` changes.
-- [ ] **Step 4: Verify** — both test files pass.
+- [ ] **Step 4: Verify** — both test files pass; `pio run -d Arduino/music_layered` succeeds.
 - [ ] **Step 5: Commit** `feat(music_layered): monitor JSON, mic telemetry fields and events, streaming stage rule`
 
 ---
@@ -378,8 +406,10 @@ def test_end_pos_wraps():      # start near 2**32 - 220: next end_pos wraps to t
   Server: `GET /` sends `kMonitorPageGz` with `httpd_resp_send_chunk` in chunks of at most 1024 B then the
   empty chunk; `/data` and `/log` as `portal_server.cpp`; `/ws`: viewers in a 2-slot fd table (a third gets
   close 1013), incoming frames read and ignored, a 100 ms `esp_timer` queues one send at a time
-  (`httpd_queue_work`, as the portal's sender) that drains records once and sends the same `monitor_json`
-  text to every viewer, closing one whose send fails.
+  (`httpd_queue_work`, as the portal's sender) that drains at most `kMaxRecordsPerSend` (16) records (the
+  rest stay queued for the next send; the queue holds 64) and sends the same `monitor_json` text to every
+  viewer, removing (`Viewers::remove`) and closing one whose send fails; if a batch ever does not fit it
+  sends the state-only JSON (n = 0) and counts the dropped records in `ring_overflow`.
 
 - [ ] **Step 1: Write the failing source guards** in `tests/test_music_layered.py`:
   ```python
@@ -420,7 +450,7 @@ def test_end_pos_wraps():      # start near 2**32 - 220: next end_pos wraps to t
 Changes: the serial stats line replaces `gen %u pos %u` with `mic %d overruns %u missed %u init_fail %u
 restarts %u`; `tele_tick` passes `MicNow` (front/back 10 s means, worst age p95) and `over` = overruns +
 missed delta, `qpeak` = the frame queue's peak; `boot_log_tick` marks `kStreaming` when `streaming_due
-(full_bright, mic_audio_stats().had_hop)` and keeps the once-a-minute saves for the first 10 min regardless
+(server_up, full_bright, mic_audio_snapshot().processed != 0)` and keeps the once-a-minute saves for the first 10 min regardless
 of audio (the `!streamed` conditions go); `monitor_set_info` gets the `ShowInfo` once a second.
 
 - [ ] **Step 1: Write the failing source guards**:
