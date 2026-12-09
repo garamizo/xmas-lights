@@ -797,7 +797,9 @@ def test_stats_line_reports_the_mic():
 def test_status_line_gets_the_mic():
     """The telemetry status line's mic fields and age are filled, not left zeroed."""
     ino = (Path(__file__).resolve().parents[1] / "Arduino/music_layered/music_layered.ino").read_text()
-    assert "MicNow{}" not in ino and "tele::MicNow mn{" in ino and "age_p95_ms});" in ino
+    assert "MicNow{}" not in ino and "tele::MicNow mn{" in ino and "age_p95_ms, hops, front_ms, back_ms});" in ino
+    # front/back: the means over the seconds that saw hops (tele::Window), not over all ten
+    assert "tele_window.front_mean()" in ino and "tele_window.back_mean()" in ino and "tele_front_sum" not in ino
 
 
 def test_serial_starts_before_the_mic_task():
@@ -807,3 +809,10 @@ def test_serial_starts_before_the_mic_task():
     assert setup.index("Serial.begin(") < setup.index("mic_audio_begin(")
     assert setup.index("mic_audio_reserve()") < setup.index("Serial.begin(")
     assert setup.index("xQueueCreate(1, sizeof(music::ShowStatus))") < setup.index("Serial.begin(")
+
+
+def test_first_i2s_init_boot_record_is_named_for_the_init():
+    """The boot record after mic_audio_begin is the first I2S init's result (FAILED also under MUSIC_FAKE_I2S_FAIL),
+    not a heap allocation: its name says so."""
+    src = (Path(__file__).resolve().parents[1] / "Arduino/music_layered/mic_audio.cpp").read_text()
+    assert 'boot_alloc_record("mic first I2S init (DMA buffers)"' in src and '"mic DMA buffers"' not in src

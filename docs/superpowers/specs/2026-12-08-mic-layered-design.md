@@ -107,7 +107,8 @@ audio that waited in DMA counts, and the age statistic is the mic-to-light laten
 - `mic_audio_begin(events, status)`: sets the live generation to 1, publishes the safe status, starts the
   back task (core 1, priority 3, 4096 B) and the front task (core 0, priority 3, 8192 B), then waits up to
   1 s for the front task's first I2S init (see "Core affinity"); the result is recorded as a boot
-  allocation ("mic DMA buffers"), and a failure is not fatal.
+  allocation ("mic first I2S init (DMA buffers)": FAILED for any failed or late first init), and a failure
+  is not fatal.
 - Front task: steps the capture; on a hop: convert, `FrontConsumer::consume`, send the frame (blocking, as
   today). On "no hop" past 500 ms: publish the safe status (the show settles to the warm glow). Overload
   rule from `music_3d`: after 4 hops in a row without a waiting read, or after a counted drop, sleep one
@@ -235,7 +236,7 @@ Host tests (pytest; C++ drivers compiled on the PC):
   (`-DNO_TELEMETRY`, `-DNO_ALEXA`, `-DMIC_GAIN_DB=20`, `-DMIC_SLOT_RIGHT`) build.
 
 Board checks (added to `docs/music_layered_board_test.md`; the owner runs them on the tree):
-1. Boot: the boot report lists the allocations (the mic DMA buffers among them), mic pins 14/27/4, "I2S
+1. Boot: the boot report lists the allocations (`mic first I2S init (DMA buffers)` among them), mic pins 14/27/4, "I2S
    capture started"; `/log` shows this boot reaching `streaming` once the LEDs are at full brightness.
 2. Music near the tree: explosions on the beat, the pattern holds per song; `status.txt` shows `mic=1`,
    `over=0`, `front`/`back` under 10 ms, `age` under 100 ms (8 DMA buffers bound the backlog at 80 ms).

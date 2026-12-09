@@ -91,3 +91,33 @@ def test_generated_header_names(tmp_path):
     status = subprocess.run(["git", "status", "--porcelain", "--", "Arduino"], cwd=ROOT, capture_output=True,
                             text=True).stdout
     assert "monitor_page.h" not in status and "portal_page.h" not in status, status  # generated files are ignored
+
+
+def test_position_wrap_resets_the_trace():
+    # MicHopper's stream position is a uint32 at 22 kHz: it wraps after ~54.2 h. A position far below the newest
+    # (more than 2^31 samples) is the wrap: the trace starts over; a normal advance or a slightly older one is not.
+    run_js("""
+assert.strictEqual(positionWrapped(4294967000, 100), true)       // wrapped
+assert.strictEqual(positionWrapped(2 ** 32 - 1, 0), true)
+assert.strictEqual(positionWrapped(1000, 2000), false)           // advance
+assert.strictEqual(positionWrapped(5000, 4000), false)           // a little older (an event behind the acts)
+assert.strictEqual(positionWrapped(0, 4294967295), false)        // fresh trace (newest 0): any position starts it
+assert.strictEqual(positionWrapped(3e9, 3e9 + 220), false)       // an advance late in the 54 h
+""")
+
+
+def test_page_uses_the_wrap_check():
+    page = PAGE.read_text()
+    main = page[page.index("<script>", page.index('id="monitor-logic"')):]
+    assert "positionWrapped(" in main  # the message handler resets the trace on a wrap
+
+
+def test_live_label_turns_stalled_after_2s():
+    # An open socket with no message for 2 s: the numbers are frozen; the label says so instead of 'live'.
+    run_js("""
+assert.strictEqual(STALL_MS, 2000)
+assert.strictEqual(liveLabel(1000, 1000), 'live')
+assert.strictEqual(liveLabel(1000, 2999), 'live')
+assert.strictEqual(liveLabel(1000, 3000), 'stalled: no data for 2 s')
+assert.strictEqual(liveLabel(1000, 13500), 'stalled: no data for 12 s')
+""")

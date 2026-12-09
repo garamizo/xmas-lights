@@ -249,9 +249,11 @@ bool mic_audio_begin(QueueHandle_t events, QueueHandle_t status) {
   boot_alloc_record("front task stack", kFrontStackBytes, ok);
   if (!ok) return false;
   // The front task's first step creates the channel and its DMA buffers (on core 0); wait for it so they come
-  // before WiFi. Late or failed: not fatal, the task retries every 5 s (the sketch prints which).
+  // before WiFi. Late or failed: not fatal, the task retries every 5 s (the sketch prints which). The record is
+  // the init's result, not only the buffers' allocation: any init failure (MUSIC_FAKE_I2S_FAIL included) or no
+  // result within 1 s prints FAILED.
   s_first_seen = xSemaphoreTake(s_first, kFirstInitWait) == pdTRUE;
-  boot_alloc_record("mic DMA buffers", kDmaBytes, s_first_seen && s_first_init.ok);
+  boot_alloc_record("mic first I2S init (DMA buffers)", kDmaBytes, s_first_seen && s_first_init.ok);
   return true;
 }
 
@@ -275,7 +277,7 @@ portal::Snapshot mic_audio_snapshot() {
   return s;
 }
 
-void mic_audio_board_stats(portal::BoardStats* b, float* front_mean_ms, float* back_mean_ms) {
+void mic_audio_board_stats(portal::BoardStats* b, float* front_mean_ms, float* back_mean_ms, uint32_t* hops) {
   portENTER_CRITICAL(&s_mux);
   b->hop_mean_ms = s_hops_done ? (float)(s_hop_sum_us / s_hops_done) * 1e-3f : 0.f;  // integer us
   const float fm = s_hops_done ? (float)(s_front_sum_us / s_hops_done) * 1e-3f : 0.f;
@@ -283,6 +285,7 @@ void mic_audio_board_stats(portal::BoardStats* b, float* front_mean_ms, float* b
   b->hop_max_ms = (float)s_hop_max_us * 1e-3f;
   b->queue_peak = s_queue_peak;
   b->ring_overflow = s_ring_overflow;
+  const uint32_t n = s_hops_done;
   s_hops_done = 0;
   s_hop_sum_us = 0;
   s_front_sum_us = 0;
@@ -293,6 +296,7 @@ void mic_audio_board_stats(portal::BoardStats* b, float* front_mean_ms, float* b
   b->overruns = mic_overruns() + mic_missed();  // since boot (both counters are atomics)
   if (front_mean_ms) *front_mean_ms = fm;
   if (back_mean_ms) *back_mean_ms = bm;
+  if (hops) *hops = n;
   const uint32_t sf = s_front_task ? (uint32_t)uxTaskGetStackHighWaterMark(s_front_task) : 0;  // bytes (ESP32)
   const uint32_t sb = s_back_task ? (uint32_t)uxTaskGetStackHighWaterMark(s_back_task) : 0;
   b->stack_free = sf < sb ? sf : sb;  // the tighter of the two tasks

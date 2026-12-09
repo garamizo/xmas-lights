@@ -65,8 +65,9 @@ bool mic_audio_reserve();
 void mic_audio_set_event_fn(MicEventFn fn);
 // Sets the live generation to 1, publishes the safe status, starts the back task (core 1, 4096 B stack) and the
 // front task (core 0, 8192 B), then waits up to 1 s for the front task's first I2S init (its DMA buffers come
-// before WiFi fragments the heap); records the result as the boot allocation "mic DMA buffers". A failed or late
-// first init is not fatal (the front task retries every 5 s): only a task that cannot start returns false.
+// before WiFi fragments the heap); records the result as the boot allocation "mic first I2S init (DMA buffers)"
+// (FAILED for any failed or late first init, not only a failed allocation). A failed or late first init is not
+// fatal (the front task retries every 5 s): only a task that cannot start returns false.
 // `events`: PortalEvent queue, depth kEventQueueDepth; `status`: music::ShowStatus queue, length 1.
 bool mic_audio_begin(QueueHandle_t events, QueueHandle_t status);
 // The first init's result as mic_audio_begin saw it; false: none within the 1 s (or begin never ran).
@@ -80,8 +81,10 @@ int mic_audio_drain(portal::Record* out, int max);
 portal::Snapshot mic_audio_snapshot();
 // Fills the audio-side fields of `b` (hop_mean_ms, hop_max_ms: the slower half of each hop; stack_free: the
 // tighter task; overruns: the mic's dropped DMA buffers since boot (queue overflows + coalesced buffers);
-// queue_peak: the frame queue's; ring_overflow; uptime_s) and, when given, the mean time of each half; resets
-// the per-interval ones (hop times, queue peak). One caller only: the draw loop's once-per-second tick.
-void mic_audio_board_stats(portal::BoardStats* b, float* front_mean_ms = nullptr, float* back_mean_ms = nullptr);
+// queue_peak: the frame queue's; ring_overflow; uptime_s) and, when given, the mean time of each half (0 without
+// hops) and the number of hops processed; resets the per-interval ones (hop times and count, queue peak). One
+// caller only: the draw loop's once-per-second tick.
+void mic_audio_board_stats(portal::BoardStats* b, float* front_mean_ms = nullptr, float* back_mean_ms = nullptr,
+                           uint32_t* hops = nullptr);
 // Any task.
 MicAudioStats mic_audio_stats();

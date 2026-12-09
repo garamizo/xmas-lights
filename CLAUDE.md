@@ -72,7 +72,8 @@ of every bulb, so the firmware can draw space-dependent patterns.
     firmware. Web: `monitor_server.h/.cpp` (esp_http_server; `/` the monitor page sent in 1 KB chunks, `/data`, `/log`,
     `/ws`: at most 2 viewers (`monitor_json.h` `Viewers`), a third is closed with 1013; every 100 ms one JSON text frame:
     `portal::stats_json` plus a spliced `"layered"` object; viewers send a `k` keepalive every 5 s), `monitor.html`
-    (read-only: mic level, tracker meters, activation trace, show and board panels; no microphone in the browser)
+    (read-only: mic level, tracker meters, activation trace, show and board panels; `stalled` after 2 s without a
+    message; the trace restarts when the uint32 stream position wraps; no microphone in the browser)
     gzipped by the pre-script `gen_page.py` into the generated, gitignored `monitor_page.h`. `music_layered.ino` is
     `music_portal.ino`'s setup (boot allocations first, Serial after the reserves, boot log, WiFi with TX power, server retry, stats line) plus Alexa: state-only
     `alexa_begin_sinric` after `WiFi.begin`; brightness each frame `min(ramp, Alexa level)`, Alexa's 100 % =
@@ -99,7 +100,7 @@ of every bulb, so the firmware can draw space-dependent patterns.
     pattern's on-screen time; `-` for an unknown tempo, always the new one of a gap or cap). The stats line adds
     `sinric <0/1> stack_free <B>`, `music <0/1> live <0/1> tempo <bpm>` and `bursts <total> (+<n>, max str <s>)`; its audio part
     starts `mic <0/1> overruns <n> missed <n> init_fail <n> restarts <n>`. Telemetry status adds `mic= lvl= gain= disc= front=
-    back= age=` (`over` = overruns + missed delta); events `ev=mic ok=1`, `ev=mic ok=0 step=<id> err=<n>` (once per distinct
+    back= age=` (`over` = overruns + missed delta; `front`/`back`: means over the window's seconds that saw hops); events `ev=mic ok=1`, `ev=mic ok=0 step=<id> err=<n>` (once per distinct
     step/error until the next success), `ev=mic restart=1`. Boot stage `streaming` (the last) is marked only when the server
     is up, brightness is full and the tracker has processed a mic hop (`layered::streaming_due`); the minute saves run for
     the first 10 min whether or not audio runs.

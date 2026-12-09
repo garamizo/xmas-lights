@@ -19,13 +19,15 @@ numbers in the results table at the end. No phone is needed: the monitor page is
   `sinric <0/1> stack_free <B>` | `heap <free> min <lowest since boot> largest <block>` |
   `music <0/1> live <0/1> tempo <bpm>` | `bursts <total> (+<this second>, max str <strongest this second>)`.
 - Telemetry status line (every 10 s) mic fields: `mic=<0/1> lvl=<dBFS> gain=<dB> disc=<delta> front=<ms> back=<ms>
-  age=<ms>`; also `over`, `heap`, `big`.
+  age=<ms>` (`front`/`back`: means over the seconds of the 10 that saw hops, 0 if none did); also `over`, `heap`, `big`.
+- The monitor page's top line: `live` while data arrives, `stalled: no data for <n> s` after 2 s without a message
+  on an open connection, `disconnected; retrying ...` once it closes.
 - Patterns by index (for `FORCE_PAIR`): 0 stripes, 1 windmill, 2 fireworks, 3 spiral, 4 rings, 5 splash,
   6 rays, 7 candycane, 8 fire, 9 clouds, 10 snow, 11 fill.
 
 ## M. Microphone checks (the spec's six)
 
-**M1. Boot.** Default build. Serial: every `boot allocation ... ok` (the mic DMA buffers among them),
+**M1. Boot.** Default build. Serial: every `boot allocation ... ok` (`mic first I2S init (DMA buffers)` among them),
 `music_layered: mic: SCK 14 WS 27 SD 4, left slot, gain AGC` (`fixed <n> dB` with `-DMIC_GAIN_DB`; `right slot`
 with `-DMIC_SLOT_RIGHT`), and the capture's own line `music: I2S capture started (SCK 14, WS 27, SD 4, left slot)`.
 Open `http://<ip>/log`: this boot reaches `streaming` once the LEDs are at full brightness (`streaming` needs the
@@ -49,7 +51,9 @@ again later). With both open and Sinric connected: free heap >= 53 KB and larges
    re-creation: level about -120 dBFS, no beats, the tree keeps playing. Replug.
 2. Flash `-DMUSIC_FAKE_I2S_FAIL=2`: serial `music: I2S init failed: injected (MUSIC_FAKE_I2S_FAIL); retry in 5 s`
    twice, then `music: I2S capture started (...)`; one `ev=mic ok=0 step=fake err=0` line (the two failures are the
-   same, so one event), then `ev=mic ok=1`; the stats line shows `init_fail 2`.
+   same, so one event), then `ev=mic ok=1`; the stats line shows `init_fail 2`. Expected in this build: the boot
+   report prints `boot allocation mic first I2S init (DMA buffers), 7040 bytes: FAILED` (the record is the first
+   init's result, and the injected failure is that init; the heap is fine), and the boot still goes on to WiFi.
 
 **M6. music_3d still works.** Reflash `just lights-music <port>` on the tree: it reacts to music as before (its
 capture now runs on the shared `mic_capture.*`).
@@ -58,8 +62,10 @@ capture now runs on the shared `mic_capture.*`).
 
 Default build: `just lights-music-layered <port>`.
 
-1. Boot. Check: every `boot allocation ... ok`; the tree comes up dim, then ramps over 3 s after
-   `server up`; the playlist runs with no viewer connected. Record the boot line `free heap ... largest block`.
+1. Boot. Check: every `boot allocation ... ok`; the tree stays dark until the LED gate decides (`ev=led why=...`:
+   `restored` when Sinric Pro sends the stored power state, `no_state` 5 s after connecting without one, `offline`
+   60 s after boot, `no_alexa` at once without Alexa, e.g. `-DNO_ALEXA`), then ramps up over 3 s; the playlist runs
+   with no viewer connected. Record the boot line `free heap ... largest block`.
 2. Record `heap` and `largest` from the first stats line after `server up`, and again from the first line
    with `sinric 1`.
 3. Play music near the tree for 10 minutes, with the page open on a phone and a PC. During the run:
@@ -69,15 +75,16 @@ Default build: `just lights-music-layered <port>`.
    `stack_free` (Sinric task stack high-water mark), and the worst `fps` and `p99` of the run (step 2 uses
    them too). Open `http://<ip>/log` and record the boot list.
 
-Pass: `min` >= 20480 (20 KB), lowest `largest` >= 12288 (12 KB), the page's stats kept arriving (no stall over
-a few seconds, apart from the router-off 30 s), no new reset in `/log`.
+Pass: with Sinric connected and both viewers open, free heap >= 53 KB and lowest `largest` >= 8 KB (`status.txt`
+`heap`/`big`, as M4; the spec's "Heap estimate"), the page's stats kept arriving (no `stalled` label over a few
+seconds, apart from the router-off 30 s), no new reset in `/log`. Record the run's `min` too.
 
 Sinric stack: set the `SINRIC_STACK` default in `music_layered.ino` to `8192 - stack_free + 2048` (the need plus
 2 KB), rounded up to 256.
 
-If it fails: flash `-DNO_ALEXA` and repeat (tells a Sinric problem from the rest); try a smaller
-`-DSINRIC_STACK=N`; then heap lever 4 (spec "Heap levers"). If still failing, stop: the owner chooses between
-a shorter hop queue and Alexa off.
+If it fails: record the numbers, flash `-DNO_ALEXA` and repeat (tells a Sinric problem from the rest), then stop
+and report to the owner: no lever is pre-chosen (spec "Heap estimate"); the owner picks, as for the earlier heap
+decisions.
 
 ## 2. Draw rate with music
 

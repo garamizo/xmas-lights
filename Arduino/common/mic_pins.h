@@ -1,4 +1,4 @@
-// mic_pins.h -- INMP441 I2S microphone GPIOs, shared by music_3d and mic_test.
+// mic_pins.h -- INMP441 I2S microphone GPIOs, shared by music_3d, music_layered and mic_test.
 // Wiring: VDD 3.3 V, GND, L/R to GND (left slot), SCK, WS and SD below. Override with -DMIC_SCK=N etc.
 #pragma once
 

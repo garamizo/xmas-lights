@@ -128,8 +128,25 @@ def test_status_line_has_mic_fields_and_fits(t):
     line = _line(o)
     assert line.split()[-7:] == ["mic=1", "lvl=-45.3", "gain=20.0", "disc=12", "front=2.50", "back=4.25", "age=38"]
     assert line.index("sendfail=") < line.index("mic=")
-    w = t("status_widest")  # true extremes (UINT32/64_MAX, FLT_MAX, inf, NaN, 23-char name): clamped, so < 400 always
+    assert int(o["len"]) == len(line)
+
+
+def test_widest_status_line_fits(t):
+    # Every field at its widest printed form, found by trying each field alone with its type's extremes (both clamp
+    # ends), negatives, -0, NaN, infinities, the powers of ten and a 40-character pattern name; then all at once.
+    w = t("status_widest")
+    gains = {k[5:]: int(v) for k, v in w.items() if k.startswith("gain_")}
+    assert len(gains) == 33 and all(g >= 0 for g in gains.values())
+    print(f"widest status line: {w['len']} bytes (predicted {w['predicted']}); per-field gains {gains}")
+    assert int(w["len"]) == int(w["predicted"]), w  # measured line = baseline + every field's widest gain
     assert int(w["len"]) == len(_line(w)) < 400
+    assert "pat=abcdefghijklmnopqrstuvw " in _line(w)  # the name clipped to the 23 characters the line keeps
+
+
+def test_window_hop_means_skip_seconds_without_hops(t):
+    # front/back in the status line: the mean over the seconds that saw hops (a mic dropout must not pull it down)
+    assert t("hop_means") == {"front": "4.00", "back": "1.00", "none_front": "0.00", "none_back": "0.00",
+                              "reset_front": "0.00"}
 
 
 def test_mic_event_lines(t):

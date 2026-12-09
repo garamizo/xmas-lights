@@ -204,7 +204,6 @@ static int tele_sock = -1;
 static tele::Window tele_window;
 static int tele_ticks = 0;
 static uint32_t tele_send_failed = 0, tele_dropped = 0, tele_last_overruns = 0, tele_last_disc = 0;
-static float tele_front_sum = 0, tele_back_sum = 0;  // the window's per-second hop means of each tracker half
 static float tele_carry_ms = 0;  // the last status line's send time, counted in the next second
 static void tele_push(const tele::Event& e) { tele_ring.push(e); }
 #else
@@ -267,9 +266,11 @@ static bool tele_send(const char* line, int n) {  // non-blocking; false: not se
 // Once a second from stats_tick: queued events and every 10th second the status line, at most 3 lines in all
 // (tele::send_plan), and the one-second numbers into the window. `over` is the mic's dropped DMA buffers
 // (b.overruns: overruns + missed since boot) as a delta, `qpeak` the frame queue's peak; the mic fields: front and
-// back are the window's means, disc its delta, age its worst one-second p95 (Window::age_p95_max_ms).
+// back are the means over the window's seconds that saw hops (`hops` this second), disc its delta, age its worst
+// one-second p95 (Window::age_p95_max_ms).
 static void tele_tick(int64_t now, const portal::BoardStats& b, float fps, float frame_max_ms, float age_p95_ms,
-                      float front_ms, float back_ms, const portal::Snapshot& snap, const MicAudioStats& mic) {
+                      uint32_t hops, float front_ms, float back_ms, const portal::Snapshot& snap,
+                      const MicAudioStats& mic) {
   const int64_t t0 = esp_timer_get_time();
   const bool linked = tele_dest_ok && WiFi.status() == WL_CONNECTED;
   if (linked && tele_sock < 0) {
@@ -286,16 +287,13 @@ static void tele_tick(int64_t now, const portal::BoardStats& b, float fps, float
   tele_window.add({(uint32_t)ESP.getFreeHeap(), (uint32_t)ESP.getMinFreeHeap(),
                    (uint32_t)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT), fps, frame_max_ms,
                    tele::counter_delta(tele_last_overruns, b.overruns), b.queue_peak, (uint32_t)bursts_sec, send_ms,
-                   age_p95_ms});
-  tele_front_sum += front_ms, tele_back_sum += back_ms;
+                   age_p95_ms, hops, front_ms, back_ms});
   if (++tele_ticks < 10) return;
   tele_ticks = 0;
   tele_dropped += tele_ring.take_dropped();
-  const int secs = std::max(tele_window.n, 1);
   const tele::MicNow mn{mic.capturing ? 1 : 0, snap.level_dbfs, snap.gain_db,
-                        tele::counter_delta(tele_last_disc, snap.discontinuities), tele_front_sum / secs,
-                        tele_back_sum / secs, 0};
-  tele_front_sum = tele_back_sum = 0;
+                        tele::counter_delta(tele_last_disc, snap.discontinuities), tele_window.front_mean(),
+                        tele_window.back_mean()};
   if (plan.status) {
     const int64_t t1 = esp_timer_get_time();
     int sinric = 0, power = 1, level = 100;
@@ -350,7 +348,8 @@ static layered::ShowInfo show_info(float front_ms, float back_ms, const MicAudio
 static void stats_tick(int64_t now) {
   portal::BoardStats b = {};
   float front_ms = 0, back_ms = 0;
-  mic_audio_board_stats(&b, &front_ms, &back_ms);
+  uint32_t hops = 0;
+  mic_audio_board_stats(&b, &front_ms, &back_ms, &hops);
   float fmax = 0;
   for (int i = 0; i < n_frames; i++) fmax = std::max(fmax, frame_ms[i]);
   const float fps = n_frames * 1e6f / (float)(now - stats_us);
@@ -380,7 +379,7 @@ static void stats_tick(int64_t now) {
                 detector.music() ? 1 : 0, audio_live ? 1 : 0, bpm(detector.song_tempo_s()), (unsigned)bursts_total,
                 bursts_sec, burst_str_max);
 #ifndef NO_TELEMETRY
-  tele_tick(now, b, fps, fmax, ap95, front_ms, back_ms, s, m);
+  tele_tick(now, b, fps, fmax, ap95, hops, front_ms, back_ms, s, m);
 #endif
   n_frames = n_ages = 0;
   bursts_sec = 0;

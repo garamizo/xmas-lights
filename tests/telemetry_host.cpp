@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include <functional>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -54,6 +55,119 @@ static int run_gate(bool alexa, int64_t connect_ms, int64_t power_ms, int64_t en
   return decisions;
 }
 
+// The status line's inputs, for status_widest.
+struct StatusIn {
+  tele::Header h{};
+  tele::Now now{};
+  tele::Window w{};
+  tele::MicNow m{};
+};
+
+static int status_len(const StatusIn& in, char (&line)[tele::kMaxLine]) {
+  return tele::format_status(line, sizeof line, in.h, in.now, in.w, in.m);
+}
+
+// Candidate values per type: the type's extremes (both clamp ends), negatives, -0, NaN and infinities, and every
+// power of ten (and just below it) in between, so a clamp limit that prints wider than its neighbours is found.
+static std::vector<double> float_cands() {
+  std::vector<double> v = {0.0, -0.0, NAN, INFINITY, -INFINITY, FLT_MAX, -FLT_MAX};
+  for (int k = -3; k <= 38; k++)  // up to 1e38 (< FLT_MAX: every candidate converts to float exactly enough)
+    for (double f : {1.0, 0.99999, 0.5}) v.push_back(pow(10.0, k) * f), v.push_back(-pow(10.0, k) * f);
+  return v;
+}
+static std::vector<long long> int_cands() {
+  std::vector<long long> v = {INT32_MIN, INT32_MAX, 0};
+  for (long long p = 1; p <= 1000000000; p *= 10) v.push_back(p), v.push_back(p - 1), v.push_back(-p), v.push_back(1 - p);
+  return v;
+}
+static std::vector<unsigned long long> uint_cands(unsigned long long max) {
+  std::vector<unsigned long long> v = {0, max};
+  for (unsigned long long p = 1; p <= max / 10; p *= 10) v.push_back(p), v.push_back(p * 10 - 1);
+  return v;
+}
+
+struct FieldTry {
+  const char* name;
+  int n;                                       // candidates
+  std::function<void(StatusIn&, int)> set;     // apply candidate k
+};
+
+template <class T, class C, class Ref>
+static FieldTry field(const char* name, const std::vector<C>& c, Ref ref) {
+  return {name, (int)c.size(), [c, ref](StatusIn& in, int k) { ref(in) = (T)c[k]; }};
+}
+
+// The widest status line, measured: every field alone is tried with every candidate on a narrow baseline (the
+// fields print independently, so each field's widest candidate is its widest form), then all of them at once.
+// Prints each field's widest form gain, the predicted total (baseline + gains) and the measured line.
+static int status_widest() {
+  const auto F = float_cands();
+  const auto I = int_cands();
+  const auto U = uint_cands(UINT32_MAX);
+  const auto U64 = uint_cands(UINT64_MAX);
+  static const char kLong[] = "abcdefghijklmnopqrstuvwxyz0123456789ABCD";  // longer than any name clean() keeps
+  const std::vector<const char*> names = {"", "-", "x", kLong};
+  std::vector<FieldTry> fs = {
+      field<uint32_t>("id", U, [](StatusIn& i) -> uint32_t& { return i.h.id; }),
+      field<uint32_t>("b", U, [](StatusIn& i) -> uint32_t& { return i.h.boot; }),
+      field<uint64_t>("up", U64, [](StatusIn& i) -> uint64_t& { return i.h.up_ms; }),
+      field<uint32_t>("n", U, [](StatusIn& i) -> uint32_t& { return i.h.n; }),
+      field<int>("rssi", I, [](StatusIn& i) -> int& { return i.now.rssi; }),
+      field<float>("tx", F, [](StatusIn& i) -> float& { return i.now.tx_dbm; }),
+      field<int>("sinric", I, [](StatusIn& i) -> int& { return i.now.sinric; }),
+      field<int>("power", I, [](StatusIn& i) -> int& { return i.now.power; }),
+      field<int>("level", I, [](StatusIn& i) -> int& { return i.now.level; }),
+      field<int>("cap", I, [](StatusIn& i) -> int& { return i.now.cap; }),
+      field<int>("live", I, [](StatusIn& i) -> int& { return i.now.live; }),
+      field<int>("music", I, [](StatusIn& i) -> int& { return i.now.music; }),
+      field<float>("bpm", F, [](StatusIn& i) -> float& { return i.now.bpm; }),
+      field<const char*>("pat", names, [](StatusIn& i) -> const char*& { return i.now.pattern; }),
+      field<uint32_t>("drop", U, [](StatusIn& i) -> uint32_t& { return i.now.dropped; }),
+      field<uint32_t>("sendfail", U, [](StatusIn& i) -> uint32_t& { return i.now.send_failed; }),
+      field<uint32_t>("heap", U, [](StatusIn& i) -> uint32_t& { return i.w.heap_min_10s; }),
+      field<uint32_t>("heapmin", U, [](StatusIn& i) -> uint32_t& { return i.w.heap_min_all; }),
+      field<uint32_t>("big", U, [](StatusIn& i) -> uint32_t& { return i.w.largest_min; }),
+      field<float>("fps", F, [](StatusIn& i) -> float& { return i.w.fps_mean; }),
+      field<float>("fpsmin", F, [](StatusIn& i) -> float& { return i.w.fps_min; }),
+      field<float>("fmax", F, [](StatusIn& i) -> float& { return i.w.frame_max_ms; }),
+      field<uint32_t>("over", U, [](StatusIn& i) -> uint32_t& { return i.w.overruns; }),
+      field<uint32_t>("qpeak", U, [](StatusIn& i) -> uint32_t& { return i.w.queue_peak_max; }),
+      field<uint32_t>("bursts", U, [](StatusIn& i) -> uint32_t& { return i.w.bursts; }),
+      field<float>("sendms", F, [](StatusIn& i) -> float& { return i.w.send_max_ms; }),
+      field<float>("age", F, [](StatusIn& i) -> float& { return i.w.age_p95_max_ms; }),
+      field<int>("mic", I, [](StatusIn& i) -> int& { return i.m.mic; }),
+      field<float>("lvl", F, [](StatusIn& i) -> float& { return i.m.lvl; }),
+      field<float>("gain", F, [](StatusIn& i) -> float& { return i.m.gain; }),
+      field<uint32_t>("disc", U, [](StatusIn& i) -> uint32_t& { return i.m.disc; }),
+      field<float>("front", F, [](StatusIn& i) -> float& { return i.m.front_ms; }),
+      field<float>("back", F, [](StatusIn& i) -> float& { return i.m.back_ms; }),
+  };
+  char line[tele::kMaxLine];
+  StatusIn base;
+  base.now.pattern = "x";
+  const int base_len = status_len(base, line);
+  CHECK(base_len > 0, "baseline does not fit");
+  StatusIn worst = base;
+  int predicted = base_len;
+  for (const FieldTry& f : fs) {
+    int best = base_len, best_k = -1;
+    for (int k = 0; k < f.n; k++) {
+      StatusIn t = base;
+      f.set(t, k);
+      const int n = status_len(t, line);
+      CHECK(n > 0, "field %s candidate %d alone does not fit", f.name, k);
+      if (n > best) best = n, best_k = k;
+    }
+    if (best_k >= 0) f.set(worst, best_k);
+    predicted += best - base_len;
+    printf("gain_%s=%d\n", f.name, best - base_len);
+  }
+  const int n = status_len(worst, line);
+  printf("predicted=%d\nlen=%d\n", predicted, n);
+  if (n > 0) print_line("line", line);
+  return 0;
+}
+
 int main(int argc, char** argv) {
   CHECK(argc == 2, "usage: telemetry_host <scenario>");
   const char* s = argv[1];
@@ -89,25 +203,12 @@ int main(int argc, char** argv) {
     const tele::Now now{-61, 19.5f, 1, 1, 100, 64, 1, 1, 121.3f, "rings", 0, 0};
     char line[tele::kMaxLine];
     const int n = tele::format_status(line, sizeof line, {0xdeadbeef, 688, 123456, 7}, now, w,
-                                    tele::MicNow{1, -45.3f, 20.0f, 12, 2.5f, 4.25f, 38.f});
+                                    tele::MicNow{1, -45.3f, 20.0f, 12, 2.5f, 4.25f});
     CHECK(n > 0, "format_status %d", n);
     print_line("line", line);
     printf("len=%d\n", n);
   } else if (!strcmp(s, "status_widest")) {
-    // True extremes: UINT32_MAX counters, UINT64_MAX uptime, FLT_MAX / -INFINITY / NaN floats, the longest name.
-    const float inf = INFINITY, nanv = NAN;
-    tele::Window w;
-    w.add({UINT32_MAX, UINT32_MAX, UINT32_MAX, FLT_MAX, FLT_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, FLT_MAX, FLT_MAX});
-    w.add({UINT32_MAX, UINT32_MAX, UINT32_MAX, -inf, nanv, 0, 0, 0, -inf, nanv});
-    w.fps_min = -inf, w.fps_mean = FLT_MAX;
-    const tele::Now now{INT32_MIN, -FLT_MAX, INT32_MAX, INT32_MAX, INT32_MAX, INT32_MAX, INT32_MAX, INT32_MAX, FLT_MAX,
-                        "abcdefghijklmnopqrstuvwxyz", UINT32_MAX, UINT32_MAX};
-    char line[tele::kMaxLine];
-    const int n = tele::format_status(line, sizeof line, {UINT32_MAX, UINT32_MAX, UINT64_MAX, UINT32_MAX}, now, w,
-                                      tele::MicNow{INT32_MIN, -inf, nanv, UINT32_MAX, FLT_MAX, -inf, FLT_MAX});
-    CHECK(n > 0, "widest status line does not fit: %d", n);
-    print_line("line", line);
-    printf("len=%d\n", n);
+    return status_widest();
   } else if (!strcmp(s, "mic_events")) {
     const char* steps[] = {"new_channel", "init_std", "pulldown", "callbacks", "enable", "fake"};
     const tele::Event evs[] = {ev(tele::Ev::kMic, 1), ev(tele::Ev::kMic, 0, 259, 0, 0, "callbacks"),
@@ -145,6 +246,20 @@ int main(int argc, char** argv) {
       w.add(i == 2 ? tele::Second{41000, 40000, 20000, 4.f, 250.f, 0, 1, 0, 0}
                    : tele::Second{60000, 40000, 30000, 75.f, 13.f, 0, 1, 0, 0});
     printf("heap_min_10s=%u\nframe_max=%.1f\nfps_min=%.1f\n", (unsigned)w.heap_min_10s, w.frame_max_ms, w.fps_min);
+  } else if (!strcmp(s, "hop_means")) {
+    // 3 seconds with hops (front 2/4/6 ms, back 1 ms), 7 without (the mic out: 0 hops, means 0): the window's
+    // means count only the 3. A window with no hop at all: 0.
+    tele::Window w, none;
+    for (int i = 0; i < 10; i++) {
+      tele::Second sec{60000, 40000, 30000, 75.f, 13.f, 0, 1, 0, 0};
+      if (i < 3) sec.hops = 100, sec.front_ms = 2.f * (i + 1), sec.back_ms = 1.f;
+      w.add(sec);
+      none.add(tele::Second{60000, 40000, 30000, 75.f, 13.f, 0, 1, 0, 0});
+    }
+    printf("front=%.2f\nback=%.2f\nnone_front=%.2f\nnone_back=%.2f\n", w.front_mean(), w.back_mean(),
+           none.front_mean(), none.back_mean());
+    w.reset();
+    printf("reset_front=%.2f\n", w.front_mean());
   } else if (!strcmp(s, "ring_overflow")) {
     tele::EventRing<MutexLock> r;
     for (int i = 1; i <= 40; i++) { tele::Event e = ev(tele::Ev::kMusic); e.up_ms = i; r.push(e); }

@@ -136,6 +136,8 @@ struct Second {
   uint32_t overruns, queue_peak, bursts;
   float send_ms;
   float age_p95_ms = 0;  // this second's 95th percentile of the mic hop-to-draw age
+  uint32_t hops = 0;                // hops the tracker processed this second
+  float front_ms = 0, back_ms = 0;  // this second's mean time of each tracker half per hop (0 without hops)
 };
 
 // The status line's window: every second of it, not a sample of the last one.
@@ -144,6 +146,8 @@ struct Window {
   uint32_t heap_min_10s = 0, largest_min = 0, heap_min_all = 0;
   float fps_min = 0, fps_mean = 0, frame_max_ms = 0, send_max_ms = 0, age_p95_max_ms = 0;
   uint32_t overruns = 0, queue_peak_max = 0, bursts = 0;
+  int hop_secs = 0;                   // seconds that saw hops
+  float front_sum = 0, back_sum = 0;  // their per-second means, summed
 
   void add(const Second& s) {
     if (n == 0) {
@@ -161,8 +165,13 @@ struct Window {
     if (s.queue_peak > queue_peak_max) queue_peak_max = s.queue_peak;
     overruns += s.overruns;
     bursts += s.bursts;
+    if (s.hops) front_sum += s.front_ms, back_sum += s.back_ms, hop_secs++;
     n++;
   }
+  // The tracker halves' mean hop times over the seconds that saw hops (a mic dropout does not pull them down);
+  // 0 when none did.
+  float front_mean() const { return hop_secs ? front_sum / hop_secs : 0.f; }
+  float back_mean() const { return hop_secs ? back_sum / hop_secs : 0.f; }
   void reset() { *this = Window{}; }
 };
 
@@ -183,13 +192,13 @@ struct Now {
 };
 
 // The microphone's numbers at the status line. mic: 1 capturing, 0 not. disc: the window's delta of discontinuities
-// (not the since-boot count). front_ms/back_ms: 10 s means of the two tracker halves. age_ms: UNUSED by
-// format_status (the status line's `age` is the window's worst one-second p95, Window::age_p95_max_ms).
+// (not the since-boot count). front_ms/back_ms: the two tracker halves' means over the window's seconds that saw
+// hops (Window::front_mean/back_mean). The line's `age` is the window's worst one-second p95 (Window::age_p95_max_ms).
 struct MicNow {
   int mic;
   float lvl, gain;
   uint32_t disc;
-  float front_ms, back_ms, age_ms;
+  float front_ms, back_ms;
 };
 
 namespace detail {
@@ -232,18 +241,21 @@ inline void ms_or_dash(Out& o, const char* key, int32_t v) {
 
 namespace detail {
 
-// Status-only numbers are bounded so the line provably fits kMaxLine whatever the board has accumulated (drop and
-// sendfail grow without bound while the relay is unreachable): counters saturate at 99999, floats clamp to +-lim
-// (NaN prints as 0), ints clamp to +-lim.
-inline unsigned sat(uint32_t v) { return v > 99999u ? 99999u : (unsigned)v; }
-inline double clampf(float v, float lim) { return v != v ? 0.0 : (v > lim ? lim : (v < -lim ? -lim : (double)v)); }
-inline int clampi(int v, int lim) { return v > lim ? lim : (v < -lim ? -lim : v); }
+// Status-only numbers are bounded to their field's real domain, so the line provably fits kMaxLine whatever the
+// board reports or has accumulated (drop and sendfail grow without bound while the relay is unreachable): counters
+// saturate (sat), floats and ints clamp to [lo, hi] (NaN prints as 0, inside every float range below).
+inline unsigned sat(uint32_t v, uint32_t max = 99999u) { return v > max ? (unsigned)max : (unsigned)v; }
+inline double clampf(float v, float lo, float hi) { return v != v ? 0.0 : (v > hi ? hi : (v < lo ? lo : (double)v)); }
+inline int clampi(int v, int lo, int hi) { return v > hi ? hi : (v < lo ? lo : v); }
 
 }  // namespace detail
 
-// Return the length, or -1 if the line would not fit in `cap` (or kMaxLine). With the clamps above, the widest
-// possible line (UINT64_MAX uptime, UINT32_MAX boot and line numbers, every other value at its extreme) is
-// under kMaxLine: tests/test_telemetry.py checks it.
+// Return the length, or -1 if the line would not fit in `cap` (or kMaxLine). Domains: rssi -128..0 dBm, tx -1 (query
+// failed)..30 dBm, heap numbers up to 999999 B (the ESP32 has 520 KB of RAM), 0/1 flags, level 0..100, cap 0..255,
+// bpm and fps 0..999.9, frame and send times 0..9999.9 ms, counters up to 99999, qpeak up to 99 (the frame queue
+// holds 4), lvl -120 (the tracker's floor)..20 dBFS, gain -99.9..99.9 dB, front/back 0..999.99 ms, age 0..99999 ms;
+// the pattern name at most 23 characters. With them the widest possible line (UINT64_MAX uptime, UINT32_MAX boot and
+// line numbers, every other field at its widest form) is 389 bytes: tests/test_telemetry.py measures it.
 inline int format_status(char* out, size_t cap, const Header& h, const Now& s, const Window& w,
                          const MicNow& m) {
   using namespace detail;
@@ -251,16 +263,17 @@ inline int format_status(char* out, size_t cap, const Header& h, const Now& s, c
   char pat[24];
   header(o, 's', h);
   o.add(" rssi=%d tx=%.1f heap=%u heapmin=%u big=%u sinric=%d power=%d level=%d cap=%d live=%d music=%d bpm=%.1f",
-        clampi(s.rssi, 999), clampf(s.tx_dbm, 99.9f), sat(w.heap_min_10s), sat(w.heap_min_all), sat(w.largest_min),
-        clampi(s.sinric, 9), clampi(s.power, 9), clampi(s.level, 999), clampi(s.cap, 999), clampi(s.live, 9),
-        clampi(s.music, 9), clampf(s.bpm, 999.9f));
+        clampi(s.rssi, -128, 0), clampf(s.tx_dbm, -1.f, 30.f), sat(w.heap_min_10s, 999999u),
+        sat(w.heap_min_all, 999999u), sat(w.largest_min, 999999u), clampi(s.sinric, 0, 1), clampi(s.power, 0, 1),
+        clampi(s.level, 0, 100), clampi(s.cap, 0, 255), clampi(s.live, 0, 1), clampi(s.music, 0, 1),
+        clampf(s.bpm, 0.f, 999.9f));
   o.add(" pat=%s fps=%.1f fpsmin=%.1f fmax=%.1f over=%u qpeak=%u bursts=%u sendms=%.1f drop=%u sendfail=%u",
-        clean(s.pattern, pat), clampf(w.fps_mean, 999.9f), clampf(w.fps_min, 999.9f), clampf(w.frame_max_ms, 9999.9f),
-        sat(w.overruns), sat(w.queue_peak_max), sat(w.bursts), clampf(w.send_max_ms, 9999.9f), sat(s.dropped),
-        sat(s.send_failed));
-  o.add(" mic=%d lvl=%.1f gain=%.1f disc=%u front=%.2f back=%.2f age=%.0f", clampi(m.mic, 9), clampf(m.lvl, 999.9f),
-        clampf(m.gain, 999.9f), sat(m.disc), clampf(m.front_ms, 9999.99f), clampf(m.back_ms, 9999.99f),
-        clampf(w.age_p95_max_ms, 99999.f));
+        clean(s.pattern, pat), clampf(w.fps_mean, 0.f, 999.9f), clampf(w.fps_min, 0.f, 999.9f),
+        clampf(w.frame_max_ms, 0.f, 9999.9f), sat(w.overruns), sat(w.queue_peak_max, 99u), sat(w.bursts),
+        clampf(w.send_max_ms, 0.f, 9999.9f), sat(s.dropped), sat(s.send_failed));
+  o.add(" mic=%d lvl=%.1f gain=%.1f disc=%u front=%.2f back=%.2f age=%.0f", clampi(m.mic, 0, 1),
+        clampf(m.lvl, -120.f, 20.f), clampf(m.gain, -99.9f, 99.9f), sat(m.disc), clampf(m.front_ms, 0.f, 999.99f),
+        clampf(m.back_ms, 0.f, 999.99f), clampf(w.age_p95_max_ms, 0.f, 99999.f));
   return o.done();
 }
 

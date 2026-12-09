@@ -53,6 +53,8 @@ Model CC BY-NC-SA 4.0 (non-commercial).</details>
 // Pure monitor logic (no DOM): also run by node in tests/test_monitor_page.py.
 const RATE = 22000  // the board's tracker rate: stream positions in the JSON are samples at this rate
 const KEEPALIVE_MS = 5000  // the board's LRU purge counts only received data as use
+const STALL_MS = 2000  // the board sends every 100 ms: this long without a message on an open socket is a stall
+const POS_WRAP = 2 ** 31  // half the uint32 stream position's range
 
 function wsUrl(protocol, host) { return (protocol === 'https:' ? 'wss://' : 'ws://') + host + '/ws' }
 
@@ -75,6 +77,15 @@ function micText(m) {
   return m.err ? t + ', last error: ' + m.err : t
 }
 
+// The board's stream position is a uint32 (samples at RATE): it wraps after ~54.2 h. A position more than 2^31
+// below the newest one seen is that wrap (the trace then starts over; otherwise new samples plot off-canvas).
+function positionWrapped(newest, p) { return newest - p > POS_WRAP }
+
+// The connection label of an open socket whose last message (or the open) was at `lastAt` ms.
+function liveLabel(lastAt, now) {
+  return now - lastAt < STALL_MS ? 'live' : `stalled: no data for ${Math.floor((now - lastAt) / 1000)} s`
+}
+
 function meterFraction(level, floor = -90, top = 0) {
   const f = (level - floor) / (top - floor)
   return Number.isFinite(f) ? Math.max(0, Math.min(1, f)) : 0
@@ -84,23 +95,28 @@ function meterFraction(level, floor = -90, top = 0) {
 const $ = id => document.getElementById(id)
 const acts = []  // [stream position, beat probability]
 const evs = []   // {pos, down, period, s}
-let info = null, ws = null, attempt = 0, retryTimer = 0, newest = 0, firstAt = 0
-const conn = s => { $('conn').textContent = s }
+let info = null, ws = null, attempt = 0, retryTimer = 0, newest = 0, firstAt = 0, lastAt = 0
+const conn = s => { if ($('conn').textContent !== s) $('conn').textContent = s }
 const sec = pos => pos / RATE
+const notePos = p => {  // the newest position seen; a wrap starts the trace over
+  if (positionWrapped(newest, p)) { acts.length = evs.length = 0; newest = 0 }
+  newest = Math.max(newest, p)
+}
 
 function openSocket() {
   conn(attempt ? 'reconnecting...' : 'connecting...')
   const s = new WebSocket(wsUrl(location.protocol, location.host))
   ws = s
-  s.onopen = () => { if (ws === s) { acts.length = evs.length = 0; newest = 0 } }
+  s.onopen = () => { if (ws === s) { acts.length = evs.length = 0; newest = 0; lastAt = performance.now() } }
   s.onmessage = e => {
     if (ws !== s || typeof e.data !== 'string') return
     let j
     try { j = JSON.parse(e.data) } catch { return }
     attempt = 0
     info = j
-    for (const v of j.events || []) { evs.push(v); newest = Math.max(newest, v.pos) }
-    for (const [p, a] of j.acts || []) { acts.push([p, a]); newest = Math.max(newest, p) }
+    lastAt = performance.now()
+    for (const v of j.events || []) { notePos(v.pos); evs.push(v) }
+    for (const [p, a] of j.acts || []) { notePos(p); acts.push([p, a]) }
     while (acts.length > 700) acts.shift()
     while (evs.length > 100) evs.shift()
     conn('live')
@@ -172,6 +188,7 @@ let panelAt = 0
 
 function loop() {
   requestAnimationFrame(loop)  // first: an exception below must not stop the drawing
+  if (ws && ws.readyState === 1 && lastAt) conn(liveLabel(lastAt, performance.now()))
   trace()
   if (!info || !info.board) return
   const wall = performance.now(), l = info.layered
