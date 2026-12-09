@@ -18,8 +18,10 @@
 // - Overload: after a counted drop, or kMicNoWaitHops hops in a row whose reads never blocked kMicWaitedUs (the
 //   reader is behind and never sleeps), it sleeps one tick so core 0's IDLE task feeds the task watchdog:
 //   overload costs beats, not a watchdog reboot. The hops' yield runs at the start of the next step, after the
-//   caller consumed the hop, as the loop did. An immediate read error (not a timeout, which already blocked
-//   50 ms) also sleeps a tick so a failing driver cannot starve the core.
+//   caller consumed the hop, as the loop did; so does the hop's wall time, the 500 ms / 2 s timers' reference
+//   (a caller that blocks with a hop, e.g. on a full queue, does not count against the mic). An immediate read
+//   error (not a timeout, which already blocked 50 ms) also sleeps a tick so a failing driver cannot starve the
+//   core.
 #pragma once
 #include <stdint.h>
 
@@ -77,6 +79,10 @@ class MicCapture {
 
   // One pass of the loop; *out is valid only for kHop.
   MicStep step(MicHop* out) {
+    if (hop_wall_due_) {  // the previous pass returned a hop, now used by the caller (the loop's t1 after push_hop)
+      hop_wall_due_ = false;
+      last_hop_wall_us_ = d_.now_us();
+    }
     if (yield_due_) {  // the previous pass returned a hop after kMicNoWaitHops unblocked ones
       yield_due_ = false;
       yield();
@@ -133,7 +139,8 @@ class MicCapture {
     gap_lost_ = 0;
     had_hop_ = true;
     safe_ = false;
-    last_hop_wall_us_ = last_hop_us_ = d_.now_us();
+    last_hop_us_ = d_.now_us();
+    hop_wall_due_ = true;  // the timers' reference: the start of the next step, after the caller used the hop
 
     no_wait_hops_ = hop_waited_ ? 0 : no_wait_hops_ + 1;
     hop_waited_ = false;
@@ -144,7 +151,8 @@ class MicCapture {
     return MicStep::kHop;
   }
 
-  // A hop within the last kMicUnavailableUs.
+  // A hop within the last kMicUnavailableUs. Not atomic, like counters() and last_init(): call these from the
+  // stepping task only.
   bool capturing(int64_t now_us) const { return had_hop_ && now_us - last_hop_us_ < kMicUnavailableUs; }
   MicCounters counters() const { return counters_; }
   MicInit last_init() const { return last_init_; }  // the most recent attempt
@@ -187,7 +195,7 @@ class MicCapture {
   bool started_ = false;
   bool chan_ = false;
   int64_t next_init_us_ = 0;
-  int64_t last_hop_wall_us_ = 0;  // when the last hop completed (or the channel (re)started)
+  int64_t last_hop_wall_us_ = 0;  // when the caller was done with the last hop (or the channel (re)started)
   int64_t last_hop_us_ = 0;       // when the last hop completed
   bool had_hop_ = false;
   bool safe_ = true;              // the caller published the safe status at boot
@@ -196,6 +204,7 @@ class MicCapture {
   int no_wait_hops_ = 0;          // hops in a row whose reads never blocked
   bool hop_waited_ = false;       // a read of the hop in progress blocked
   bool yield_due_ = false;
+  bool hop_wall_due_ = false;     // a hop was returned: stamp last_hop_wall_us_ at the next step's start
   MicCounters counters_ = {};
   MicInit last_init_ = {false, "none", "none", 0};
 };

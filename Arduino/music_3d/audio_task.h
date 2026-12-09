@@ -1,6 +1,6 @@
 // audio_task.h -- I2S microphone capture and the beat tracker on core 0 (board only).
-// INMP441 on the ESP-IDF standard-mode I2S driver (22 kHz, 32-bit slots, left channel, 8 x 220-frame DMA;
-// -DMIC_SLOT_RIGHT reads the right slot instead, if the left-slot mapping is wrong on the board).
+// INMP441 through mic_capture.h (22 kHz, 32-bit slots, left channel, 8 x 220-frame DMA; -DMIC_SLOT_RIGHT reads
+// the right slot instead, if the left-slot mapping is wrong on the board).
 // Every 220-sample hop goes through music::BeatTracker; beat events go to `events` (depth 16, the oldest is
 // dropped when full) and every hop overwrites the one-slot `status` mailbox with a music::ShowStatus.
 #pragma once
@@ -11,15 +11,11 @@
 #include "beat_tracker.h"
 #include "wave.h"
 
-#include "../common/mic_pins.h"  // MIC_SCK, MIC_WS, MIC_SD
+#include "mic_capture.h"  // MIC_SCK, MIC_WS, MIC_SD (common/mic_pins.h), MIC_SLOT_RIGHT, MUSIC_FAKE_I2S_FAIL
 #ifndef SILENCE_DBFS
 #define SILENCE_DBFS -60  // silence gate: no beats below this level (dBFS, pre-gain)
 #endif
 // MIC_GAIN_DB: unset = AGC (target -20 dBFS, -20..+40 dB); set = that fixed gain in dB.
-// MIC_SLOT_RIGHT: defined = capture the right slot (L/R pin high, or a board whose left-slot mapping is off).
-#ifndef MUSIC_FAKE_I2S_FAIL
-#define MUSIC_FAKE_I2S_FAIL 0  // bring-up: the first N I2S inits fail
-#endif
 
 constexpr int kEventQueueDepth = 16;
 

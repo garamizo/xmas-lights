@@ -119,7 +119,8 @@ def test_restart_after_2s_and_retry_spacing(cap):
 
 def test_failed_reinit_retries_every_5s_then_recovers(cap):
     script = ("init ok\ninit fail\ninit fail\ninit ok\n" + INIT + hop(1, 10000)
-              + "advance 2100000\nstep\nstep\n"   # unavailable, restart at 2101000
+              + "step\n"                          # a timeout: the hop's wall time is 1000, t = 51000
+              + "advance 2050000\nstep\nstep\n"   # unavailable, restart at 2101000
               + "step\n"                          # idle: no attempt before 5 s after the one at 0
               + "advance 2900000\nstep\n"         # 5051000: fails
               + "advance 4900000\nstep\n"         # 9951000: too early (sleeps 50 ms)
@@ -129,11 +130,11 @@ def test_failed_reinit_retries_every_5s_then_recovers(cap):
     out = cap(script)
     assert [d["t"] for d in out if d["kind"] == "start"] == [0, 5051000, 10051000, 15051000]
     s = steps(out)
-    assert [d["kind"] for d in s] == ["init_ok", "hop", "unavailable", "restart", "idle", "init_failed", "idle",
-                                      "init_failed", "init_ok", "hop"]
-    assert s[5]["init"] == "enable" and s[7]["init_fail"] == 2
-    assert s[8]["cap"] == 0 and s[9]["cap"] == 1  # capturing: a hop within 500 ms, not a re-init
-    h = s[9]
+    assert [d["kind"] for d in s] == ["init_ok", "hop", "idle", "unavailable", "restart", "idle", "init_failed",
+                                      "idle", "init_failed", "init_ok", "hop"]
+    assert s[6]["init"] == "enable" and s[8]["init_fail"] == 2
+    assert s[9]["cap"] == 0 and s[10]["cap"] == 1  # capturing: a hop within 500 ms, not a re-init
+    h = s[10]
     assert (h["gap"], h["lost"], h["t_end"]) == (1, 0, 15100000)
     assert h["gap_lost"] == gap_lost_samples(10000, 15100000, 0)
 
@@ -186,3 +187,22 @@ def test_first_hop_after_boot_has_no_gap(cap):
     s = steps(out)
     assert [d["kind"] for d in s] == ["init_ok", "idle", "idle", "idle", "hop"]
     assert (s[-1]["gap"], s[-1]["lost"]) == (0, 0)
+
+
+def test_hop_wall_time_is_taken_after_the_caller_used_the_hop(cap):
+    # the caller takes 600 ms with the hop (music_layered's front task blocked on its frame queue): the
+    # 500 ms / 2 s timers count from the next step's start, as the loop's t1 after push_hop
+    out = cap(INIT + hop(1, 10000) + "advance 600000\nsteps 12\n")
+    s = steps(out)
+    assert [d["kind"] for d in s[:3]] == ["init_ok", "hop", "idle"]
+    u = steps(out, "unavailable")
+    assert len(u) == 1 and u[0]["t"] == 601000 + 500000  # the next step started at 601000
+    assert not steps(out, "restart")
+
+
+def test_capture_code_lives_in_mic_capture():
+    src = (ROOT / "Arduino/music_3d/audio_task.cpp").read_text()
+    cap = (ROOT / "Arduino/music_3d/mic_capture.cpp").read_text()
+    for s in ("i2s_new_channel", "i2s_channel_read", "IRAM_ATTR", "gpio_pulldown_en"):
+        assert s not in src and s in cap, s
+    assert "MicCapture" in src and '#include "../common/mic_pins.h"' in (ROOT / "Arduino/music_3d/mic_capture.h").read_text()
