@@ -59,8 +59,8 @@ things came up on the first try:
 
 `music_3d/audio_task.h` replaces its three `#ifndef MIC_*` blocks with `#include "../common/mic_pins.h"`
 (the same relative-include style as `#include "../common/alexa.h"`). `-DMIC_*` overrides keep working.
-None of these pins is an ESP32 strapping pin (0, 2, 5, 12, 15); GPIO 14 toggles briefly at boot (JTAG),
-harmless for the mic.
+None of these pins is an ESP32 strapping pin (0, 2, 5, 12, 15); all three have internal pulls and can
+drive outputs.
 
 ### `music_3d`: Sinric without TLS
 
@@ -74,18 +74,26 @@ PlatformIO project in the style of `strip_test` (same pinned platform, `board = 
 
 - I2S capture as `music_3d` configures it, with the ESP-IDF standard-mode driver (`driver/i2s_std.h`):
   Philips format, 22 kHz, 32-bit slots, mono left slot (`-DMIC_SLOT_RIGHT`: right), pins from
-  `../common/mic_pins.h`, pull-down on SD after init. So a pass here means `music_3d` will hear the mic.
-  Blocking `i2s_channel_read` in `loop()`; no tasks, no callbacks.
+  `../common/mic_pins.h`, pull-down on SD after init. A pass here validates the wiring, the slot and basic
+  capture; it does not show that `music_3d` keeps up alongside WiFi, Sinric and the tracker (its own board
+  check, below). `i2s_channel_read` in `loop()` with a 100 ms timeout (the argument is in milliseconds);
+  only the samples actually received count, accumulated until a block is full; no tasks, no callbacks.
+- Read failure (an error or a timeout): the partial block is discarded and the failure is counted; after
+  1 s without a complete block the LED shows the error blink (below) until blocks arrive again, and the
+  serial line reports `no data (<IDF error name>)` instead of a level.
 - Level: per block of 440 samples (20 ms), samples `(raw >> 8) / 2^23` (24-bit INMP441 data), the block
   mean removed (the INMP441's DC offset), RMS in dBFS.
-- LED: `ledcAttach(MIC_TEST_LED, 5000, 8)`; duty from the level mapped linearly in dB from
-  `-60 dBFS -> 0` to `-20 dBFS -> 255`, clamped (dB because loudness is heard on a log scale, so a whisper
-  is visible and a clap saturates). Fast attack, ~300 ms decay, so a single clap is a visible flash.
-  `MIC_TEST_LED` defaults to `LED_BUILTIN` (GPIO 2), `-DMIC_TEST_LED=N` overrides.
+- LED: `ledcAttach(MIC_TEST_LED, 5000, 8)` (a failed attach is reported on serial; the level line still
+  runs); duty from the level mapped linearly in dB from `MIC_TEST_FLOOR_DB` (-75) -> 0 to
+  `MIC_TEST_FULL_DB` (-30) -> 255, clamped (dB because loudness is heard on a log scale). Both ends are
+  provisional, overridable with `-D`, and tuned on the board from the serial level (the INMP441's noise
+  floor is near -87 dBFS; normal speech at 1 m lands around -60). Fast attack, ~300 ms decay, so a
+  single clap is a visible flash. `MIC_TEST_LED` defaults to `LED_BUILTIN` (GPIO 2), `-DMIC_TEST_LED=N`
+  overrides.
 - Serial, once per second: `mic: level <dBFS> peak <dBFS> (SCK <n> WS <n> SD <n>, <left|right> slot)`;
   a block of all-zero samples prints level `-inf` (no data on SD). One boot line with the pins, or the
-  failing IDF call if the I2S init fails (then the LED blinks at 2 Hz, so the failure is visible without
-  a PC).
+  failing IDF call if the I2S init fails. Error blink (init failed, or no block for 1 s): the LED blinks
+  at 2 Hz, so a failure is visible without a PC; init is retried every 5 s.
 - Builds and flashes without `common/credentials.h`.
 
 ### `just` and docs
@@ -101,9 +109,15 @@ PlatformIO project in the style of `strip_test` (same pinned platform, `board = 
 - `pio run` builds `music_3d` and `mic_test` (both in the worktree).
 - The full pytest suite stays green (no host code changes; `tests/test_music_3d.py` compiles the host core,
   which does not include `audio_task.h`).
-- On the board (owner): `just mic-test <port>`: LED dark in a quiet room, brighter when talking, full on a
-  clap; serial level around -60 quiet, above -30 loud. Then `just lights-music <port> -DLED_BRIGHTNESS=64`:
-  no `ssl_client` errors, Sinric connects, `music: I2S capture started (SCK 14, WS 27, SD 4, left slot)`.
+- On the board (owner), bench (USB power, no strip): `just mic-test <port>`: the LED is clearly brighter
+  with talking or a clap nearby (~30 cm) than in silence, and falls back within a second; the serial level
+  moves with the sound (tens of dB between silence and a clap). No change at all with sound: check wiring,
+  then `-DMIC_SLOT_RIGHT`. Thresholds adjusted here if the LED is always dark or always full.
+- On the board (owner), production: `just lights-music <port> -DLED_BRIGHTNESS=64 -DMUSIC_DEBUG=1`: no
+  `ssl_client` errors; Sinric connects and Alexa on/off and brightness work; the boot line shows
+  `SCK 14, WS 27, SD 4, left slot` (it prints before any sample is read, so it proves only the pins); the
+  debug line's level rises and falls as music starts and stops, hops keep counting, no repeated
+  `NO CAPTURE`, and the overrun/missed/yield counters stay flat while Sinric is connected.
 
 ## Left to the builder
 
