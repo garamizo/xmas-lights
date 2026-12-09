@@ -128,7 +128,7 @@ def test_status_line_has_mic_fields_and_fits(t):
     line = _line(o)
     assert line.split()[-7:] == ["mic=1", "lvl=-45.3", "gain=20.0", "disc=12", "front=2.50", "back=4.25", "age=38"]
     assert line.index("sendfail=") < line.index("mic=")
-    w = t("status_widest")  # every number at its widest
+    w = t("status_widest")  # true extremes (UINT32/64_MAX, FLT_MAX, inf, NaN, 23-char name): clamped, so < 400 always
     assert int(w["len"]) == len(_line(w)) < 400
 
 

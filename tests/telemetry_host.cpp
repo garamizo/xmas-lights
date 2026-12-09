@@ -1,5 +1,8 @@
 // Host driver for Arduino/music_layered/led_gate.h and telemetry.h. Usage: telemetry_host <scenario>; prints
 // key=value lines the pytest parses (spaces inside a value printed as ~).
+#include <float.h>
+#include <math.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -82,7 +85,7 @@ int main(int argc, char** argv) {
     printf("decisions=%d\n", run_gate(true, 2000, 9000, 80000, nullptr, 0, nullptr));
   } else if (!strcmp(s, "status_line")) {
     tele::Window w;
-    for (int i = 0; i < 10; i++) w.add({70000, 52000, 30000, 75.f, 14.f, 0, 2, 3, 0.4f});
+    for (int i = 0; i < 10; i++) w.add({70000, 52000, 30000, 75.f, 14.f, 0, 2, 3, 0.4f, 38.f});
     const tele::Now now{-61, 19.5f, 1, 1, 100, 64, 1, 1, 121.3f, "rings", 0, 0};
     char line[tele::kMaxLine];
     const int n = tele::format_status(line, sizeof line, {0xdeadbeef, 688, 123456, 7}, now, w,
@@ -91,15 +94,17 @@ int main(int argc, char** argv) {
     print_line("line", line);
     printf("len=%d\n", n);
   } else if (!strcmp(s, "status_widest")) {
+    // True extremes: UINT32_MAX counters, UINT64_MAX uptime, FLT_MAX / -INFINITY / NaN floats, the longest name.
+    const float inf = INFINITY, nanv = NAN;
     tele::Window w;
-    for (int i = 0; i < 10; i++)
-      w.add({999999u, 999999u, 999999u, 999.9f, 99999.9f, 99999u, 999u, 99999u, 9999.9f,
-             99999.f});
-    const tele::Now now{-100, 19.5f, 1, 1, 100, 255, 1, 1, 999.9f, "abcdefghijklmnopqrstuvwxyz", 999999u,
-                        999999u};
+    w.add({UINT32_MAX, UINT32_MAX, UINT32_MAX, FLT_MAX, FLT_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, FLT_MAX, FLT_MAX});
+    w.add({UINT32_MAX, UINT32_MAX, UINT32_MAX, -inf, nanv, 0, 0, 0, -inf, nanv});
+    w.fps_min = -inf, w.fps_mean = FLT_MAX;
+    const tele::Now now{INT32_MIN, -FLT_MAX, INT32_MAX, INT32_MAX, INT32_MAX, INT32_MAX, INT32_MAX, INT32_MAX, FLT_MAX,
+                        "abcdefghijklmnopqrstuvwxyz", UINT32_MAX, UINT32_MAX};
     char line[tele::kMaxLine];
-    const int n = tele::format_status(line, sizeof line, {0xffffffffu, 999999u, 99999999999ull, 9999999u},  // 3 years of ms, a million boots
-                                      now, w, tele::MicNow{1, -120.f, 99.9f, 999999u, 9999.99f, 9999.99f, 99999.f});
+    const int n = tele::format_status(line, sizeof line, {UINT32_MAX, UINT32_MAX, UINT64_MAX, UINT32_MAX}, now, w,
+                                      tele::MicNow{INT32_MIN, -inf, nanv, UINT32_MAX, FLT_MAX, -inf, FLT_MAX});
     CHECK(n > 0, "widest status line does not fit: %d", n);
     print_line("line", line);
     printf("len=%d\n", n);

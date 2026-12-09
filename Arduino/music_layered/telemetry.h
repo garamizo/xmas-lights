@@ -182,8 +182,9 @@ struct Now {
   uint32_t dropped, send_failed;
 };
 
-// The microphone's state at the status line (mic: 1 capturing, 0 not; age_ms: the newest second's age p95, used
-// when the window has none).
+// The microphone's numbers at the status line. mic: 1 capturing, 0 not. disc: the window's delta of discontinuities
+// (not the since-boot count). front_ms/back_ms: 10 s means of the two tracker halves. age_ms: UNUSED by
+// format_status (the status line's `age` is the window's worst one-second p95, Window::age_p95_max_ms).
 struct MicNow {
   int mic;
   float lvl, gain;
@@ -229,21 +230,37 @@ inline void ms_or_dash(Out& o, const char* key, int32_t v) {
 
 }  // namespace detail
 
-// Return the length, or -1 if the line would not fit in `cap` (or kMaxLine).
+namespace detail {
+
+// Status-only numbers are bounded so the line provably fits kMaxLine whatever the board has accumulated (drop and
+// sendfail grow without bound while the relay is unreachable): counters saturate at 99999, floats clamp to +-lim
+// (NaN prints as 0), ints clamp to +-lim.
+inline unsigned sat(uint32_t v) { return v > 99999u ? 99999u : (unsigned)v; }
+inline double clampf(float v, float lim) { return v != v ? 0.0 : (v > lim ? lim : (v < -lim ? -lim : (double)v)); }
+inline int clampi(int v, int lim) { return v > lim ? lim : (v < -lim ? -lim : v); }
+
+}  // namespace detail
+
+// Return the length, or -1 if the line would not fit in `cap` (or kMaxLine). With the clamps above, the widest
+// possible line (UINT64_MAX uptime, UINT32_MAX boot and line numbers, every other value at its extreme) is
+// under kMaxLine: tests/test_telemetry.py checks it.
 inline int format_status(char* out, size_t cap, const Header& h, const Now& s, const Window& w,
                          const MicNow& m) {
-  detail::Out o{out, cap};
+  using namespace detail;
+  Out o{out, cap};
   char pat[24];
-  detail::header(o, 's', h);
+  header(o, 's', h);
   o.add(" rssi=%d tx=%.1f heap=%u heapmin=%u big=%u sinric=%d power=%d level=%d cap=%d live=%d music=%d bpm=%.1f",
-        s.rssi, s.tx_dbm, (unsigned)w.heap_min_10s, (unsigned)w.heap_min_all, (unsigned)w.largest_min, s.sinric,
-        s.power, s.level, s.cap, s.live, s.music, s.bpm);
+        clampi(s.rssi, 999), clampf(s.tx_dbm, 99.9f), sat(w.heap_min_10s), sat(w.heap_min_all), sat(w.largest_min),
+        clampi(s.sinric, 9), clampi(s.power, 9), clampi(s.level, 999), clampi(s.cap, 999), clampi(s.live, 9),
+        clampi(s.music, 9), clampf(s.bpm, 999.9f));
   o.add(" pat=%s fps=%.1f fpsmin=%.1f fmax=%.1f over=%u qpeak=%u bursts=%u sendms=%.1f drop=%u sendfail=%u",
-        detail::clean(s.pattern, pat), w.fps_mean, w.fps_min, w.frame_max_ms, (unsigned)w.overruns,
-        (unsigned)w.queue_peak_max, (unsigned)w.bursts, w.send_max_ms, (unsigned)s.dropped,
-        (unsigned)s.send_failed);
-  o.add(" mic=%d lvl=%.1f gain=%.1f disc=%u front=%.2f back=%.2f age=%.0f", m.mic, m.lvl, m.gain, (unsigned)m.disc,
-        m.front_ms, m.back_ms, w.age_p95_max_ms > m.age_ms ? w.age_p95_max_ms : m.age_ms);
+        clean(s.pattern, pat), clampf(w.fps_mean, 999.9f), clampf(w.fps_min, 999.9f), clampf(w.frame_max_ms, 9999.9f),
+        sat(w.overruns), sat(w.queue_peak_max), sat(w.bursts), clampf(w.send_max_ms, 9999.9f), sat(s.dropped),
+        sat(s.send_failed));
+  o.add(" mic=%d lvl=%.1f gain=%.1f disc=%u front=%.2f back=%.2f age=%.0f", clampi(m.mic, 9), clampf(m.lvl, 999.9f),
+        clampf(m.gain, 999.9f), sat(m.disc), clampf(m.front_ms, 9999.99f), clampf(m.back_ms, 9999.99f),
+        clampf(w.age_p95_max_ms, 99999.f));
   return o.done();
 }
 
