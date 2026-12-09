@@ -59,7 +59,8 @@ def test_status_line_keys_and_length(t):
     keys = [kv.split("=")[0] for kv in line.split()[1:]]
     assert keys[:4] == ["id", "b", "up", "n"]
     for k in ("rssi", "heap", "heapmin", "big", "sinric", "power", "level", "cap", "live", "music", "pat", "fps",
-              "fpsmin", "fmax", "over", "qpeak", "bursts", "sendms", "drop", "sendfail"):
+              "fpsmin", "fmax", "over", "qpeak", "bursts", "sendms", "drop", "sendfail", "mic", "lvl", "gain",
+              "disc", "front", "back", "age"):
         assert k in keys, k
     assert int(o["len"]) == len(line) < 400
 
@@ -120,3 +121,25 @@ def test_a_second_sends_at_most_three_lines(t):
     # lwIP holds 3 packets while it looks up the PC's address (boot, reconnect, an expired entry) and refuses the
     # rest: every tick sends at most 3 lines, the status line among them when due; nothing unlinked.
     assert t("pacer")["plan"] == "0.0,0.0,3.0,2.1"
+
+
+def test_status_line_has_mic_fields_and_fits(t):
+    o = t("status_line")
+    line = _line(o)
+    assert line.split()[-7:] == ["mic=1", "lvl=-45.3", "gain=20.0", "disc=12", "front=2.50", "back=4.25", "age=38"]
+    assert line.index("sendfail=") < line.index("mic=")
+    w = t("status_widest")  # every number at its widest
+    assert int(w["len"]) == len(_line(w)) < 400
+
+
+def test_mic_event_lines(t):
+    o = t("mic_events")
+    assert [_line(o, f"l{i}").split()[5:] for i in range(3)] == [
+        ["ev=mic", "ok=1"], ["ev=mic", "ok=0", "step=callbacks", "err=259"], ["ev=mic", "restart=1"]]
+    for i, step in enumerate(["new_channel", "init_std", "pulldown", "callbacks", "enable", "fake"]):
+        assert _line(o, f"s{i}").split()[5:] == ["ev=mic", "ok=0", f"step={step}", "err=-2147483648"]
+
+
+def test_mic_failure_dedupe_resets_on_success(t):
+    o = t("mic_dedupe")  # fail A, fail A -> 1; fail B (two kinds) -> 3; success; fail again -> 4
+    assert (o["a1"], o["a2"], o["b"], o["c"]) == ("1", "1", "3", "4")

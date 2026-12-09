@@ -1,4 +1,5 @@
 """Host tests of music_layered's mic glue (`Arduino/music_layered/mic_hops.h`) through tests/mic_layered_host.cpp."""
+import json
 import shutil
 import subprocess
 from pathlib import Path
@@ -84,3 +85,70 @@ def test_fixed_gain_config(exes):
     cfg, fr = d["host_gain"]
     assert cfg["agc"] == "0" and float(cfg["fixed_gain_db"]) == 20.0
     assert float(fr["gain_db"]) == 20.0
+
+
+def run_json(exe, which):
+    r = subprocess.run([str(exe), "json", which], capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    head, body = r.stdout.split("\n", 1)
+    return kv("x " + head), body.rstrip("\n")
+
+
+BOARD_KEYS = {"hop_mean_ms", "hop_max_ms", "heap_free", "heap_min", "heap_largest", "stack_free", "fps",
+              "draw_p99_ms", "draw_max_ms", "age_p95_ms", "overruns", "queue_peak", "stale_hops", "sends_skipped",
+              "ring_overflow", "rssi", "lateness_max_ms", "uptime_s"}
+
+
+def test_monitor_json_is_valid_and_complete(exes):
+    h, body = run_json(exes[0], "basic")
+    d = json.loads(body)  # the pattern's quote and backslash must not break it
+    assert int(h["len"]) == len(body)
+    assert set(d["board"]) == BOARD_KEYS
+    assert {"gen", "processed", "acts", "events", "th", "level", "gain"} <= set(d)
+    lay = d["layered"]
+    assert set(lay) == {"pattern", "music", "live", "bpm", "bursts", "power", "level", "bright", "led", "sinric",
+                        "mic"}
+    assert lay["pattern"] == "rin_gs_" and lay["led"] == "restored" and lay["music"] is True
+    assert lay["bpm"] == 121.3 and lay["bursts"] == 17 and lay["bright"] == 64
+    assert lay["mic"] == {"capturing": True, "overruns": 2, "missed": 3, "init_failures": 4, "restarts": 5,
+                          "front_ms": 2.5, "back_ms": 4.25, "err": "ESP_ERR_INVALID_STATE"}
+    assert len(d["acts"]) == 16
+
+
+def test_monitor_json_widest_values_fit_3072(exes):
+    h, body = run_json(exes[0], "widest")  # 16 widest records, unterminated full-width strings
+    d = json.loads(body)
+    assert 0 < int(h["len"]) == len(body) < 3072
+    assert d["layered"]["pattern"] == "p" * 24 and d["layered"]["led"] == "l" * 12
+    assert d["layered"]["mic"]["err"] == "e" * 48 and len(d["acts"]) == 16
+
+
+def test_monitor_json_state_only_fits(exes):
+    h, body = run_json(exes[0], "state")
+    d = json.loads(body)
+    assert d["acts"] == [] and d["events"] == [] and int(h["len"]) == len(body) < 1500
+
+
+def test_monitor_json_refuses_small_buffer(exes):
+    h, body = run_json(exes[0], "small")
+    assert h["len"] == "0" and h["strlen"] == "0" and body == ""
+
+
+def test_viewers_lifecycle(exes):
+    r = subprocess.run([str(exes[0]), "viewers"], capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    lines = [(l.split()[1], kv("x " + " ".join(l.split()[2:]))) for l in r.stdout.splitlines()]
+    got = [(n, d["ret"], d["fds"]) for n, d in lines]
+    assert got == [
+        ("add5", "1", "5"), ("add7", "1", "5,7"), ("add9", "0", "5,7"),  # full: refused
+        ("remove5", "-1", "7"), ("add9", "1", "7,9"),                    # 7 kept
+        ("remove99", "-1", "7,9"),                                       # unknown: no-op
+        ("remove7", "-1", "9"), ("add7", "1", "9,7"), ("add7again", "1", "9,7"),  # fd reuse: one entry
+        ("remove9", "-1", "7"),                                          # a failed send's remove
+    ]
+
+
+def test_streaming_due_needs_all_three(exes):
+    r = subprocess.run([str(exes[0]), "stage"], capture_output=True, text=True)
+    out = {l.split()[1]: l.split()[2] for l in r.stdout.splitlines()}
+    assert len(out) == 8 and [k for k, v in out.items() if v == "1"] == ["111"]

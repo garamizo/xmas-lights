@@ -16,7 +16,7 @@ namespace tele {
 
 constexpr int kMaxLine = 400;
 
-enum class Ev : uint8_t { kBoot, kLed, kAlexa, kSinric, kWifi, kServer, kAudio, kMusic, kPattern };
+enum class Ev : uint8_t { kBoot, kLed, kAlexa, kSinric, kWifi, kServer, kAudio, kMusic, kPattern, kMic };
 
 // What one second's send may contain: at most kLinesPerTick lines, the status line (when due) among them. While
 // lwIP looks up the PC's hardware address (after boot, after each reconnect, or when its entry expires) it holds
@@ -47,6 +47,10 @@ inline SendPlan send_plan(bool linked, bool status_due) {
 //   audio    a live, b session generation (live= gen=)
 //   music    a on (on=)
 //   pattern  text name (name=)
+//   mic      a 1 ok / 0 failed / 2 restart (ok=1 | ok=0 step= err= | restart=1); failed: text a short step id
+//            (<= 12 chars: new_channel, init_std, pulldown, callbacks, enable, fake), b the esp_err_t as a number.
+//            Event::text (24) and text2 (16) are too short for IDF names such as i2s_channel_register_event_callback
+//            or ESP_ERR_INVALID_STATE; the serial line keeps the full names.
 struct Event {
   uint64_t up_ms;
   Ev ev;
@@ -99,6 +103,25 @@ struct EventRing {
   uint32_t dropped_ = 0;
 };
 
+// One failure event per distinct (step, err) until the next success: a retry loop failing the same way every 5 s
+// would otherwise flood the 32-deep event ring.
+class MicEventFilter {
+ public:
+  bool on_failure(const char* step, int err) {
+    if (have_ && err == err_ && !strncmp(step, step_, sizeof step_ - 1)) return false;
+    snprintf(step_, sizeof step_, "%s", step);
+    err_ = err;
+    have_ = true;
+    return true;
+  }
+  void on_success() { have_ = false; }
+
+ private:
+  char step_[16] = "";
+  int err_ = 0;
+  bool have_ = false;
+};
+
 // The increase of a since-boot counter since the last reading (unsigned: wraps correctly); updates `last`.
 inline uint32_t counter_delta(uint32_t& last, uint32_t now) {
   const uint32_t d = now - last;
@@ -112,13 +135,14 @@ struct Second {
   float fps, frame_max_ms;
   uint32_t overruns, queue_peak, bursts;
   float send_ms;
+  float age_p95_ms = 0;  // this second's 95th percentile of the mic hop-to-draw age
 };
 
 // The status line's window: every second of it, not a sample of the last one.
 struct Window {
   int n = 0;
   uint32_t heap_min_10s = 0, largest_min = 0, heap_min_all = 0;
-  float fps_min = 0, fps_mean = 0, frame_max_ms = 0, send_max_ms = 0;
+  float fps_min = 0, fps_mean = 0, frame_max_ms = 0, send_max_ms = 0, age_p95_max_ms = 0;
   uint32_t overruns = 0, queue_peak_max = 0, bursts = 0;
 
   void add(const Second& s) {
@@ -133,6 +157,7 @@ struct Window {
     fps_mean = (fps_mean * n + s.fps) / (n + 1);
     if (s.frame_max_ms > frame_max_ms) frame_max_ms = s.frame_max_ms;
     if (s.send_ms > send_max_ms) send_max_ms = s.send_ms;
+    if (s.age_p95_ms > age_p95_max_ms) age_p95_max_ms = s.age_p95_ms;
     if (s.queue_peak > queue_peak_max) queue_peak_max = s.queue_peak;
     overruns += s.overruns;
     bursts += s.bursts;
@@ -155,6 +180,15 @@ struct Now {
   float bpm;
   const char* pattern;
   uint32_t dropped, send_failed;
+};
+
+// The microphone's state at the status line (mic: 1 capturing, 0 not; age_ms: the newest second's age p95, used
+// when the window has none).
+struct MicNow {
+  int mic;
+  float lvl, gain;
+  uint32_t disc;
+  float front_ms, back_ms, age_ms;
 };
 
 namespace detail {
@@ -196,7 +230,8 @@ inline void ms_or_dash(Out& o, const char* key, int32_t v) {
 }  // namespace detail
 
 // Return the length, or -1 if the line would not fit in `cap` (or kMaxLine).
-inline int format_status(char* out, size_t cap, const Header& h, const Now& s, const Window& w) {
+inline int format_status(char* out, size_t cap, const Header& h, const Now& s, const Window& w,
+                         const MicNow& m) {
   detail::Out o{out, cap};
   char pat[24];
   detail::header(o, 's', h);
@@ -207,6 +242,8 @@ inline int format_status(char* out, size_t cap, const Header& h, const Now& s, c
         detail::clean(s.pattern, pat), w.fps_mean, w.fps_min, w.frame_max_ms, (unsigned)w.overruns,
         (unsigned)w.queue_peak_max, (unsigned)w.bursts, w.send_max_ms, (unsigned)s.dropped,
         (unsigned)s.send_failed);
+  o.add(" mic=%d lvl=%.1f gain=%.1f disc=%u front=%.2f back=%.2f age=%.0f", m.mic, m.lvl, m.gain, (unsigned)m.disc,
+        m.front_ms, m.back_ms, w.age_p95_max_ms > m.age_ms ? w.age_p95_max_ms : m.age_ms);
   return o.done();
 }
 
@@ -235,6 +272,11 @@ inline int format_event(char* out, size_t cap, const Header& h, const Event& e) 
     case Ev::kAudio: o.add(" ev=audio live=%d gen=%d", (int)e.a, (int)e.b); break;
     case Ev::kMusic: o.add(" ev=music on=%d", (int)e.a); break;
     case Ev::kPattern: o.add(" ev=pattern name=%s", detail::clean(e.text, t1)); break;
+    case Ev::kMic:
+      if (e.a == 1) o.add(" ev=mic ok=1");
+      else if (e.a == 2) o.add(" ev=mic restart=1");
+      else o.add(" ev=mic ok=0 step=%s err=%d", detail::clean(e.text, t1), (int)e.b);
+      break;
   }
   return o.done();
 }

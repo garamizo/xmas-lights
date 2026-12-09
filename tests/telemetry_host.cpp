@@ -85,10 +85,55 @@ int main(int argc, char** argv) {
     for (int i = 0; i < 10; i++) w.add({70000, 52000, 30000, 75.f, 14.f, 0, 2, 3, 0.4f});
     const tele::Now now{-61, 19.5f, 1, 1, 100, 64, 1, 1, 121.3f, "rings", 0, 0};
     char line[tele::kMaxLine];
-    const int n = tele::format_status(line, sizeof line, {0xdeadbeef, 688, 123456, 7}, now, w);
+    const int n = tele::format_status(line, sizeof line, {0xdeadbeef, 688, 123456, 7}, now, w,
+                                    tele::MicNow{1, -45.3f, 20.0f, 12, 2.5f, 4.25f, 38.f});
     CHECK(n > 0, "format_status %d", n);
     print_line("line", line);
     printf("len=%d\n", n);
+  } else if (!strcmp(s, "status_widest")) {
+    tele::Window w;
+    for (int i = 0; i < 10; i++)
+      w.add({999999u, 999999u, 999999u, 999.9f, 99999.9f, 99999u, 999u, 99999u, 9999.9f,
+             99999.f});
+    const tele::Now now{-100, 19.5f, 1, 1, 100, 255, 1, 1, 999.9f, "abcdefghijklmnopqrstuvwxyz", 999999u,
+                        999999u};
+    char line[tele::kMaxLine];
+    const int n = tele::format_status(line, sizeof line, {0xffffffffu, 999999u, 99999999999ull, 9999999u},  // 3 years of ms, a million boots
+                                      now, w, tele::MicNow{1, -120.f, 99.9f, 999999u, 9999.99f, 9999.99f, 99999.f});
+    CHECK(n > 0, "widest status line does not fit: %d", n);
+    print_line("line", line);
+    printf("len=%d\n", n);
+  } else if (!strcmp(s, "mic_events")) {
+    const char* steps[] = {"new_channel", "init_std", "pulldown", "callbacks", "enable", "fake"};
+    const tele::Event evs[] = {ev(tele::Ev::kMic, 1), ev(tele::Ev::kMic, 0, 259, 0, 0, "callbacks"),
+                               ev(tele::Ev::kMic, 2)};
+    for (int i = 0; i < 3; i++) {
+      char line[tele::kMaxLine], key[8];
+      CHECK(tele::format_event(line, sizeof line, {1, 2, 5000, (uint32_t)i}, evs[i]) > 0, "format %d", i);
+      snprintf(key, sizeof key, "l%d", i);
+      print_line(key, line);
+    }
+    for (int i = 0; i < 6; i++) {  // every step id, with the widest error number, must come out unclipped
+      char line[tele::kMaxLine], key[8];
+      CHECK(strlen(steps[i]) <= 12, "step id too long");
+      CHECK(tele::format_event(line, sizeof line, {1, 2, 5000, 9}, ev(tele::Ev::kMic, 0, -2147483647 - 1, 0, 0, steps[i])) > 0,
+            "format step %d", i);
+      snprintf(key, sizeof key, "s%d", i);
+      print_line(key, line);
+    }
+  } else if (!strcmp(s, "mic_dedupe")) {
+    tele::MicEventFilter f;
+    int sent = 0;
+    sent += f.on_failure("callbacks", 259);
+    printf("a1=%d\n", sent);
+    sent += f.on_failure("callbacks", 259);
+    printf("a2=%d\n", sent);
+    sent += f.on_failure("callbacks", 258);  // same step, new error
+    sent += f.on_failure("enable", 258);     // new step, same error
+    printf("b=%d\n", sent);
+    f.on_success();
+    sent += f.on_failure("enable", 258);
+    printf("c=%d\n", sent);
   } else if (!strcmp(s, "window_dip")) {
     tele::Window w;
     for (int i = 0; i < 10; i++)

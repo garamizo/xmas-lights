@@ -297,7 +297,7 @@ static void tele_tick(int64_t now, const portal::BoardStats& b, float fps, float
                       audio_live ? 1 : 0, detector.music() ? 1 : 0, bpm(detector.song_tempo_s()),
                       show.current() ? show.current()->name : "-", tele_dropped, tele_send_failed};
     if (tele_send(line, tele::format_status(line, sizeof line, {tele_id, tele_boot, (uint64_t)(now / 1000), tele_n++},
-                                            s, tele_window))) {
+                                            s, tele_window, tele::MicNow{}))) {
       tele_dropped = 0;
       tele_send_failed = 0;
     }
