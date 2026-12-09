@@ -140,6 +140,13 @@ lights-music *args:
     port="$1"; shift
     exec {{just_executable()}} pio "$port" music_3d "$@"
 
+# Microphone bench test (onboard LED follows the mic level; no WiFi, no strip): `just mic-test <port> [-D flags]`
+mic-test *args:
+    #!/usr/bin/env bash
+    if [[ $# -eq 0 ]]; then exec {{just_executable()}} pio; fi
+    port="$1"; shift
+    exec {{just_executable()}} pio "$port" mic_test "$@"
+
 # Flash the ESP32 portal (a phone's browser streams its mic over WiFi to the board; no I2S microphone, no Alexa): `just lights-portal <port> [-D flags]`
 lights-portal *args:
     #!/usr/bin/env bash

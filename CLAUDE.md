@@ -120,6 +120,10 @@ of every bulb, so the firmware can draw space-dependent patterns.
   - `patterns_1d/` — PlatformIO calibration-free patterns (index-only: twinkle, rainbow,
     red/green, candy cane; 30 s each). Alexa via `common/alexa.h` (needs
     `common/credentials.h` to build; same Sinric Pro device). `just lights-1d <port> [-DLED_PIN=N] [-DLED_COUNT=N] [-DLED_BRIGHTNESS=1..255]`.
+  - `mic_test/` — PlatformIO INMP441 bench test: the onboard LED (`MIC_TEST_LED`, `LED_BUILTIN`) glows with the
+    mic level (20 ms RMS dBFS, `-DMIC_TEST_FLOOR_DB` -75 off to `-DMIC_TEST_FULL_DB` -30 full, ~300 ms decay); I2S set
+    up as `music_3d` (pins from `common/mic_pins.h`, `-DMIC_SLOT_RIGHT`); 2 Hz blink = init failed (retry 5 s) or no
+    block for 1 s; serial level/peak once per second. No WiFi, no credentials. `just mic-test <port>`.
   - `pulsing/`, `test_blink/` — small hardware test sketches.
 - `src/xmas_lights/` — Python calibration library (installed editable); also `board_relay.py`
   (`xmas-board-relay`: music_layered's UDP telemetry, dated, into `~/.local/share/xmas-lights/board-log/`
