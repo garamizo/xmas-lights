@@ -61,27 +61,38 @@ blocks -> RMS dBFS -> LEDC PWM on `LED_BUILTIN`, a serial line once per second.
 - [ ] **Step 1: Write the header check (fails: no header yet)**
 
 ```bash
-printf '#include "Arduino/common/mic_pins.h"\nSCK=MIC_SCK WS=MIC_WS SD=MIC_SD\n' | g++ -E -P -x c++ - | tail -1
-# expected: SCK=14 WS=27 SD=4
-printf '#include "Arduino/common/mic_pins.h"\nSCK=MIC_SCK WS=MIC_WS SD=MIC_SD\n' | g++ -E -P -x c++ -DMIC_SD=32 - | tail -1
-# expected: SCK=14 WS=27 SD=32
+set -o pipefail
+pins() { printf '#include "Arduino/common/mic_pins.h"\nSCK=MIC_SCK WS=MIC_WS SD=MIC_SD\n' | g++ -E -P -x c++ "$@" - | tail -1; }
+pins                                              # expected: SCK=14 WS=27 SD=4
+pins -DMIC_SCK=26 -DMIC_WS=25 -DMIC_SD=33         # expected: SCK=26 WS=25 SD=33
 ```
 
-Run now: fails with "mic_pins.h: No such file".
+Run now: fails (non-zero exit, "mic_pins.h: No such file").
 
 - [ ] **Step 2: Create `mic_pins.h` (spec's block, header comment naming the wiring incl. L/R to GND); in
   `audio_task.h` replace the three blocks with `#include "../common/mic_pins.h"`**
 
-- [ ] **Step 3: Rerun Step 1's commands** — expected the two lines above; `grep -n "define MIC_S" Arduino/music_3d/*.h`
-  prints nothing.
+- [ ] **Step 3: Rerun Step 1's commands** — expected the two lines above. The production include path:
+  `grep -n '#include "../common/mic_pins.h"' Arduino/music_3d/audio_task.h` prints one line, and
+  `grep -rnE "define MIC_(SCK|WS|SD)\b" Arduino --include=*.h --include=*.cpp --include=*.ino` prints only
+  `Arduino/common/mic_pins.h`.
 
 - [ ] **Step 4: NOSSL and build**
 
 `platformio.ini`: `build_flags = -O2 -DSINRICPRO_NOSSL`, comment as in `music_layered/platformio.ini:24-26`.
 Copy `credentials.h` (Global Constraints), then:
 
-Run: `PLATFORMIO_BUILD_FLAGS="-DLED_BRIGHTNESS=64" pio run -d Arduino/music_3d -v 2>&1 | grep -c "SINRICPRO_NOSSL.*LED_BRIGHTNESS=64\|LED_BRIGHTNESS=64.*SINRICPRO_NOSSL"`
-Expected: a count > 0 and `SUCCESS` at the end of a normal `pio run -d Arduino/music_3d`.
+Run (one command; keeps pio's exit status and looks only at real compiler lines of the SinricPro library):
+
+```bash
+set -o pipefail
+PLATFORMIO_BUILD_FLAGS="-DLED_BRIGHTNESS=64" pio run -d Arduino/music_3d -v > /tmp/claude-1000/s/077253557231/scratchpad/m3d.log 2>&1 \
+  && grep -E "xtensa-esp32-elf-g\+\+ .*SinricPro" /tmp/claude-1000/s/077253557231/scratchpad/m3d.log \
+     | grep -- "-DSINRICPRO_NOSSL" | grep -c -- "-DLED_BRIGHTNESS=64"
+```
+
+Expected: exit 0 and a count > 0 (the flag change forces a recompile, so the compile lines are there).
+Then `pio run -d Arduino/music_3d`: `SUCCESS`.
 
 - [ ] **Step 5: Docs** — README table SCK 14 / WS 27 / SD 4 and the flags line "(default 14, 27, 4)"; justfile
   help "(default 14, 27, 4)"; CLAUDE.md `music_3d` pins, the NOSSL note (as `music_layered` has it), `common/`
@@ -119,20 +130,32 @@ Structure, one file, no tasks:
   `i2s_channel_read(chan, buf + fill, bytes_left, &got, 100)`; add `got / 4` to `fill`; on an error or timeout
   discard the partial block (`fill = 0`) and remember the error name. On a full block: remove the mean,
   RMS -> dBFS (`-INFINITY` for zero RMS), track the second's peak `|x|`.
-- LED: target duty from the dB map; duty = max(target, duty * exp(-20/300)) per block (instant attack, 300 ms
+- LED: target duty from the dB map; `float duty = max(target, duty * expf(-20.0f / 300.0f))` per block
+  (float state, float literals: integer `-20/300` is 0 and the LED would never fall; instant attack, 300 ms
   decay); `ledcWrite`. Error blink (no channel, or 1 s since the last full block): toggle every 250 ms.
   `ledcAttach` failure is printed once at boot.
 - Once per second: `mic: level %.1f peak %.1f dBFS (SCK %d WS %d SD %d, %s slot)` with the last block's level,
   or `mic: no data (%s)` with the remembered error name when blinking.
 
-- [ ] **Step 3: Build** — Run: `pio run -d Arduino/mic_test` with `Arduino/common/credentials.h` moved aside
-  (`mv` it to `/tmp/claude-1000/s/077253557231/scratchpad/` and back after). Expected: `SUCCESS`.
+- [ ] **Step 3: Build without credentials** — `grep -rn "credentials\|alexa" Arduino/mic_test` prints nothing; then
+  a clean build with the header moved aside and always restored:
+
+```bash
+( d=$(mktemp -d /tmp/claude-1000/s/077253557231/scratchpad/cred.XXXX); mv Arduino/common/credentials.h "$d/"
+  trap 'mv "$d/credentials.h" Arduino/common/' EXIT
+  pio run -d Arduino/mic_test -t clean >/dev/null && pio run -d Arduino/mic_test )
+test -f Arduino/common/credentials.h && echo restored
+```
+
+Expected: `SUCCESS`, then `restored`.
 
 - [ ] **Step 4: Variant builds** (Review Focus 2, 3) — each `SUCCESS`:
   `PLATFORMIO_BUILD_FLAGS="-DMIC_SLOT_RIGHT" pio run -d Arduino/mic_test`,
   `PLATFORMIO_BUILD_FLAGS="-DMIC_SCK=34" pio run -d Arduino/mic_test` (builds; on the board it must blink).
   Read the code once against Review Focus 1-3: a zero block gives `-inf`, LED off, no blink; an init
-  failure blinks and retries; a timeout discards only the partial block.
+  failure blinks and retries; a timeout discards only the partial block; the decay uses float math.
+  The behaviour itself is checked on the board (Final verification), not by a host test: the sketch is a
+  deliberately minimal bench tool.
 
 - [ ] **Step 5: `just mic-test`** — recipe as `lights-music` (`exec just pio "$port" mic_test "$@"`), comment
   `# Microphone bench test (onboard LED follows the mic level; no WiFi, no strip): just mic-test <port> [-D flags]`.
@@ -154,5 +177,8 @@ git commit -m "feat(mic_test): onboard LED follows the INMP441 level; just mic-t
 
 - `pio run -d Arduino/music_3d` and `pio run -d Arduino/mic_test`: `SUCCESS`.
 - `/home/garamizo/xmas-lights/.env/bin/pytest -q -m "not slow"` from the worktree (the main checkout's venv: no Python changes on this branch, so its editable install is equivalent; expected all pass).
-- Board checks are the owner's (spec "Testing"): bench with `just mic-test`, then
+- Board checks are the owner's (spec "Testing"): bench with `just mic-test` (sound brightens the LED and it
+  fades within a second; SD wire pulled: LED off, level `-inf`, no blink; `just mic-test <port> -DMIC_SCK=34`:
+  serial names the failing call, 2 Hz blink, a retry line every 5 s; optional: L/R to 3.3 V -> dark with sound,
+  `-DMIC_SLOT_RIGHT` -> works again), then
   `just lights-music <port> -DLED_BRIGHTNESS=64 -DMUSIC_DEBUG=1`.
