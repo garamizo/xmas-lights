@@ -91,7 +91,7 @@ pio *args:
       echo "  -DLED_BRIGHTNESS=N  1-255, calibrate_blinker, strip_test, music_3d and music_portal (default 255), patterns_1d (default 128), music_layered (default 64)"
       echo "  -DFRONT_DEG=N       patterns_layered, music_layered: front, degrees CCW seen from above from bulb 0's side (default 0)"
       echo "  -DLED_GREEN=N, -DLED_RED=N  1-255, calibrate_blinker code colours (default 255)"
-      echo "  -DMIC_SCK=N, -DMIC_WS=N, -DMIC_SD=N  music_3d: INMP441 microphone GPIOs (default 26, 25, 33)"
+      echo "  -DMIC_SCK=N, -DMIC_WS=N, -DMIC_SD=N  music_3d: INMP441 microphone GPIOs (default 14, 27, 4)"
       echo "  -DMIC_SLOT_RIGHT    music_3d: capture the right I2S slot (level stuck near -120 dBFS with the mic wired)"
       echo "  -DMIC_GAIN_DB=N     music_3d: fixed microphone gain in dB (default: automatic gain)"
       echo "  -DSILENCE_DBFS=N    music_3d, music_portal, music_layered: no beats below this input level (default -60)"

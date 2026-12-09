@@ -31,7 +31,7 @@ of every bulb, so the firmware can draw space-dependent patterns.
     [pattern|playlist] [seconds] [--front-deg OFFSET]` renders the firmware on the PC to `build/preview_<name>.mp4`
     (matplotlib + ffmpeg; default: playlist, 40 s, the `.ino`'s FRONT_DEG).
     Host tests (`tests/test_patterns_layered.py`) need the FastLED source: `pio pkg install -d Arduino/patterns_layered` once.
-  - `music_3d/` — PlatformIO music-reactive show: INMP441 I2S mic (SCK 26, WS 25, SD 33, L/R to GND) ->
+  - `music_3d/` — PlatformIO music-reactive show: INMP441 I2S mic (SCK 14, WS 27, SD 4, L/R to GND; `common/mic_pins.h`) ->
     "madmom lite" beat tracker on core 0 at 22 kHz (madmom's online network 7 of 8, `music.MODEL_NET`, since 2026-12-06: it
     held the beat where network 0 slid onto a 3:2 grid; calm below beat contrast 0.45) (`audio_rate.h`: `kRate` 22000, `kHop` 220, 1024-sample frames; madmom's 22 kHz
     filterbank, 74 bands into the network's 81 inputs; `audio_task.cpp`: IDF std I2S driver, 8 x 220-frame DMA, hops dated
@@ -44,7 +44,8 @@ of every bulb, so the firmware can draw space-dependent patterns.
     the core and compare with the golden fixture `tests/data/music_golden.npz`. `min_spiffs.csv` partitions
     (app ~70 % of 1.875 MB; flash 80 MHz DIO; the DBN is stored as compact tempo blocks); the ~80 kB `BeatTracker` is heap-allocated at boot (`audio_reserve()`, before WiFi):
     as a static it overflows the ESP32's .bss segment. Flags `-DMIC_SCK/WS/SD`, `-DMIC_SLOT_RIGHT`, `-DMIC_GAIN_DB` (unset = AGC),
-    `-DSILENCE_DBFS` (-60), `-DMUSIC_DEBUG=1`, `-DMUSIC_FAKE_I2S_FAIL=N`. `just lights-music <port>`.
+    `-DSILENCE_DBFS` (-60), `-DMUSIC_DEBUG=1`, `-DMUSIC_FAKE_I2S_FAIL=N`. Sinric Pro without TLS (`-DSINRICPRO_NOSSL`
+    in its `platformio.ini`, as `music_layered`: a TLS handshake needs heap the tracker leaves no room for). `just lights-music <port>`.
     Model CC BY-NC-SA 4.0 (non-commercial).
   - `music_portal/` — PlatformIO: a phone's Chrome streams its mic to the board over plain http (`/` page,
     `/data` bulb positions, `/log` boot log, `/ws` WebSocket: binary frames in = LE u32 first-sample index + int16 mono 22 kHz (1..1024 samples; the page connects to
@@ -111,7 +112,7 @@ of every bulb, so the firmware can draw space-dependent patterns.
     firmware closes it, in which brightness requests set the level only, and an observer called from each
     callback with the resulting state) and
     `credentials.h` (`WIFI_SSID`, `WIFI_PASS`, `APP_KEY`, `APP_SECRET`, `LIGHT_ID`; gitignored,
-    template `credentials.example.h`).
+    template `credentials.example.h`); `mic_pins.h` (INMP441 GPIO defaults, shared by `music_3d` and `mic_test`).
   - `strip_test/` — PlatformIO strip test: one 50-bulb block lit per second, color changes
     each pass; checks data pin, bulb count and fading. `just pio <port> strip_test [-DLED_PIN=N]
     [-DLED_COUNT=N]`. Override macros are `LED_PIN`/`LED_COUNT`, never `DATA_PIN`/`NUM_LEDS`:

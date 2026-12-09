@@ -11,15 +11,7 @@
 #include "beat_tracker.h"
 #include "wave.h"
 
-#ifndef MIC_SCK
-#define MIC_SCK 26  // INMP441 SCK (bit clock)
-#endif
-#ifndef MIC_WS
-#define MIC_WS 25  // INMP441 WS (word select)
-#endif
-#ifndef MIC_SD
-#define MIC_SD 33  // INMP441 SD (data out)
-#endif
+#include "../common/mic_pins.h"  // MIC_SCK, MIC_WS, MIC_SD
 #ifndef SILENCE_DBFS
 #define SILENCE_DBFS -60  // silence gate: no beats below this level (dBFS, pre-gain)
 #endif

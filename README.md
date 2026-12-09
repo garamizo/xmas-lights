@@ -114,15 +114,15 @@ Microphone: an INMP441 I2S MEMS breakout. Mount it facing the room, away from th
 | VDD | 3.3 V |
 | GND | GND |
 | L/R | GND (left channel) |
-| SCK | GPIO 26 |
-| WS | GPIO 25 |
-| SD | GPIO 33 |
+| SCK | GPIO 14 |
+| WS | GPIO 27 |
+| SD | GPIO 4 |
 
 The firmware enables the ESP32's pull-down on SD, so a loose data wire reads silence (warm white).
 
 Flags (after the port, as for `just pio`):
 
-- `-DMIC_SCK=N`, `-DMIC_WS=N`, `-DMIC_SD=N`: other microphone pins (default 26, 25, 33);
+- `-DMIC_SCK=N`, `-DMIC_WS=N`, `-DMIC_SD=N`: other microphone pins (default 14, 27, 4; set in `Arduino/common/mic_pins.h`);
   `-DLED_PIN=N` (default 13), `-DLED_BRIGHTNESS=N` (Alexa's 100 %, default 255).
 - `-DMIC_SLOT_RIGHT`: capture the right I2S slot instead of the left. Use it if, with the microphone
   wired, the `-DMUSIC_DEBUG=1` level stays near -120 dBFS (the board's left-slot mapping is off), or if
