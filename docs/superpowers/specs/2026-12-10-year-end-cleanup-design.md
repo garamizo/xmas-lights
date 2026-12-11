@@ -192,6 +192,13 @@ Only code that exists for the phone WebSocket path goes; anything the mic path e
   a new-issue comment box on github.com, copy the URL, discard the issue); until then the line is
   `<!-- VIDEO: user-attachments URL goes here -->` and only the link shows. The old GIFs (`img/`, removed in
   50b6994) are not restored.
+- **Calibration clip** (owner request, 2026-12-10, after approval): an 8x sped-up, silent copy of the
+  calibration recording `/home/garamizo/Videos/tree_calib_450.mp4` (the one the recording guide names and the
+  current coordinates come from; 101 s portrait 1080p60) is committed as `media/calibration.mp4` (12.7 s,
+  406x720, 30 fps, H.264 CRF 26, no audio, ~0.8 MB; `ffmpeg -i tree_calib_450.mp4 -an -vf
+  "setpts=PTS/8,fps=30,scale=-2:720" -c:v libx264 -crf 26 -preset slow -pix_fmt yuv420p -movflags +faststart`).
+  The README's calibration section shows it the same way as the tree video: a user-attachments slot comment
+  plus a plain link to the file.
 - CLAUDE.md: the Layout section rewritten for the new tree (one `music_layered` entry carrying the merged facts
   from `music_3d`/`music_portal` that still apply: tracker, model, mic capture, boot log, stats JSON; no
   entries for deleted folders); the owner's uncommitted CLAUDE.md edit in the main checkout is carried into
