@@ -53,7 +53,8 @@ page, UDP telemetry). Wrap the code up for the year so that next season starts f
 - B. A shared library folder (`Arduino/common/` or `lib/`) for the tracker and patterns, thin firmware folders.
   Rejected: no second firmware shares that code any more, so it is indirection without a user.
 
-Owner decisions: approach A; the name `music_layered` stays; the PC live portal stays.
+Owner decisions: approach A; the name `music_layered` stays; the PC live portal stays. Spec approved
+2026-12-10.
 
 ## Design
 
@@ -181,8 +182,8 @@ Only code that exists for the phone WebSocket path goes; anything the mic path e
   8. bench tests: `strip_test`, `mic_test`.
   Removed: "Lights without calibration", "Music show" (music_3d), "Live portal on the ESP32", legacy
   calibration, the old blinking-pattern section if it describes the base-3 legacy code.
-- **Video.** The owner's clip: `/home/garamizo/Downloads/WhatsApp Video 2026-12-10 at 21.58.44.mp4`
-  (10.7 s, 478x850 portrait, H.264 + AAC audio, 2.7 MB). It is committed as `media/tree.mp4` (unchanged bytes;
+- **Video.** The owner's clip: `/home/garamizo/Downloads/WhatsApp Video 2026-12-10 at 22.01.38.mp4`
+  (12.7 s, 478x850 portrait, H.264 + AAC audio, 3.1 MB; chosen over an earlier 21.58.44 clip). It is committed as `media/tree.mp4` (unchanged bytes;
   small enough for git, and the repo keeps its own copy). GitHub plays a video with sound inline in a README
   only from a `https://github.com/user-attachments/assets/...` URL (made by dropping the file into any comment
   box or the web editor on github.com; no API can create one); a committed `.mp4` only renders as a link. So

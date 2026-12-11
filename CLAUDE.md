@@ -12,7 +12,7 @@ of every bulb, so the firmware can draw space-dependent patterns.
     PlatformIO project (`platformio.ini` with `src_dir = .`); `just pio <port> calibrate_blinker
     [-DLED_PIN=N] [-DLED_COUNT=N] [-DLED_BRIGHTNESS=1..255] [-DLED_GREEN=1..255] [-DLED_RED=1..255]`
     (default 255). The default `LED_COUNT` (450) must equal `NUM_LEDS` in `patterns_3d/coordinates.h`;
-    `xmas-calibrate` checks the default. `patterns_3d`, `strip_test` and `patterns_1d` are PlatformIO too; the legacy sketches stay on arduino-cli. `just flash <port> <sketch> [flags]` uploads either kind
+    `xmas-calibrate` checks the default. The legacy sketches (`calibrate_xmas_tree_colorCode`, `pulsing`, `test_blink`) build with arduino-cli; the rest are PlatformIO. `just flash <port> <sketch> [flags]` uploads either kind
     (PlatformIO via `just pio`); `just flash` alone lists ports and firmwares.
   - `calibrate_xmas_tree_colorCode/` — legacy static-camera blinker: each bulb shows its index as
     base-3 digits (hue red/green/blue), `ENCODER_DELAY_MS` (500 ms) per digit, preceded by
