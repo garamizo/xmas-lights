@@ -1,6 +1,6 @@
 # music_layered: board test checklist
 
-The owner's run on the tree (its own supply, brightness 64, the INMP441 mic wired as `music_3d`: SCK 14, WS 27,
+The owner's run on the tree (its own supply, brightness 64, the INMP441 mic wired as in `Arduino/common/mic_pins.h`: SCK 14, WS 27,
 SD 4, L/R to GND). Pass marks come from the spec (`docs/superpowers/specs/2026-12-08-mic-layered-design.md`,
 Tests > Board checks; the older song and flicker rules are from `2026-12-05-music-layered-design.md`). Write the
 numbers in the results table at the end. No phone is needed: the monitor page is only for watching.
@@ -55,9 +55,6 @@ again later). With both open and Sinric connected: free heap >= 53 KB and larges
    report prints `boot allocation mic first I2S init (DMA buffers), 7040 bytes: FAILED` (the record is the first
    init's result, and the injected failure is that init; the heap is fine), and the boot still goes on to WiFi.
 
-**M6. music_3d still works.** Reflash `just lights-music <port>` on the tree: it reacts to music as before (its
-capture now runs on the shared `mic_capture.*`).
-
 ## 1. Heap gate (first: nothing else counts if it fails)
 
 Default build: `just lights-music-layered <port>`.
@@ -111,7 +108,6 @@ Pass: `fps` >= 30 in every stats line of the 3 minutes (the crossfade seconds in
 From the 10-minute run of step 1 and check M2.
 
 Pass: `age p95` (stats line) under 100 ms, `overruns` and `missed` 0 and `disc` not growing in steady state.
-(`music_portal` is not compared any more: it measures the network path, this firmware the mic.)
 
 ## 5. Alexa
 
@@ -195,7 +191,6 @@ board is up; `events.txt` has its boots, Alexa commands, WiFi drops, microphone 
 | M1 boot lines, `streaming` in `/log` | |
 | M4 page loads (of 10), viewers, heap / big with two viewers | |
 | M5 SD unplugged level, FAKE_I2S_FAIL events | |
-| M6 music_3d reacts | |
 | Alexa commands, boot ramp | |
 | flicker: pass/fail, max str, `MIN_BURST_STRENGTH` | |
 | song changes: boundaries, switches, pass/fail | |
