@@ -1,4 +1,4 @@
-"""Render Arduino/patterns_layered on the host and write an mp4 of the tree.
+"""Render Arduino/music_layered's patterns on the host and write an mp4 of the tree.
 
 python -m xmas_lights.firmware_preview [PATTERN=playlist] [SECONDS=40] [--out PATH] [--fps 20] [--front-deg D] [--orbit]
 """
@@ -16,7 +16,7 @@ def front_deg_default(text: str | None = None) -> float:
 
     Degrees from bulb 0's side: the calibration puts bulb 0 on +x."""
     if text is None:
-        text = (SKETCH / "patterns_layered.ino").read_text()
+        text = (SKETCH / "music_layered.ino").read_text()
     m = re.search(r"^\s*#define\s+FRONT_DEG\s+(-?\d+(?:\.\d*)?)", text, re.M)
     return float(m.group(1)) if m else 0.0
 

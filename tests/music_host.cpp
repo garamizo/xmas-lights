@@ -1,4 +1,4 @@
-// music_host -- host test driver for Arduino/music_3d (compiled by tests/test_music_3d.py).
+// music_host -- host test driver for Arduino/music_layered (compiled by tests/test_music_3d.py).
 //   music_host <mode> <in.f32> <out.f32> [key=value ...]
 // Files are raw little-endian float32, no header; the caller knows the column count.
 // Modes:

@@ -1,4 +1,4 @@
-// portal_host -- host test driver for Arduino/music_portal/stream_hops.h (compiled by tests/test_music_portal.py).
+// portal_host -- host test driver for Arduino/music_layered/stream_hops.h (compiled by tests/test_music_portal.py).
 //   portal_host <mode> <in.f32> <out.f32> [key=value ...]
 // Files are raw little-endian float32, no header. Times are int64 microseconds split as t = hi * 2^24 + lo.
 // Modes:

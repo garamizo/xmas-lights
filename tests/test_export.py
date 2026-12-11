@@ -27,7 +27,7 @@ from xmas_lights.export import (
 from xmas_lights.sfm_triangulate import BulbFit
 
 ROOT = Path(__file__).resolve().parents[1]
-HEADER = ROOT / "Arduino" / "patterns_3d" / "coordinates.h"
+HEADER = ROOT / "Arduino" / "music_layered" / "coordinates.h"
 SKETCH = ROOT / "Arduino" / "calibrate_blinker" / "calibrate_blinker.ino"
 
 

@@ -1,4 +1,4 @@
-// Host driver for Arduino/music_3d/mic_capture_core.h: a scripted MicDriver over a fake clock. Usage:
+// Host driver for Arduino/music_layered/mic_capture_core.h: a scripted MicDriver over a fake clock. Usage:
 // mic_capture_host [fake_failures] < script. Script lines:
 //   dma <samples> <t_us>                  SampleClock::on_dma (the ISR's stamp)
 //   drop <samples>                        SampleClock::on_drop (the driver's queue overflowed)

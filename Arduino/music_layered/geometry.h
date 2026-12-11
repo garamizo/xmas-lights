@@ -2,7 +2,7 @@
 #pragma once
 #include <math.h>
 #include <FastLED.h>
-#include "../patterns_3d/coordinates.h"  // NUM_LEDS, cartesian
+#include "coordinates.h"  // NUM_LEDS, cartesian
 
 // Reads one coordinate straight from `cartesian` (saves 3 x NUM_LEDS floats of .bss).
 struct Axis {

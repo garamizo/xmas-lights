@@ -22,7 +22,7 @@ def exe():
     if not shutil.which("c++"):
         pytest.skip("needs a host C++ compiler")
     if not fastled_dir().exists():
-        pytest.skip("needs the FastLED source (pio pkg install -d Arduino/patterns_layered)")
+        pytest.skip("needs the FastLED source (pio pkg install -d Arduino/music_layered)")
     return build_layered_host()
 
 
@@ -768,7 +768,7 @@ def test_sketch_caps_sends_per_second():
 def test_layered_takes_audio_from_the_mic():
     d = Path(__file__).resolve().parents[1] / "Arduino/music_layered"
     assert not (d / "net_audio.cpp").exists() and not (d / "portal_server.cpp").exists()
-    assert (d / "mic_capture.cpp").read_text().strip() == '#include "../music_3d/mic_capture.cpp"  // music_3d\'s source, compiled unchanged into this firmware'
+    assert "i2s_channel_read" in (d / "mic_capture.cpp").read_text()  # the real I2S capture, in this folder
     ino = (d / "music_layered.ino").read_text()
     assert "mic_audio_begin(" in ino and "net_audio" not in ino and "portal_begin(" not in ino
 

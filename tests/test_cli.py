@@ -11,11 +11,11 @@ from xmas_lights.blinkcode import SLOT_MS, WORD_SLOTS
 from xmas_lights.export import normalize, update_header
 from xmas_lights.sfm_triangulate import Cameras
 
-HEADER = Path(__file__).parents[1] / "Arduino" / "patterns_3d" / "coordinates.h"
+HEADER = Path(__file__).parents[1] / "Arduino" / "music_layered" / "coordinates.h"
 
 
 def make_tree(tmp, n_leds, n_sketch=None):
-    h = tmp / "Arduino" / "patterns_3d" / "coordinates.h"
+    h = tmp / "Arduino" / "music_layered" / "coordinates.h"
     h.parent.mkdir(parents=True)
     h.write_text(HEADER.read_text().replace("#define NUM_LEDS    450", f"#define NUM_LEDS    {n_leds}"))
     sketch = tmp / "Arduino" / "calibrate_blinker" / "calibrate_blinker.ino"

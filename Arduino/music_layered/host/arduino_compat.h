@@ -1,4 +1,4 @@
-// Host only: Arduino helpers that ../patterns_3d/coordinates.h's legacy classes reference. Force-included (-include).
+// Host only: Arduino helpers that coordinates.h's legacy classes reference. Force-included (-include).
 #pragma once
 #include <cstdlib>
 static inline long random(long max) { return max > 0 ? std::rand() % max : 0; }

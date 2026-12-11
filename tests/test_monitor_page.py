@@ -1,5 +1,6 @@
 """music_layered monitor page: the `<script id="monitor-logic">` block of monitor.html (pure functions, no DOM)
 is extracted and run by node with a per-case snippet; assertions are in JS. Also checks the generator."""
+import gzip
 import re
 import shutil
 import subprocess
@@ -82,7 +83,6 @@ def test_page_has_no_browser_audio():
 
 def test_generated_header_names(tmp_path):
     out = LAYERED / "monitor_page.h"
-    portal = ROOT / "Arduino" / "music_portal" / "portal_page.h"
     r = subprocess.run([sys.executable, str(LAYERED / "gen_page.py")], capture_output=True, text=True, timeout=60)
     assert r.returncode == 0, r.stdout + r.stderr
     text = out.read_text()
@@ -121,3 +121,21 @@ assert.strictEqual(liveLabel(1000, 2999), 'live')
 assert.strictEqual(liveLabel(1000, 3000), 'stalled: no data for 2 s')
 assert.strictEqual(liveLabel(1000, 13500), 'stalled: no data for 12 s')
 """)
+
+
+def test_gen_page_is_self_contained():
+    # the generator once loaded music_portal/gen_page.py at build time; that folder is gone
+    src = (LAYERED / "gen_page.py").read_text()
+    assert "music_portal" not in src and "importlib" not in src
+
+
+def test_gen_page_roundtrip(tmp_path):
+    out = tmp_path / "monitor_page.h"
+    gen = [sys.executable, str(LAYERED / "gen_page.py"), str(PAGE)]
+    subprocess.run(gen + [str(out)], check=True)
+    data = bytes(int(b, 16) for b in re.findall(r"0x([0-9a-f]{2})", out.read_text()))
+    assert gzip.decompress(data) == PAGE.read_bytes()
+    assert f"kMonitorPageGzLen = {len(data)};" in out.read_text()
+    again = tmp_path / "again.h"  # deterministic: a second run is byte-identical
+    subprocess.run(gen + [str(again)], check=True)
+    assert again.read_bytes() == out.read_bytes()

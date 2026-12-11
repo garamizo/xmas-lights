@@ -1,4 +1,4 @@
-"""Build and run the host (PC) harness for Arduino/patterns_layered."""
+"""Build and run the host (PC) harnesses for Arduino/music_layered (patterns, the music draw loop)."""
 import os
 import re
 import subprocess
@@ -8,7 +8,7 @@ from pathlib import Path
 import numpy as np
 
 ROOT = Path(__file__).resolve().parents[2]
-SKETCH = ROOT / "Arduino/patterns_layered"
+SKETCH = ROOT / "Arduino/music_layered"
 _FASTLED_SRCS = ["noise", "hsv2rgb", "colorpalettes", "lib8tion", "crgb"]
 
 
@@ -20,13 +20,13 @@ def fastled_dir() -> Path:
 def build_host(build_dir: Path = ROOT / "build/patterns_host") -> Path:
     fl = fastled_dir()
     if not (fl / "src").is_dir():
-        raise FileNotFoundError(f"FastLED source not found at {fl}; run: pio pkg install -d Arduino/patterns_layered")
+        raise FileNotFoundError(f"FastLED source not found at {fl}; run: pio pkg install -d Arduino/music_layered")
     build_dir.mkdir(parents=True, exist_ok=True)
     exe = build_dir / "patterns_host"
     srcs = [SKETCH / "host/patterns_host.cpp"]
     srcs += [fl / "src" / f"{n}.cpp" for n in _FASTLED_SRCS]
     srcs += sorted((fl / "src/fl").glob("*.cpp"))
-    deps = [*srcs, *SKETCH.glob("*.h"), *(SKETCH / "host").glob("*.h"), *(SKETCH / "host").glob("*.cpp"), ROOT / "Arduino/patterns_3d/coordinates.h"]
+    deps = [*srcs, *SKETCH.glob("*.h"), *(SKETCH / "host").glob("*.h"), *(SKETCH / "host").glob("*.cpp")]
     if exe.exists() and exe.stat().st_mtime > max(p.stat().st_mtime for p in deps):
         return exe
     cmd = ["c++", "-std=gnu++17", "-O1", "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections",
@@ -40,7 +40,7 @@ def build_host(build_dir: Path = ROOT / "build/patterns_host") -> Path:
 
 def build_layered_host(build_dir: Path = ROOT / "build/layered_host") -> Path:
     """Compile `tests/layered_host.cpp` (the music_layered driver) with `build_host`'s FastLED stub flags plus
-    `-I Arduino/music_3d -I Arduino/music_layered`; rebuilt only when a source or header is newer."""
+    `-I Arduino/music_layered`; rebuilt only when a source or header is newer."""
     return _build_layered(ROOT / "tests/layered_host.cpp", Path(build_dir) / "layered_host")
 
 
@@ -53,19 +53,17 @@ def build_layered_live(build_dir: Path = ROOT / "build/layered_live") -> Path:
 def _build_layered(main: Path, exe: Path) -> Path:
     fl = fastled_dir()
     if not (fl / "src").is_dir():
-        raise FileNotFoundError(f"FastLED source not found at {fl}; run: pio pkg install -d Arduino/patterns_layered")
+        raise FileNotFoundError(f"FastLED source not found at {fl}; run: pio pkg install -d Arduino/music_layered")
     exe.parent.mkdir(parents=True, exist_ok=True)
-    m3, ml = ROOT / "Arduino/music_3d", ROOT / "Arduino/music_layered"
     srcs = [main]
     srcs += [fl / "src" / f"{n}.cpp" for n in _FASTLED_SRCS]
     srcs += sorted((fl / "src/fl").glob("*.cpp"))
-    deps = [*srcs, *SKETCH.glob("*.h"), *(SKETCH / "host").glob("*.h"), *m3.glob("*.h"), *ml.glob("*.h"),
-            ROOT / "Arduino/patterns_3d/coordinates.h"]
+    deps = [*srcs, *SKETCH.glob("*.h"), *(SKETCH / "host").glob("*.h")]
     if exe.exists() and exe.stat().st_mtime > max(p.stat().st_mtime for p in deps):
         return exe
     cmd = ["c++", "-std=gnu++17", "-O1", "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections",
-           "-DFASTLED_STUB_IMPL", "-DFASTLED_USE_STUB_ARDUINO", f"-I{fl / 'src'}", f"-I{SKETCH}", f"-I{m3}",
-           f"-I{ml}", "-include", str(SKETCH / "host/arduino_compat.h"), "-o", str(exe), *map(str, srcs),
+           "-DFASTLED_STUB_IMPL", "-DFASTLED_USE_STUB_ARDUINO", f"-I{fl / 'src'}", f"-I{SKETCH}",
+           "-include", str(SKETCH / "host/arduino_compat.h"), "-o", str(exe), *map(str, srcs),
            "-lpthread"]
     r = subprocess.run(cmd, capture_output=True, text=True)
     if r.returncode:
@@ -103,7 +101,7 @@ def render(exe: Path, layer: str, *, pattern: str | None = None, seconds: float,
 
 
 def _coordinates() -> np.ndarray:
-    text = (ROOT / "Arduino/patterns_3d/coordinates.h").read_text()
+    text = (SKETCH / "coordinates.h").read_text()
     body = text[text.index("cartesian[NUM_LEDS][3]"):]
     body = body[body.index("{"):body.index("};")]
     return np.array([[int(v) for v in m] for m in re.findall(r"\{\s*(-?\d+)\s*,\s*(-?\d+)\s*,\s*(-?\d+)\s*\}", body)], dtype=float)

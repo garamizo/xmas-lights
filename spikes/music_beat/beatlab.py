@@ -345,7 +345,7 @@ def madmom_lite(name, net=0, bits=8, meter="auto", origin="online"):
 
 
 def madmom_cpp(name):
-    """The firmware's C++ tracker (Arduino/music_3d/beat_tracker.cpp) through the host driver, with the board
+    """The firmware's C++ tracker (Arduino/music_layered/beat_tracker.cpp) through the host driver, with the board
     defaults (AGC, DC filter, silence gate -60 dBFS, stop gate), fed as the board is: audio at the firmware's
     rate (`music.SR`), whole `music.HOP`-sample hops, no leading zeros. The event of DBN frame f is timed at the
     end of that frame, (f + 1) / 100 s (the conformance runs prepend HOP - 1 zeros, which makes frame f end at f / 100 s: the same audio instant). Downbeat: the causal
@@ -480,8 +480,8 @@ def score(ref: Events, ev: Events, skip=5.0, dur=None):
 
 # ------------------------------------------------------------------------------------------------- light show
 def bulbs():
-    """Calibrated bulb positions (N, 3), z up, from patterns_3d/coordinates.h (only the listed rows)."""
-    s = open(os.path.join(REPO, "Arduino", "patterns_3d", "coordinates.h")).read()
+    """Calibrated bulb positions (N, 3), z up, from music_layered/coordinates.h (only the listed rows)."""
+    s = open(os.path.join(REPO, "Arduino", "music_layered", "coordinates.h")).read()
     s = s[s.index("cartesian"):s.index("};")]
     return np.array(re.findall(r"\{\s*(-?\d+),\s*(-?\d+),\s*(-?\d+)\s*\}", s), float)
 

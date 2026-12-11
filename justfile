@@ -4,7 +4,7 @@ set positional-arguments
 # ESP32 NodeMCU-32S; upload recipes take its serial port as the first argument (no default)
 fqbn := "esp32:esp32:nodemcu-32s"
 esp32_index := "https://espressif.github.io/arduino-esp32/package_esp32_index.json"
-header := "Arduino/patterns_3d/coordinates.h"
+header := "Arduino/music_layered/coordinates.h"
 
 default:
     @{{just_executable()}} --list

@@ -39,7 +39,7 @@ def bulb_count(header: Path | None) -> int:
     if not sketch.is_file():
         raise CalibrationError(
             f"calibration sketch not found at {sketch}; --header must point into the repo's "
-            "Arduino/patterns_3d/ so the sketch in Arduino/calibrate_blinker/ is found")
+            "Arduino/music_layered/ so the sketch in Arduino/calibrate_blinker/ is found")
     n_sketch = parse_num_leds(_read(sketch), "LED_COUNT")
     if n != n_sketch:
         raise CalibrationError(

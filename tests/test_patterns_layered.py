@@ -13,7 +13,7 @@ def exe():
     if not shutil.which("c++"):
         pytest.skip("needs a host C++ compiler")
     if not fastled_dir().exists():
-        pytest.skip("needs the FastLED source (pio pkg install -d Arduino/patterns_layered)")
+        pytest.skip("needs the FastLED source (pio pkg install -d Arduino/music_layered)")
     return build_host()
 
 

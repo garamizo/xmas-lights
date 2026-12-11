@@ -49,7 +49,7 @@ int main(int, char** argv) {
   printf("%f %f\\n", sum / T, mx); return 0; }
 ''')
     exe = os.path.join(exe_dir, "timing")
-    fw = os.path.join(B.REPO, "Arduino", "music_3d")
+    fw = os.path.join(B.REPO, "Arduino", "music_layered")
     subprocess.run(["c++", "-std=c++17", "-O2", "-I", fw, src, os.path.join(fw, "beat_tracker.cpp"), "-o", exe], check=True)
     raw = os.path.join(exe_dir, "x.f32")
     x[:len(x) // music.HOP * music.HOP].astype("<f4").tofile(raw)

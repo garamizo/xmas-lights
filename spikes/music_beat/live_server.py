@@ -32,7 +32,7 @@ from scipy.signal import lfilter
 from xmas_lights import firmware_host, music
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-HEADER = os.path.join(music.ROOT, "Arduino", "music_3d", "model_data.h")
+HEADER = os.path.join(music.ROOT, "Arduino", "music_layered", "model_data.h")
 SR, HOP, FRAME = music.SR, music.HOP, music.FRAME
 TABLES = music.parse_header(HEADER)
 
@@ -382,7 +382,7 @@ def _build_live_frames():
         print("layered show ready", flush=True)
     except Exception as e:  # e.g. no FastLED source yet: the wave show still works
         LIVE_FRAMES_STATE = (f"building music_layered's live_frames failed ({type(e).__name__}: {e}); "
-                             "`pio pkg install -d Arduino/patterns_layered` installs the FastLED source")
+                             "`pio pkg install -d Arduino/music_layered` installs the FastLED source")
         print(f"live portal: {LIVE_FRAMES_STATE}", flush=True)
 def _songs_dir():
     """The spike's sample songs (gitignored, so only in the main checkout): here, else the main checkout's copy."""

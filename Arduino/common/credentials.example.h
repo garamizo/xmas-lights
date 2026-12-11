@@ -1,4 +1,4 @@
-// Copy to credentials.h (gitignored) and fill in; read by patterns_3d and patterns_1d.
+// Copy to credentials.h (gitignored) and fill in; read by music_layered.
 #define WIFI_SSID  "your-wifi"
 #define WIFI_PASS  "your-wifi-password"
 #define APP_KEY    "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"  // Sinric Pro -> Credentials

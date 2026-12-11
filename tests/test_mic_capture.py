@@ -1,4 +1,4 @@
-"""Host tests of the I2S capture state machine (`Arduino/music_3d/mic_capture_core.h`) through
+"""Host tests of the I2S capture state machine (`Arduino/music_layered/mic_capture_core.h`) through
 tests/mic_capture_host.cpp: a scripted driver over a fake clock (script on stdin, one line per event out)."""
 import shutil
 import subprocess
@@ -22,7 +22,7 @@ def gap_lost_samples(prev_end, end, counted):  # sample_clock.h's, for the expec
 def cap(tmp_path_factory):
     exe = tmp_path_factory.mktemp("mic_capture") / "mic_capture_host"
     subprocess.run(
-        ["c++", "-std=c++17", "-Wall", "-Werror", "-I", str(ROOT / "Arduino/music_3d"),
+        ["c++", "-std=c++17", "-Wall", "-Werror", "-I", str(ROOT / "Arduino/music_layered"),
          str(ROOT / "tests/mic_capture_host.cpp"), "-o", str(exe)],
         check=True, cwd=ROOT)
 
@@ -201,8 +201,9 @@ def test_hop_wall_time_is_taken_after_the_caller_used_the_hop(cap):
 
 
 def test_capture_code_lives_in_mic_capture():
-    src = (ROOT / "Arduino/music_3d/audio_task.cpp").read_text()
-    cap = (ROOT / "Arduino/music_3d/mic_capture.cpp").read_text()
+    fw = ROOT / "Arduino/music_layered"
+    src = (fw / "mic_audio.cpp").read_text()
+    cap = (fw / "mic_capture.cpp").read_text()
     for s in ("i2s_new_channel", "i2s_channel_read", "IRAM_ATTR", "gpio_pulldown_en"):
         assert s not in src and s in cap, s
-    assert "MicCapture" in src and '#include "../common/mic_pins.h"' in (ROOT / "Arduino/music_3d/mic_capture.h").read_text()
+    assert "MicCapture" in src and '#include "../common/mic_pins.h"' in (fw / "mic_capture.h").read_text()
