@@ -1,7 +1,7 @@
 // mic_capture_core.h -- the I2S capture loop as a state machine over a driver interface (host-compilable: no
 // Arduino, FreeRTOS or ESP-IDF includes; tests/mic_capture_host.cpp replays scripts through it). The board's
-// driver (mic_capture.cpp) does the IDF calls and the ISR; music_3d's audio task and music_layered's front task
-// both run this machine, so their capture behaves the same and is pinned by host tests.
+// driver (mic_capture.cpp) does the IDF calls and the ISR; mic_audio's front task runs this machine, so the
+// board's capture behaves as the host tests pin it.
 //
 // One step() is one pass of the capture loop and blocks at most ~50 ms (a read, or the idle sleep):
 // - No channel: before the retry time it sleeps 50 ms (kIdle); at the retry time it starts the channel

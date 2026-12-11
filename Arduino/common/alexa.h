@@ -1,5 +1,5 @@
-// Alexa (Sinric Pro) on/off and brightness for the tree firmwares (patterns_3d, patterns_1d, patterns_layered,
-// music_3d; music_layered in the state-only mode below).
+// Alexa (Sinric Pro) on/off and brightness for the tree firmware (music_layered uses the state-only mode below;
+// alexa_begin's own-WiFi mode is kept for a simpler firmware).
 // Call alexa_begin(max) after FastLED.addLeds. Starts on at `max`; Alexa's 100 % is `max`. WiFi connects
 // in the background and Sinric Pro runs in its own task on core 0, so the patterns run without a network.
 // The callbacks only set FastLED's brightness (one byte); loop() keeps drawing and showing on core 1.

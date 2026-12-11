@@ -228,14 +228,14 @@ struct GapAction {
 };
 
 // One hop through the front half: everything the back half needs. The tracker is split in two halves that
-// share no state, so the portal can run them on two cores with this message between them.
+// share no state, so the board runs them on two cores with this message between them.
 struct FrontFrame {
   float feat[kFeatures];
   DownbeatVote::FrameSummary vote;
   float hop_ms;     // mean square of the hop (high-passed, pre-gain): the stop gate's input
   bool gate_open;   // the silence gate after this hop
   int64_t t_end_us;
-  GapAction gap;    // applied by the back half before this frame (the portal pipeline; see BeatTracker)
+  GapAction gap;    // applied by the back half before this frame (the two-core pipeline; see BeatTracker)
 };
 
 // Front half: DC high-pass, level meter, silence gate, AGC, front end, the vote's frame summary; the
@@ -298,8 +298,8 @@ class TrackerBack {
   BeatConfidence conf_;
 };
 
-// Audio hops -> beat events: the front half, then the back half, in sequence (host, music_3d). The portal
-// runs the two halves on two cores instead (portal_core.h). ~81 kB (FrontEnd ~29 kB, BeatDBN ~45 kB,
+// Audio hops -> beat events: the front half, then the back half, in sequence (host tests and the live portal). The
+// board runs the two halves on two cores instead (audio_core.h, mic_audio.h). ~81 kB (FrontEnd ~29 kB, BeatDBN ~45 kB,
 // BeatConfidence ~5 kB): on the board it is heap-allocated once (never a static: it overflows .bss; never
 // on a task stack).
 class BeatTracker {

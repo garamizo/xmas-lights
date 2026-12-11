@@ -1,5 +1,5 @@
 // monitor_json.h -- the monitor page's JSON, the viewer table and the mic streaming stage rule. Host-compilable
-// (tests/mic_layered_host.cpp); the stats part is portal::stats_json from portal_core.cpp, unchanged.
+// (tests/mic_layered_host.cpp); the stats part is audio::stats_json from audio_core.cpp, unchanged.
 #pragma once
 #include <math.h>
 #include <stddef.h>
@@ -7,7 +7,7 @@
 #include <stdio.h>
 #include <string.h>
 
-#include "portal_core.h"
+#include "audio_core.h"
 
 namespace layered {
 
@@ -49,9 +49,9 @@ inline double fin(float v) { return std::isfinite(v) ? (double)v : 0.0; }
 
 // stats_json(...) into buf, then ",\"layered\":{...}}" replacing its final '}'. Returns the length, or 0
 // (buf "") if it does not fit.
-inline size_t monitor_json(char* buf, size_t cap, const portal::Snapshot& s, const portal::Record* r, int n,
-                           const portal::BoardStats& b, const ShowInfo& li) {
-  const size_t len = portal::stats_json(buf, cap, s, r, n, b);
+inline size_t monitor_json(char* buf, size_t cap, const audio::Snapshot& s, const audio::Record* r, int n,
+                           const audio::BoardStats& b, const ShowInfo& li) {
+  const size_t len = audio::stats_json(buf, cap, s, r, n, b);
   if (len == 0 || buf[len - 1] != '}') {
     if (cap) buf[0] = 0;
     return 0;

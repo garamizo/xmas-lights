@@ -11,7 +11,7 @@
 
 #include "mic_hops.h"
 #include "monitor_json.h"
-#include "portal_core.h"
+#include "audio_core.h"
 
 static int64_t zero_now() { return 0; }
 
@@ -32,7 +32,7 @@ static int run_hops() {
       if (scanf("%lld %d %u %lld", &t, &gap, &counted, &r0) != 4) return 1;
       for (int i = 0; i < music::kHop; i++) raw[i] = (int32_t)(uint32_t)r0;
       music::MicHop in{raw, (int64_t)t, gap != 0, counted};
-      portal::Hop h;
+      audio::Hop h;
       hopper.convert(in, &h);
       printf("hop x0=%d xlast=%d gen=%u end_pos=%u lost=%u t_end=%lld arrival=%lld\n", h.x[0], h.x[music::kHop - 1],
              h.gen, h.end_pos, h.lost, (long long)h.t_end_us, (long long)h.arrival_us);
@@ -45,11 +45,11 @@ static int run_gain() {
   const music::TrackerConfig cfg = layered::tracker_config();
   printf("agc=%d fixed_gain_db=%.1f\n", cfg.agc ? 1 : 0, cfg.fixed_gain_db);
   music::TrackerFront* front = new music::TrackerFront(cfg);
-  portal::FrontConsumer fc(front, cfg, zero_now);
+  audio::FrontConsumer fc(front, cfg, zero_now);
   layered::MicHopper hopper;
   const double amp = 32767.0 * pow(10.0, -50.0 / 20.0) * 1.41421356;  // -50 dBFS RMS
   int32_t raw[music::kHop];
-  portal::Frame fr{};
+  audio::Frame fr{};
   int64_t t = 0;
   for (int n = 0; n < 100; n++) {
     for (int i = 0; i < music::kHop; i++) {
@@ -58,7 +58,7 @@ static int run_gain() {
     }
     t += 10000;
     music::MicHop in{raw, t, false, 0};
-    portal::Hop h;
+    audio::Hop h;
     hopper.convert(in, &h);
     if (!fc.consume(h, 1, &fr)) return 2;
   }
@@ -67,11 +67,11 @@ static int run_gain() {
 }
 
 static int run_json(const char* which) {
-  portal::Snapshot s{};
+  audio::Snapshot s{};
   s.gen = 4294967295u, s.processed = 4294967295u, s.level_dbfs = -120.f, s.gain_db = 99.9f, s.contrast = 0.5f,
   s.periodicity = 0.25f, s.strength = 1.f, s.gate = true, s.meter = 3, s.discontinuities = 4294967295u,
   s.full_resets = 4294967295u;
-  portal::BoardStats b{};
+  audio::BoardStats b{};
   b.hop_mean_ms = 9.99f, b.hop_max_ms = 99999.f, b.heap_free = b.heap_min = b.heap_largest = b.stack_free = 4294967295u,
   b.fps = 75.f, b.draw_p99_ms = 999.f, b.draw_max_ms = 99999.f, b.age_p95_ms = 99999.f, b.overruns = 4294967295u,
   b.queue_peak = 4294967295u, b.stale_hops = 4294967295u, b.sends_skipped = 4294967295u,
@@ -97,9 +97,9 @@ static int run_json(const char* which) {
     li.silence_dbfs = -55.5f;
   }
   const int n = !strcmp(which, "state") ? 0 : layered::kMaxRecordsPerSend;
-  portal::Record r[layered::kMaxRecordsPerSend];
+  audio::Record r[layered::kMaxRecordsPerSend];
   for (int i = 0; i < layered::kMaxRecordsPerSend; i++)
-    r[i] = portal::Record{4294967295u, 4294967295u - i, widest ? -0.123456f : 0.5f, true, true, 9.9999f, 9.99f};
+    r[i] = audio::Record{4294967295u, 4294967295u - i, widest ? -0.123456f : 0.5f, true, true, 9.9999f, 9.99f};
   static char buf[8192];
   size_t cap = !strcmp(which, "small") ? 200 : 3072;
   memset(buf, 'x', sizeof buf);

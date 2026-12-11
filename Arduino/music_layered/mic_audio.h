@@ -1,10 +1,10 @@
-// mic_audio.h -- the tree microphone as music_layered's audio source (board only; replaces music_portal's
-// net_audio in this firmware). Two tasks run the shared beat tracker in two halves, as net_audio's:
+// mic_audio.h -- the tree microphone as music_layered's audio source (board only). Two tasks run the beat
+// tracker in two halves:
 // - front task (core 0, priority 3, next to WiFi and the http server): steps music::MicCapture over the IDF
 //   I2S driver (mic_capture.h; the channel is created inside this task, so the I2S interrupt runs on the
-//   reading core), turns each hop into a portal::Hop (layered::MicHopper, generation 1), runs the front half
-//   (portal::FrontConsumer: DC filter, level, gate, AGC, FFT, features) and sends the frame to the back task.
-// - back task (core 1, priority 3, above the LED loop): net_audio's back task (stop gate, LSTM, DBN, vote,
+//   reading core), turns each hop into a audio::Hop (layered::MicHopper, generation 1), runs the front half
+//   (audio::FrontConsumer: DC filter, level, gate, AGC, FFT, features) and sends the frame to the back task.
+// - back task (core 1, priority 3, above the LED loop): the back half (stop gate, LSTM, DBN, vote,
 //   confidence; events, status, snapshot, telemetry records).
 //
 // Ownership: each tracker half and its consumer, the MicCapture and the MicHopper are touched by their own task
@@ -20,11 +20,11 @@
 #include "beat_tracker.h"
 #include "mic_capture.h"  // MIC_SCK/WS/SD (common/mic_pins.h), mic_slot_name(), MicInit, MicStep
 #include "mic_hops.h"     // SILENCE_DBFS, layered::tracker_config()
-#include "portal_core.h"
+#include "audio_core.h"
 #include "wave.h"
 
 constexpr int kEventQueueDepth = 16;  // PortalEvent queue (draw loop)
-constexpr int kTelemetryDepth = 64;   // portal::Record queue drained by the monitor's sender
+constexpr int kTelemetryDepth = 64;   // audio::Record queue drained by the monitor's sender
 
 // A beat event plus the capture time of the hop that carried it (event age = mic-to-light latency).
 struct PortalEvent {
@@ -76,15 +76,15 @@ bool mic_audio_first_init(music::MicInit* out);
 // 1 after mic_audio_begin (one session, forever), 0 before.
 uint32_t mic_audio_live_gen();
 // Monitor sender (httpd task): takes up to `max` telemetry records, oldest first. Returns the count.
-int mic_audio_drain(portal::Record* out, int max);
+int mic_audio_drain(audio::Record* out, int max);
 // The tracker state after the last processed hop (any task).
-portal::Snapshot mic_audio_snapshot();
+audio::Snapshot mic_audio_snapshot();
 // Fills the audio-side fields of `b` (hop_mean_ms, hop_max_ms: the slower half of each hop; stack_free: the
 // tighter task; overruns: the mic's dropped DMA buffers since boot (queue overflows + coalesced buffers);
 // queue_peak: the frame queue's; ring_overflow; uptime_s) and, when given, the mean time of each half (0 without
 // hops) and the number of hops processed; resets the per-interval ones (hop times and count, queue peak). One
 // caller only: the draw loop's once-per-second tick.
-void mic_audio_board_stats(portal::BoardStats* b, float* front_mean_ms = nullptr, float* back_mean_ms = nullptr,
+void mic_audio_board_stats(audio::BoardStats* b, float* front_mean_ms = nullptr, float* back_mean_ms = nullptr,
                            uint32_t* hops = nullptr);
 // Any task.
 MicAudioStats mic_audio_stats();

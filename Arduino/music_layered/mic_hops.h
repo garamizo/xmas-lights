@@ -1,5 +1,5 @@
-// mic_hops.h -- turns the microphone's capture hops (music::MicHop, mic_capture_core.h) into portal::Hop, so
-// music_portal's tested FrontConsumer/BackConsumer run unchanged on the tree's mic. Host-compilable: no
+// mic_hops.h -- turns the microphone's capture hops (music::MicHop, mic_capture_core.h) into audio::Hop, the
+// input of the tracker stages (audio_core.h: FrontConsumer/BackConsumer). Host-compilable: no
 // Arduino, FreeRTOS or ESP-IDF includes (tests/mic_layered_host.cpp compiles it).
 #pragma once
 
@@ -8,7 +8,7 @@
 #include "beat_tracker.h"
 #include "mic_capture_core.h"
 #include "sample_clock.h"
-#include "stream_hops.h"
+#include "hop.h"
 
 #ifndef SILENCE_DBFS
 #define SILENCE_DBFS -60  // silence gate: no beats below this level (dBFS, pre-gain)
@@ -25,11 +25,11 @@ class MicHopper {
 
   // Fills h (generation 1). arrival_us = t_end_us: the capture time, so an event's age is the mic-to-light
   // latency. lost: 0, or on a gap what the capture times and the counted drops say (gap_lost_samples).
-  void convert(const music::MicHop& in, portal::Hop* h) {
+  void convert(const music::MicHop& in, audio::Hop* h) {
     uint32_t lost = 0;
     if (in.gap && have_prev_) lost = music::gap_lost_samples(prev_end_us_, in.t_end_us, in.counted_lost);
-    end_pos_ += lost + (uint32_t)portal::kHop;  // wraps like the stream positions
-    for (int i = 0; i < portal::kHop; i++) h->x[i] = mic_sample(in.raw[i]);
+    end_pos_ += lost + (uint32_t)audio::kHop;  // wraps like the stream positions
+    for (int i = 0; i < audio::kHop; i++) h->x[i] = mic_sample(in.raw[i]);
     h->gen = 1;
     h->end_pos = end_pos_;
     h->lost = lost;
@@ -47,8 +47,8 @@ class MicHopper {
   bool have_prev_ = false;
 };
 
-// music_3d's make_config: silence_dbfs = SILENCE_DBFS; with MIC_GAIN_DB defined, agc = false and
-// fixed_gain_db = MIC_GAIN_DB (net_audio's copy ignores MIC_GAIN_DB). Used for both halves and both consumers.
+// The tracker config: silence_dbfs = SILENCE_DBFS; with MIC_GAIN_DB defined, agc = false and
+// fixed_gain_db = MIC_GAIN_DB. Used for both halves and both consumers.
 inline music::TrackerConfig tracker_config() {
   music::TrackerConfig c;
 #ifdef MIC_GAIN_DB

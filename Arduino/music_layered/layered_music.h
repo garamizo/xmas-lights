@@ -66,7 +66,7 @@ struct LiveState {
 constexpr int64_t kLiveStallUs = 300000;
 
 // Live iff the live generation is unchanged since the previous call, the snapshot carries that generation (it
-// only updates after a processed hop, so after a takeover it lags: that frame is not live) and `processed`
+// only updates after a processed hop, so after a generation change it lags: that frame is not live) and `processed`
 // changed within the last 300 ms. The first call is not live. Before any session (gen 0 everywhere, nothing
 // processed) the calls of the first ~300 ms after it report live: harmless, the status is the safe one and no
 // beats arrive, so the detector sees live silence with no music.

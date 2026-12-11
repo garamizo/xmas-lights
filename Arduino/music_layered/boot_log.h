@@ -6,7 +6,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-namespace portal {
+namespace audio {
 
 enum class BootStage : uint8_t { kBooted, kWifiStarting, kWifiConnected, kServerUp, kFullBrightness, kStreaming };
 
@@ -33,4 +33,4 @@ size_t boot_log_format(const BootLog& log, char* buf, size_t cap);
 
 const char* reset_reason_name(uint8_t reason);
 
-}  // namespace portal
+}  // namespace audio

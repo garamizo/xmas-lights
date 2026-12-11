@@ -1,6 +1,6 @@
 // live_frames -- music_layered's draw loop on the PC, for the live portal (spikes/music_beat/live_server.py):
 // the same headers and calls as the sketch's loop() (handle_beat, ShowMix::update, song_frame, music_frame) on
-// the real PATTERNS, fed by the portal's Python tracker instead of the board's. Built by
+// the real PATTERNS, fed by the live portal's Python tracker instead of the board's. Built by
 // xmas_lights.firmware_host.build_layered_live.
 //   live_frames [seed=N] [front=DEG]
 // stdin, one command per line (times: int64 microseconds on the session clock, never decreasing):

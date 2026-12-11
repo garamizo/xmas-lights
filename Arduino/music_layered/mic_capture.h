@@ -1,6 +1,6 @@
 // mic_capture.h -- the INMP441 on the ESP-IDF standard-mode I2S driver: the board's music::MicDriver (board only;
-// the capture loop itself is music::MicCapture in mic_capture_core.h, host-tested). Shared by music_3d's audio
-// task and music_layered's front task (through a one-line wrapper .cpp).
+// the capture loop itself is music::MicCapture in mic_capture_core.h, host-tested). Used by mic_audio's
+// front task.
 //
 // Channel: Philips, 22 kHz (music::kRate), 32-bit slots, mono left (-DMIC_SLOT_RIGHT: right), 8 DMA buffers of
 // one hop (80 ms of slack for WiFi bursts on core 0); SD has the pull-down the INMP441 datasheet asks for, so a
@@ -11,7 +11,7 @@
 //
 // Core affinity: the SampleClock assumes the ISR runs on the reading task's core, and the IDF allocates the
 // interrupt on the core that initializes the channel. So start() (called by MicCapture::step()) and every
-// read must run in one task pinned to one core, the one that steps the MicCapture: music_3d's audio task on
+// read must run in one task pinned to one core, the one that steps the MicCapture: mic_audio's front task on
 // core 0 initializes the channel inside the task, never from setup(). MicCapture's state (capturing(),
 // counters()) is not atomic: read it only from that task.
 //

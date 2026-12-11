@@ -1,5 +1,4 @@
-// monitor_server.cpp -- see monitor_server.h. Board only. music_portal's portal_server.cpp without the audio
-// ingest: no receive buffer, no session, no stream assembler; viewers instead of one phone.
+// monitor_server.cpp -- see monitor_server.h. Board only. Read-only: no audio comes in; up to two viewers.
 //
 // Ownership: everything in the "httpd task" block below (the viewer table, the drained records, the send buffer
 // while a send runs) is touched only from the httpd task: the URI handlers, close_fn and the queued sender work
@@ -12,7 +11,8 @@
 //
 // Closing a viewer from outside its own handler (a failed send, on the httpd task): shutdown(fd, SHUT_RDWR)
 // ends the connection at once; httpd's select loop then sees the socket fail and closes the session itself
-// (close_fn), as portal_server.cpp does. Never httpd_sess_trigger_close (see portal_server.cpp's header).
+// (close_fn). Never httpd_sess_trigger_close: it queues the close of a session *slot*, and if the old socket
+// ends on its own first, a new connection can take that slot before the queued close runs and deletes it.
 #include "monitor_server.h"
 
 #include <Arduino.h>
@@ -49,7 +49,7 @@ esp_timer_handle_t s_timer = nullptr;
 
 // --- httpd task ---
 layered::Viewers s_viewers;
-portal::Record s_recs[layered::kMaxRecordsPerSend];
+audio::Record s_recs[layered::kMaxRecordsPerSend];
 uint32_t s_json_dropped = 0;  // records drained but left out because a batch did not fit (since boot)
 char s_discard[128];
 
@@ -59,7 +59,7 @@ std::atomic<uint32_t> s_sends_skipped{0};
 
 // --- written by the draw loop once per second, read by the sender ---
 portMUX_TYPE s_info_mux = portMUX_INITIALIZER_UNLOCKED;
-portal::BoardStats s_board = {};
+audio::BoardStats s_board = {};
 layered::ShowInfo s_info = {};
 
 void send_close(httpd_handle_t hd, int fd, uint16_t code, const char* text) {
@@ -92,7 +92,7 @@ esp_err_t on_ws(httpd_req_t* req) {
   const int fd = httpd_req_to_sockfd(req);
   if (req->method == HTTP_GET) {
     // httpd answers a real handshake (Upgrade: websocket) before it calls this handler; a plain GET /ws reaches
-    // here as plain http. Any query string is accepted (a portal page left open across the reflash sends one).
+    // here as plain http. Any query string is accepted.
     if (httpd_ws_get_fd_info(hd, fd) != HTTPD_WS_CLIENT_WEBSOCKET) {
       httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "WebSocket only");
       return ESP_FAIL;  // close the socket
@@ -166,7 +166,7 @@ struct ChunkWriter {
 
 esp_err_t on_log(httpd_req_t* req) {  // the boot log (a diagnostic: read while the loop task may update it)
   static char text[16 * 96];
-  const size_t n = portal::boot_log_format(g_boot_log, text, sizeof text);
+  const size_t n = audio::boot_log_format(g_boot_log, text, sizeof text);
   httpd_resp_set_type(req, "text/plain");
   httpd_resp_set_hdr(req, "Cache-Control", "no-store");
   return httpd_resp_send(req, text, n);
@@ -198,8 +198,8 @@ void send_stats(void* arg) {
   }
   // At most one batch per send: the rest stay queued for the next (records arrive at 10 per 100 ms).
   const int n = mic_audio_drain(s_recs, layered::kMaxRecordsPerSend);
-  const portal::Snapshot snap = mic_audio_snapshot();
-  portal::BoardStats b;
+  const audio::Snapshot snap = mic_audio_snapshot();
+  audio::BoardStats b;
   layered::ShowInfo li;
   portENTER_CRITICAL(&s_info_mux);
   b = s_board;
@@ -336,9 +336,9 @@ bool monitor_begin() {
   return true;
 }
 
-void monitor_set_info(const portal::BoardStats& audio, float fps, float p99_ms, float max_ms, float age_p95_ms,
+void monitor_set_info(const audio::BoardStats& audio, float fps, float p99_ms, float max_ms, float age_p95_ms,
                       const layered::ShowInfo& li) {
-  portal::BoardStats b = audio;
+  audio::BoardStats b = audio;
   b.fps = fps;
   b.draw_p99_ms = p99_ms;
   b.draw_max_ms = max_ms;

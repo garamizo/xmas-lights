@@ -1,8 +1,9 @@
 // mic_test -- INMP441 bench test: the onboard LED glows with the microphone level. No WiFi, no LED strip.
 //
-// The capture is set up as music_3d sets it up (IDF standard-mode I2S, Philips, 22 kHz, 32-bit slots, mono
-// left slot or -DMIC_SLOT_RIGHT, pins from ../common/mic_pins.h, pull-down on SD), so a lit LED here means the
-// wiring and the slot are right for music_3d too. It does not show that music_3d keeps up with WiFi running.
+// The capture is set up as music_layered sets it up (IDF standard-mode I2S, Philips, 22 kHz, 32-bit slots,
+// mono left slot or -DMIC_SLOT_RIGHT, pins from ../common/mic_pins.h, pull-down on SD), so a lit LED here means
+// the wiring and the slot are right for music_layered too. It does not show that music_layered keeps up with
+// WiFi running.
 //
 // LED: each 20 ms block's RMS level in dBFS, mapped linearly from MIC_TEST_FLOOR_DB (off) to MIC_TEST_FULL_DB
 // (full); instant attack, ~300 ms decay. A pulled SD wire reads zeros: LED off, level -inf. Blinking at 2 Hz:

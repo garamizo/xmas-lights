@@ -1,14 +1,14 @@
-// portal_core.h -- the session fence around the shared beat tracker, per-hop telemetry records and the
-// stats JSON. Host-compilable: no Arduino, FreeRTOS or ESP-IDF includes (tests/portal_host.cpp compiles it).
+// audio_core.h -- the session fence around the shared beat tracker, per-hop telemetry records and the
+// stats JSON. Host-compilable: no Arduino, FreeRTOS or ESP-IDF includes (tests/audio_core_host.cpp compiles it).
 #pragma once
 
 #include <stddef.h>
 #include <stdint.h>
 
 #include "beat_tracker.h"
-#include "stream_hops.h"
+#include "hop.h"
 
-namespace portal {
+namespace audio {
 
 // One processed hop, for the page's activation plot and beat markers.
 struct Record {
@@ -76,7 +76,7 @@ class FrontConsumer {
 
 // Back stage: rebuilds the back half on a new session, applies the frame's gap, runs the back half,
 // builds the record and keeps the snapshot. A frame whose generation is no longer live when it arrives
-// (in flight at a takeover) is dropped: the old phone's audio never reaches the new session.
+// (in flight at a generation change) is dropped: an old session's audio never reaches the new one.
 class BackConsumer {
  public:
   BackConsumer(music::TrackerBack* back, const music::TrackerConfig& cfg, int64_t (*now_us)());
@@ -130,14 +130,9 @@ struct BoardStats {
 // it does not fit (buf then holds ""). No heap.
 size_t stats_json(char* buf, size_t cap, const Snapshot& s, const Record* r, int n, const BoardStats& b);
 
-// The WebSocket URL's query (without '?') names the page's sample rate: true only when one of its
-// '&'-separated parameters is exactly rate=<music::kRate>. A page from before a reflash to another rate (or
-// one that sends none) is refused before its session starts: its audio would be tracked at the wrong speed.
-bool ws_rate_ok(const char* query);
-
 // LED brightness while the board boots: min(lo, hi) until `start_us` (when the web server is up; -1: not yet),
 // then a linear ramp to `hi` over `ramp_us`. The tree's supply browns out when WiFi powers up (RF calibration,
 // association) under a bright strip, so the strip stays dim until the network is up.
 uint8_t boot_brightness(int64_t now_us, int64_t start_us, uint8_t lo, uint8_t hi, int64_t ramp_us);
 
-}  // namespace portal
+}  // namespace audio

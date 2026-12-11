@@ -18,7 +18,7 @@ def build(out, *flags):
         ["c++", "-std=c++17", "-Wall", "-Werror", *flags,
          "-I", str(ROOT / "Arduino/music_layered"), "-I", str(ROOT / "Arduino/music_layered"),
          "-I", str(ROOT / "Arduino/music_layered"),
-         str(ROOT / "tests/mic_layered_host.cpp"), str(ROOT / "Arduino/music_layered/portal_core.cpp"),
+         str(ROOT / "tests/mic_layered_host.cpp"), str(ROOT / "Arduino/music_layered/audio_core.cpp"),
          str(ROOT / "Arduino/music_layered/beat_tracker.cpp"), "-o", str(out)],
         check=True, cwd=ROOT)
     return out

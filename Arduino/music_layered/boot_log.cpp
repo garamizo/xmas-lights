@@ -4,7 +4,7 @@
 #include <stdio.h>
 #include <string.h>
 
-namespace portal {
+namespace audio {
 
 const char* reset_reason_name(uint8_t r) {  // esp_reset_reason_t (the sketch static_asserts the values)
   switch (r) {
@@ -53,4 +53,4 @@ size_t boot_log_format(const BootLog& log, char* buf, size_t cap) {
   return n;
 }
 
-}  // namespace portal
+}  // namespace audio

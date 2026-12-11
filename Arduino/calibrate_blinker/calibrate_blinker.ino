@@ -2,7 +2,7 @@
 #include "blinkcode.h"  // blink_word(), SLOT_MS, WORD_SLOTS
 
 #ifndef LED_COUNT
-#define LED_COUNT 450  // must equal NUM_LEDS in patterns_3d/coordinates.h (xmas-calibrate checks)
+#define LED_COUNT 450  // must equal NUM_LEDS in music_layered/coordinates.h (xmas-calibrate checks)
 #endif
 static_assert(LED_COUNT > 0 && LED_COUNT <= MAX_BULBS, "LED_COUNT must be 1..512 (9-bit blink IDs)");
 

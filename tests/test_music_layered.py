@@ -572,10 +572,10 @@ def test_audio_live_steady(exe):
     assert live_run(exe, steps) == [False] + [True] * 29     # the first call is not live
 
 
-def test_takeover_before_audio(exe):
+def test_generation_change_before_audio(exe):
     # a new session: live_gen moves on while the snapshot (updated after a processed hop) still carries the old gen
     steps = [(3, 3, 100 + k, 0.02 * k) for k in range(10)]
-    steps += [(4, 3, 109, 0.20), (4, 3, 109, 0.22)]            # takeover: snapshot lags
+    steps += [(4, 3, 109, 0.20), (4, 3, 109, 0.22)]            # generation change: snapshot lags
     steps += [(4, 4, 5, 0.24), (4, 4, 6, 0.26)]                # the first hop of the new session
     assert live_run(exe, steps) == [False] + [True] * 9 + [False, False, True, True]
 

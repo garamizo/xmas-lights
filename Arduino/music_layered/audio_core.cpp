@@ -1,5 +1,5 @@
-// portal_core.cpp -- see portal_core.h.
-#include "portal_core.h"
+// audio_core.cpp -- see audio_core.h.
+#include "audio_core.h"
 
 #include <math.h>
 #include <new>
@@ -7,14 +7,14 @@
 #include <stdio.h>
 #include <string.h>
 
-namespace portal {
+namespace audio {
 
 bool FrontConsumer::consume(const Hop& h, uint32_t live_gen, Frame* out) {
   if (h.gen != live_gen) return false;  // a stale generation: never reaches the tracker
   out->new_session = false;
   out->f.gap = music::GapAction{};
   if (!have_gen_ || h.gen != gen_) {
-    // A new phone: fresh level/AGC/DC state. Counters carry over (cumulative across sessions).
+    // A new generation (session): fresh level/AGC/DC state. Counters carry over (cumulative across sessions).
     disc_total_ += front_->stats().count;
     resets_total_ += front_->stats().full_resets;
     front_->~TrackerFront();
@@ -49,7 +49,7 @@ BackConsumer::BackConsumer(music::TrackerBack* back, const music::TrackerConfig&
 
 Consumed BackConsumer::consume(const Frame& fr, uint32_t live_gen) {
   Consumed c = {};
-  if (fr.gen != live_gen) return c;  // in flight at a takeover
+  if (fr.gen != live_gen) return c;  // in flight at a generation change
   if (fr.new_session) {
     back_->~TrackerBack();
     new (back_) music::TrackerBack(cfg_);
@@ -166,16 +166,4 @@ uint8_t boot_brightness(int64_t now_us, int64_t start_us, uint8_t lo, uint8_t hi
   return (uint8_t)(lo + ((int64_t)(hi - lo) * (now_us - start_us) + ramp_us / 2) / ramp_us);
 }
 
-bool ws_rate_ok(const char* query) {
-  char want[24];
-  const int wn = snprintf(want, sizeof want, "rate=%d", music::kRate);
-  for (const char* p = query; p && *p;) {
-    const char* amp = strchr(p, '&');
-    const size_t n = amp ? (size_t)(amp - p) : strlen(p);
-    if (n == (size_t)wn && !strncmp(p, want, n)) return true;
-    p = amp ? amp + 1 : nullptr;
-  }
-  return false;
-}
-
-}  // namespace portal
+}  // namespace audio

@@ -1,4 +1,4 @@
-// music_host -- host test driver for Arduino/music_layered (compiled by tests/test_music_3d.py).
+// music_host -- host test driver for Arduino/music_layered (compiled by tests/test_beat_tracker.py).
 //   music_host <mode> <in.f32> <out.f32> [key=value ...]
 // Files are raw little-endian float32, no header; the caller knows the column count.
 // Modes:
@@ -311,7 +311,7 @@ int main(int argc, char** argv) {
     }
   } else if (!strcmp(mode, "pipe")) {
     // Gaps as in "gap" mode. lag < 0: the whole BeatTracker in sequence. lag >= 0: TrackerFront and
-    // TrackerBack as two stages with up to `lag` frames in flight between them (the portal's two cores),
+    // TrackerBack as two stages with up to `lag` frames in flight between them (the board's two cores),
     // the back half's share of a gap carried in the next frame. Row per hop, in the back half's order:
     // activation, emitted, event frame, downbeat, DBN frame, calm, stopped, beats voted.
     static music::BeatTracker trk(cfg);

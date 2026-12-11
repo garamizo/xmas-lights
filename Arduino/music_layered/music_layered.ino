@@ -1,8 +1,8 @@
-// music_layered: patterns_layered's playlist (warm glow + rotating 3D patterns) with Alexa, reacting to the tree's
-// INMP441 microphone (I2S, pins from ../common/mic_pins.h; capture shared with music_3d through the one-line
-// wrapper mic_capture.cpp). The audio tasks (mic_audio.h) run madmom lite (madmom's online beat network and DBN
-// ported to C++, model CC BY-NC-SA 4.0, non-commercial) in two halves, with music_portal's consumers
-// (portal_core.cpp, compiled here unchanged through its wrapper). The board serves a monitor (monitor_server.h):
+// music_layered: the layered playlist (warm glow + rotating 3D patterns) with Alexa, reacting to the tree's
+// INMP441 microphone (I2S, pins from ../common/mic_pins.h; capture in mic_capture.cpp). The audio tasks
+// (mic_audio.h) run madmom lite (madmom's online beat network and DBN ported to C++, model CC BY-NC-SA 4.0,
+// non-commercial) in two halves, through the consumers in audio_core.cpp. The board serves a monitor
+// (monitor_server.h):
 // the page (GET /), the bulb positions (GET /data), the boot log (GET /log) and a WebSocket (/ws, the monitor
 // JSON every 100 ms to up to two viewers). Alexa (Sinric Pro, ../common/alexa.h, state-only: this loop alone
 // sets the brightness) runs on a plain WebSocket (SINRICPRO_NOSSL, platformio.ini): a TLS handshake needs more
@@ -82,7 +82,7 @@
 #define LED_DITHER 1  // FastLED temporal dithering (its default); -DLED_DITHER=0 turns it off (flicker test)
 #endif
 #ifndef PATTERN_SPEED
-#define PATTERN_SPEED 50  // the playlist's animation speed, percent of patterns_layered's (slow under the explosions)
+#define PATTERN_SPEED 50  // the playlist's animation speed, percent of the patterns' own (slow under the explosions)
 #endif
 static_assert(PATTERN_SPEED >= 1 && PATTERN_SPEED <= 400, "-DPATTERN_SPEED=1..400 (percent)");
 #ifndef MIN_BURST_STRENGTH
@@ -104,8 +104,8 @@ static bool alexa_up = false;         // the Sinric task runs: Alexa's level cap
 // cores' flash cache for a few to tens of ms; the 8 DMA buffers (80 ms) absorb it, and a longer stall shows as a
 // counted discontinuity. `streaming`, the last stage, waits for the whole firmware: server up, full brightness
 // and a processed mic hop (layered::streaming_due), so a mic that works from boot does not hide the later stages.
-portal::BootLog g_boot_log = {};
-static portal::BootRecord* boot_rec = nullptr;
+audio::BootLog g_boot_log = {};
+static audio::BootRecord* boot_rec = nullptr;
 static Preferences prefs;
 static bool streamed = false, full_bright = false;
 static int64_t next_log_save_us = 60000000;
@@ -116,7 +116,7 @@ static void boot_log_save(int64_t now) {
   prefs.putBytes("boots", &g_boot_log, sizeof g_boot_log);
 }
 
-static void boot_stage(portal::BootStage s, int64_t now) {
+static void boot_stage(audio::BootStage s, int64_t now) {
   if (!boot_rec || (uint8_t)s <= boot_rec->stage) return;
   boot_rec->stage = (uint8_t)s;
   boot_log_save(now);
@@ -225,14 +225,14 @@ static void network_tick(int64_t now) {
     shown_ip = (uint32_t)ip;
     Serial.printf("music_layered: open http://%s/\n", ip.toString().c_str());
     Serial.printf("music_layered: connected, WiFi transmit power %.1f dBm\n", tx_dbm());
-    boot_stage(portal::BootStage::kWifiConnected, now);
+    boot_stage(audio::BootStage::kWifiConnected, now);
   }
   if (!server_up && now >= next_server_try_us) {
     server_up = monitor_begin();  // prints its own error
     next_server_try_us = now + kServerRetryUs;
     static bool failed_once = false;  // one event for the first failure, not one per retry
     if (server_up) {
-      boot_stage(portal::BootStage::kServerUp, now);
+      boot_stage(audio::BootStage::kServerUp, now);
       Serial.println("music_layered: server up");
       tele_push(tele_event(tele::Ev::kServer, now, 1));
     } else if (!failed_once) {
@@ -245,7 +245,7 @@ static void network_tick(int64_t now) {
 static void boot_log_tick(int64_t now) {  // once per second (draw loop)
   if (!streamed && layered::streaming_due(server_up, full_bright, mic_audio_snapshot().processed != 0)) {
     streamed = true;
-    boot_stage(portal::BootStage::kStreaming, now);
+    boot_stage(audio::BootStage::kStreaming, now);
   }
   if (now >= next_log_save_us && now < 600000000) {
     boot_log_save(now);
@@ -268,8 +268,8 @@ static bool tele_send(const char* line, int n) {  // non-blocking; false: not se
 // (b.overruns: overruns + missed since boot) as a delta, `qpeak` the frame queue's peak; the mic fields: front and
 // back are the means over the window's seconds that saw hops (`hops` this second), disc its delta, age its worst
 // one-second p95 (Window::age_p95_max_ms).
-static void tele_tick(int64_t now, const portal::BoardStats& b, float fps, float frame_max_ms, float age_p95_ms,
-                      uint32_t hops, float front_ms, float back_ms, const portal::Snapshot& snap,
+static void tele_tick(int64_t now, const audio::BoardStats& b, float fps, float frame_max_ms, float age_p95_ms,
+                      uint32_t hops, float front_ms, float back_ms, const audio::Snapshot& snap,
                       const MicAudioStats& mic) {
   const int64_t t0 = esp_timer_get_time();
   const bool linked = tele_dest_ok && WiFi.status() == WL_CONNECTED;
@@ -346,7 +346,7 @@ static layered::ShowInfo show_info(float front_ms, float back_ms, const MicAudio
 }
 
 static void stats_tick(int64_t now) {
-  portal::BoardStats b = {};
+  audio::BoardStats b = {};
   float front_ms = 0, back_ms = 0;
   uint32_t hops = 0;
   mic_audio_board_stats(&b, &front_ms, &back_ms, &hops);
@@ -357,7 +357,7 @@ static void stats_tick(int64_t now) {
   const float ap95 = percentile(age_ms, n_ages, 0.95f);
   const MicAudioStats m = mic_audio_stats();
   monitor_set_info(b, fps, fp99, fmax, ap95, show_info(front_ms, back_ms, m));
-  const portal::Snapshot s = mic_audio_snapshot();
+  const audio::Snapshot s = mic_audio_snapshot();
   // Sinric Pro: connected, and its task's stack high-water mark (bytes). Never pass a null handle: FreeRTOS
   // would report the calling task's stack.
   int sinric_link = 0;
@@ -579,15 +579,15 @@ void setup() {
   geometry_init(FRONT_DEG);
   static_assert(ESP_RST_POWERON == 1 && ESP_RST_PANIC == 4 && ESP_RST_BROWNOUT == 9, "boot_log.cpp's reason names");
   const esp_reset_reason_t reason = esp_reset_reason();
-  Serial.printf("music_layered: reset reason: %s\n", portal::reset_reason_name((uint8_t)reason));
-  if (prefs.begin("mlayered", false)) {  // not music_portal's "portal": a board switching firmwares keeps two logs
+  Serial.printf("music_layered: reset reason: %s\n", audio::reset_reason_name((uint8_t)reason));
+  if (prefs.begin("mlayered", false)) {  // its own namespace: a board that ran another firmware keeps that log apart
     if (prefs.getBytesLength("boots") != sizeof g_boot_log ||
         prefs.getBytes("boots", &g_boot_log, sizeof g_boot_log) != sizeof g_boot_log)
       g_boot_log = {};  // none yet, or another layout: start over
-    boot_rec = &portal::boot_log_start(g_boot_log, (uint8_t)reason);
+    boot_rec = &audio::boot_log_start(g_boot_log, (uint8_t)reason);
     boot_log_save(esp_timer_get_time());
     static char text[16 * 96];
-    portal::boot_log_format(g_boot_log, text, sizeof text);
+    audio::boot_log_format(g_boot_log, text, sizeof text);
     Serial.printf("music_layered: boot log (oldest first; also at /log):\n%s", text);
   } else {
     Serial.println("music_layered: NVS unavailable: no boot log");
@@ -595,13 +595,13 @@ void setup() {
   {  // the boot event: this reset's reason and how far the previous boot got (from the boot log)
     static const char* const kStage[] = {"booted", "wifi_starting", "wifi_connected", "server_up",
                                          "full_brightness", "streaming"};
-    static_assert((int)portal::BootStage::kStreaming == 5, "kStage follows portal::BootStage");
+    static_assert((int)audio::BootStage::kStreaming == 5, "kStage follows audio::BootStage");
     const uint32_t seq = boot_rec ? boot_rec->seq : 0;
-    const portal::BootRecord* prev =
-        seq > 1 && g_boot_log.rec[(seq - 1) % portal::kBootLogDepth].seq == seq - 1
-            ? &g_boot_log.rec[(seq - 1) % portal::kBootLogDepth] : nullptr;
+    const audio::BootRecord* prev =
+        seq > 1 && g_boot_log.rec[(seq - 1) % audio::kBootLogDepth].seq == seq - 1
+            ? &g_boot_log.rec[(seq - 1) % audio::kBootLogDepth] : nullptr;
     tele_push(tele_event(tele::Ev::kBoot, esp_timer_get_time(), prev ? prev->up_s : 0, prev ? 0 : -1, 0, 0,
-                         portal::reset_reason_name((uint8_t)reason),
+                         audio::reset_reason_name((uint8_t)reason),
                          prev && prev->stage <= 5 ? kStage[prev->stage] : "-"));
 #ifndef NO_TELEMETRY
     tele_id = esp_random();
@@ -652,7 +652,7 @@ void setup() {
     Serial.printf("music_layered: BOOT ALLOCATION FAILED (%s); largest free block %u bytes; no WiFi, no server, "
                   "no Alexa, playlist only\n", what, (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
   } else {
-    boot_stage(portal::BootStage::kWifiStarting, esp_timer_get_time());
+    boot_stage(audio::BootStage::kWifiStarting, esp_timer_get_time());
     WiFi.mode(WIFI_STA);  // starts the radio, so the transmit power below holds from the first association
     // IDF call, not WiFi.setTxPower: that one waits for the asynchronous STA_START event and refuses here
     const esp_err_t e = esp_wifi_set_max_tx_power(WIFI_TX_POWER);  // units of 0.25 dBm, as wifi_power_t
@@ -733,7 +733,7 @@ void loop() {
   const int64_t now = esp_timer_get_time();
   const uint32_t now_ms = millis();  // the playlist's clock; beats, mix and bursts use `now`
   mix.update(now, st, last_beat_us);
-  const portal::Snapshot snap = mic_audio_snapshot();
+  const audio::Snapshot snap = mic_audio_snapshot();
   audio_live = audio_live_step(live_state, mic_audio_live_gen(), snap.gen, snap.processed, now);
 #ifdef FORCE_PAIR
   constexpr bool kDriveShow = false;  // a forced pair keeps its 30 s crossfades (the fps check needs them with bursts on screen)
@@ -750,11 +750,11 @@ void loop() {
   change_events(now);
   led_gate_tick(now);  // dark (0) until it decides, then a 0 -> LED_BRIGHTNESS ramp, capped by Alexa's level
   FastLED.setBrightness(
-      std::min(portal::boot_brightness(now, ramp_start_us, 0, LED_BRIGHTNESS, kRampUs), alexa_level()));
+      std::min(audio::boot_brightness(now, ramp_start_us, 0, LED_BRIGHTNESS, kRampUs), alexa_level()));
   FastLED.show();
   if (!full_bright && ramp_start_us >= 0 && now - ramp_start_us >= kRampUs) {
     full_bright = true;
-    boot_stage(portal::BootStage::kFullBrightness, now);
+    boot_stage(audio::BootStage::kFullBrightness, now);
   }
 
   const int64_t shown = esp_timer_get_time();

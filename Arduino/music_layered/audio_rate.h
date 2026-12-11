@@ -1,5 +1,5 @@
 // audio_rate.h -- the tracker's audio rate and hop: the one place they are written. Everything that feeds or
-// dates audio (the front end, the I2S task, the sample clock, the portal's hop assembler) derives from these;
+// dates audio (the front end, the I2S task, the sample clock, the mic hopper) derives from these;
 // model_data.h (generated) is checked against them. Host-compilable, no includes.
 #pragma once
 
