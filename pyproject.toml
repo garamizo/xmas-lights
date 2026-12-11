@@ -1,19 +1,17 @@
 [project]
 name = "xmas-lights"
 version = "0.1.0"
-description = "Bundle adjustment for Christmas tree light bulbs"
+description = "Christmas-tree LED calibration and firmware tools"
 authors = [{ name = "Guilherme Aramizo Ribeiro" }]
 dependencies = [
     "numpy",
     "scipy",
     "opencv-python",
     "matplotlib",
-    "torch",
     "pycolmap==4.2.1",
 ]
 
 [project.optional-dependencies]
-notebook = ["ipykernel"]
 dev = ["pytest"]
 music = ["librosa", "soxr"]
 
