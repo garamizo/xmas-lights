@@ -149,7 +149,7 @@ The default branch is `main`.
 ## Conventions and gotchas
 
 - Video frames stay in OpenCV's BGR order (`track_decode.py` converts BGR to HSV/gray itself).
-- Tests: `just test` (full suite ~8 min; the real-SfM test is `slow`, `-m "not slow"` to skip).
+- Tests: `just test` (full suite ~7 min; the real-SfM test is `slow`, `-m "not slow"` to skip).
 - Never subclass cv2 native types (heap corruption).
 - madmom (regenerating `model_data.h` and the music fixture, the live portal, one spike-comparison test) installs
   from git only, pinned to `music.MADMOM_COMMIT` (also in `model_data.h`); `just setup` installs it (`pip install

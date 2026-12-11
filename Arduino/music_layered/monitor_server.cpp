@@ -336,9 +336,9 @@ bool monitor_begin() {
   return true;
 }
 
-void monitor_set_info(const audio::BoardStats& audio, float fps, float p99_ms, float max_ms, float age_p95_ms,
+void monitor_set_info(const audio::BoardStats& stats, float fps, float p99_ms, float max_ms, float age_p95_ms,
                       const layered::ShowInfo& li) {
-  audio::BoardStats b = audio;
+  audio::BoardStats b = stats;
   b.fps = fps;
   b.draw_p99_ms = p99_ms;
   b.draw_max_ms = max_ms;

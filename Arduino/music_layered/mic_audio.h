@@ -2,7 +2,7 @@
 // tracker in two halves:
 // - front task (core 0, priority 3, next to WiFi and the http server): steps music::MicCapture over the IDF
 //   I2S driver (mic_capture.h; the channel is created inside this task, so the I2S interrupt runs on the
-//   reading core), turns each hop into a audio::Hop (layered::MicHopper, generation 1), runs the front half
+//   reading core), turns each hop into an audio::Hop (layered::MicHopper, generation 1), runs the front half
 //   (audio::FrontConsumer: DC filter, level, gate, AGC, FFT, features) and sends the frame to the back task.
 // - back task (core 1, priority 3, above the LED loop): the back half (stop gate, LSTM, DBN, vote,
 //   confidence; events, status, snapshot, telemetry records).

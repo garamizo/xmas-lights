@@ -28,7 +28,7 @@ def host(tmp_path_factory):
 def audio_core_host(tmp_path_factory):
     exe = tmp_path_factory.mktemp("audio_core_host") / "audio_core_host"
     subprocess.run(["c++", "-std=c++17", "-O2", "-Wall", "-Wextra",
-                    "-I", str(ROOT / "Arduino" / "music_layered"), "-I", str(ROOT / "Arduino" / "music_layered"),
+                    "-I", str(ROOT / "Arduino" / "music_layered"),
                     str(ROOT / "tests" / "audio_core_host.cpp"), str(ROOT / "Arduino" / "music_layered" / "audio_core.cpp"),
                     str(ROOT / "Arduino" / "music_layered" / "boot_log.cpp"),
                     str(ROOT / "Arduino" / "music_layered" / "beat_tracker.cpp"),

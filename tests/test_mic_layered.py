@@ -16,7 +16,6 @@ KHOP = 220
 def build(out, *flags):
     subprocess.run(
         ["c++", "-std=c++17", "-Wall", "-Werror", *flags,
-         "-I", str(ROOT / "Arduino/music_layered"), "-I", str(ROOT / "Arduino/music_layered"),
          "-I", str(ROOT / "Arduino/music_layered"),
          str(ROOT / "tests/mic_layered_host.cpp"), str(ROOT / "Arduino/music_layered/audio_core.cpp"),
          str(ROOT / "Arduino/music_layered/beat_tracker.cpp"), "-o", str(out)],

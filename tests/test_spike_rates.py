@@ -1,5 +1,5 @@
 """The spike tools that drive the firmware tracker feed it audio at the firmware's rate, and the PC live page
-parses (it is not covered by test_portal_page.py, which runs only portal.html's stream logic)."""
+parses."""
 import re
 import shutil
 import subprocess

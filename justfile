@@ -30,7 +30,6 @@ _env:
     echo "python env missing or stale (pyproject.toml, the setup recipe or the madmom pin changed): running just setup" >&2
     {{just_executable()}} setup
 
-
 # Synthetic walk-around video of a blinking tree; optional key=value args out, bulbs, seconds, orbit (defaults in tests/synth.py)
 synth *args: _env
     .env/bin/python tests/synth.py "$@"
@@ -82,6 +81,7 @@ pio *args:
       echo "                      song changes (defaults 2000, 8000, 4000, 20000, 240000, 8)"
       echo "  -DDRAW_PROFILE      time patterns, crossfade pairs, bursts and compose at boot, then run"
       echo "  -DFORCE_PAIR=I,J    the playlist alternates patterns I and J (fps check of a pair)"
+      echo "  -DLED_DITHER=0      FastLED temporal dithering off (flicker test)"
     }
     if [[ $# -eq 0 ]]; then usage; exit 0; fi
     port="$1"; sketch="${2-}"; shift; shift || true
@@ -94,16 +94,12 @@ pio *args:
     fi
     PLATFORMIO_BUILD_FLAGS="$*" pio run -d "Arduino/$sketch" -t upload --upload-port "$port"
 
-
-
-
 # Microphone bench test (onboard LED follows the mic level; no WiFi, no strip): `just mic-test <port> [-D flags]`
 mic-test *args:
     #!/usr/bin/env bash
     if [[ $# -eq 0 ]]; then exec {{just_executable()}} pio; fi
     port="$1"; shift
     exec {{just_executable()}} pio "$port" mic_test "$@"
-
 
 # Flash the layered playlist with Alexa, reacting to the tree's INMP441 mic; monitor page at http://<board ip>/: `just lights-music-layered <port> [-D flags]`
 lights-music-layered *args:
@@ -176,7 +172,6 @@ board-relay action="status":
 preview *args: _env
     .env/bin/python -m xmas_lights.firmware_preview "$@"
 
-
-# All tests (the real-SfM one is slow, ~13 min); pass pytest args, e.g. `just test -m "not slow"`
+# All tests (~7 min with the real-SfM test, which is marked slow); pass pytest args, e.g. `just test -m "not slow"`
 test *args: _env
     .env/bin/pytest -q "$@"
