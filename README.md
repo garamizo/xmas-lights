@@ -4,8 +4,7 @@ A Christmas tree whose lights dance to the music in the room. A camera calibrati
 every bulb, so the patterns can depend on space; a microphone on the tree's ESP32 feeds a beat tracker, so beats
 burst out of the patterns and each song gets its own pattern.
 
-<!-- VIDEO: user-attachments URL goes here (drag media/tree.mp4 into a comment box on github.com, copy the URL) -->
-[Watch the tree (with sound)](media/tree.mp4)
+https://github.com/user-attachments/assets/9967f27d-aed0-44bf-9881-30e30d4235c8
 
 What is here:
 
@@ -87,8 +86,9 @@ number, then reflash. The blinker computes each bulb's word itself (`blinkcode.h
 
 ### Recording guide
 
-<!-- VIDEO: user-attachments URL for media/calibration.mp4 goes here -->
-[The calibration walk-around, 8x speed](media/calibration.mp4)
+The calibration walk-around, 8x speed:
+
+https://github.com/user-attachments/assets/fcc6ea52-cfbc-48d6-8321-9e4f76f3b8be
 
 The room can be dark: camera poses come from the bulbs alone. Expose so the bulb cores keep their colour (green
 and red, not clipped white); the detector finds bulbs by hue, so overexposed white cores are only found by their

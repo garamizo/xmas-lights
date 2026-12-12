@@ -129,9 +129,10 @@ The default branch is `main`.
   a simulated tree, Python tracker plus `host/live_frames.cpp`; record/play, sample songs in the gitignored
   `music/`) and the beat spike's tools (`beatlab.py`, `precompute.py`, `accept_cpp.py`, `make_mixes.py`), kept
   for trying new patterns and audio processing.
-- `media/` — `tree.mp4` (the tree with sound, for the README) and `calibration.mp4` (the calibration walk-around
-  `tree_calib_450.mp4`, 8x, silent). GitHub plays a video inline in a README only from a `user-attachments` URL
-  (uploaded through github.com), so the README has a slot comment for each plus a link to the file.
+- `media/` — `tree.mp4` (the tree with sound) and `calibration.mp4` (the calibration walk-around
+  `tree_calib_450.mp4`, 8x, silent): the sources of the README's two videos. GitHub plays a video inline in a
+  README only from a `user-attachments` URL (uploaded through github.com), so the README embeds those URLs; a
+  replaced clip needs a new upload and URL.
 - The phone-mic streaming firmware (`music_portal`), the first music show (`music_3d`), the earlier pattern
   firmwares (`patterns_3d`, `patterns_layered`, `patterns_1d`), the static-camera calibration (`core.py`, `ba.py`,
   the notebook) and older (2020–2023) scripts are only in git history.
