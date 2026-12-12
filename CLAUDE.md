@@ -140,7 +140,7 @@ The default branch is `main`.
 ## Calibration pipeline
 
 1. Flash `calibrate_blinker` (`just pio <port> calibrate_blinker`).
-2. Record one handheld walk-around video (guide in README).
+2. Record one handheld walk-around video (guide in `docs/calibration.md`).
 3. `xmas-calibrate VIDEO [--header PATH] [--force]` (`just calibrate VIDEO` passes
    `--header Arduino/music_layered/coordinates.h`): track blobs and decode IDs -> keyframes
    -> pycolmap SfM on the bulbs (no room texture) -> triangulate bulbs -> orient/normalize (z = walk-circle axis,

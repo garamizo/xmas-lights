@@ -12,7 +12,7 @@ numbers in the results table at the end. No phone is needed: the monitor page is
 - Serial monitor with timestamps (the song test needs them):
   `pio device monitor -d Arduino/music_layered -p <port> -f time` (115200 baud). Leave it running and save the
   output (`... | tee run.log`) for each step.
-- `just board-relay tail` on the home PC (the firewall rule in the README first): `status.txt` and `events.txt`.
+- `just board-relay tail` on the home PC (the firewall rule in [firmware.md](firmware.md#board-telemetry) first): `status.txt` and `events.txt`.
 - The once-per-second stats line. These fields matter here:
   `audio: mic <0/1> overruns <n> missed <n> init_fail <n> restarts <n>, hop <mean>/<max> ms (mean/max; front .. core 0,
   back .. core 1) ... level <dBFS>, gain <dB> ... disc <n>` | `draw: <fps> fps, p99 <ms>, max <ms>, age p95 <ms>` |
@@ -115,7 +115,7 @@ Default build, music playing.
 
 1. "Alexa, turn on / off <device>", "set <device> to 30 %", "brighten <device>" (the Sinric Pro device
    name). Each acts within a few seconds; the music reaction and the page keep running.
-2. Dark boot. Run `just board-relay tail` on the home PC (the firewall rule in the README first).
+2. Dark boot. Run `just board-relay tail` on the home PC (the firewall rule in [firmware.md](firmware.md#board-telemetry) first).
    - Alexa on at 100 %, reset the board: dark, then a 3 s ramp; `events.txt` has `ev=led why=restored power=1`.
    - "Alexa, turn off <device>", reset the board: it stays dark; `ev=led why=restored power=0`. The `pwr_ms` and
      `lvl_ms` fields say how long after connecting Sinric sent the stored state.

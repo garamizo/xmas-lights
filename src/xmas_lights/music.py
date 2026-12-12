@@ -9,7 +9,7 @@ transition and observation tables. `write_header` turns them into `Arduino/music
 beat frames for `synth_clip(seed)`.
 
 madmom is imported lazily: only `export_tables`, `export_header` and `golden` need it (a git install
-pinned to `MADMOM_COMMIT`; see README). The model is CC BY-NC-SA 4.0 (non-commercial use).
+pinned to `MADMOM_COMMIT`; see docs/firmware.md). The model is CC BY-NC-SA 4.0 (non-commercial use).
 """
 import argparse
 import collections
