@@ -105,9 +105,9 @@ The default branch is `main`.
     `docs/music_layered_board_test.md`. `just lights-music-layered <port>`.
   - `common/` — `alexa.h` (Alexa on/off + brightness, Sinric Pro in its own core-0 task; `music_layered` owns WiFi
     and calls `alexa_begin_sinric(max, stack, true)`: state-only, it reads `alexa_brightness()`,
-    `alexa_connected()`, `alexa_task()`; state-only mode also has a restore window, open from boot until the
-    firmware closes it, in which brightness requests set the level only, and an observer called from each callback
-    with the resulting state; `alexa_begin` with its own background WiFi is unused now),
+    `alexa_connected()`, `alexa_task()`; in state-only mode the restore window starts open and reopens
+    for 5 s on every Sinric connection. Brightness and adjust requests set only the level during that window.
+    An observer reports the resulting state after each callback. `alexa_begin` with its own background WiFi is unused now),
     `credentials.h` (`WIFI_SSID`, `WIFI_PASS`, `APP_KEY`, `APP_SECRET`, `LIGHT_ID`; gitignored, template
     `credentials.example.h`), `mic_pins.h` (INMP441 GPIO defaults: SCK 14, WS 27, SD 4, L/R to GND; shared by
     `music_layered` and `mic_test`).

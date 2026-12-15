@@ -55,7 +55,7 @@ def test_level_semantics_kept(host):
 
 
 def test_window_starts_open_before_any_frame(host):
-    o = host("restore_off_then_level")   # no window call at all; power off; brightness 80
+    o = host("restore_off_then_level")   # before first connect; power off; brightness 80
     assert o["bright"] == "0"
     assert o["cb0"] == "power,0,100,1" and o["cb1"] == "level,0,80,1"
 
@@ -69,8 +69,12 @@ def test_restore_window_on_takes_restored_level(host):
 
 
 def test_after_window_brightness_turns_on_as_before(host):
-    o = host("window_closed")            # power off; window closed; brightness 50
-    assert o["bright"] == "50" and o["cb1"] == "level,1,50,0"
+    o = host("window_closed")            # window closed, power off, brightness 50
+    assert o["bright"] == "50" and o["cb2"] == "level,1,50,0"
+
+
+def test_window_stays_open_offline_then_expires_after_connection(host):
+    assert host("window_timing") == {"offline": "1", "early": "1", "late": "0"}
 
 
 def test_observer_sees_connects(host):
@@ -82,7 +86,7 @@ def test_legacy_ignores_window(host):
     assert host("legacy_window")["fastled"] == "102"   # brightness 40 of 255 with the window open: on as before
 
 
-# The dark boot: alexa.h's restore window driven by music_layered's LED gate (led_gate.h), brightness as the
+# The dark boot: alexa.h's restore window and music_layered's LED gate (led_gate.h), brightness as the
 # sketch computes it (min of a 0 -> 64 ramp over 3 s from the decision and Alexa's level), max 64.
 def test_combined_restored_off_with_level_before_first_frame(host):
     o = host("combo_off_level_early")    # power off and brightness 80 at t=0, connect at 2 s
@@ -107,3 +111,16 @@ def test_combined_offline_then_restore_off(host):
 def test_combined_brightness_at_window_edge(host):
     o = host("combo_edge")               # connect 2 s, power off 2.1 s; brightness 80 at 6.9 s and 7.1 s
     assert o["bright_at_7.0"] == "0" and o["bright_at_7.2"] != "0"   # the documented boundary
+
+
+def test_reconnect_restored_brightness_keeps_off_until_live_command(host):
+    o = host("combo_reconnect")
+    assert (o["bright_at_9"], o["bright_at_13.76"], o["bright_at_14.99"]) == ("0", "0", "0")
+    assert o["bright_at_15"] == "32"  # 50% at exactly 5 s is a live command
+
+
+def test_reconnect_protects_first_callback_and_renews_without_restarting_ramp(host):
+    o = host("combo_reconnect_early")
+    assert o["bright_at_10"] == "0"  # no flash before the restored off
+    assert o["bright_at_16"] == "0"  # adjustment sets the level only
+    assert o["bright_at_16.01"] == "32"  # explicit on takes effect immediately

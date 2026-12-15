@@ -489,9 +489,6 @@ static void led_gate_tick(int64_t now) {
   in.connected_us = first_connect_us, in.power_us = first_power_us;
   const int64_t level_us = first_level_us;
   portEXIT_CRITICAL(&gate_mux);
-#ifndef NO_ALEXA
-  if (alexa_up) alexa_restore_window(gate::restore_window_open(in));
-#endif
   if (!led_gate.step(in)) return;
   ramp_start_us = now;
   int power = 1, level = 100;

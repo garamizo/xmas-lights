@@ -28,7 +28,7 @@ def t(tmp_path_factory):
 
 def test_gate_restored(t):
     # connect at 2 s, first power callback at 2.3 s
-    assert t("gate_restored") == {"why": "restored", "decided_ms": "2300", "window_at_4s": "1", "window_at_8s": "0"}
+    assert t("gate_restored") == {"why": "restored", "decided_ms": "2300"}
 
 
 def test_gate_no_state(t):
@@ -37,7 +37,7 @@ def test_gate_no_state(t):
 
 
 def test_gate_offline(t):
-    assert t("gate_offline") == {"why": "offline", "decided_ms": "60000", "window_at_70s": "1"}
+    assert t("gate_offline") == {"why": "offline", "decided_ms": "60000"}
 
 
 def test_gate_no_alexa(t):

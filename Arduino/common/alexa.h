@@ -5,14 +5,14 @@
 // The callbacks only set FastLED's brightness (one byte); loop() keeps drawing and showing on core 1.
 // State-only mode (alexa_begin_sinric(.., true)) leaves FastLED alone: the firmware owns WiFi and the LED
 // brightness and reads alexa_brightness() (power + level, one atomic word) in its draw loop.
-// State-only mode also has a restore window (open from boot; the firmware closes it with
-// alexa_restore_window(false)): Sinric Pro's restore sends the stored power and brightness as two ordinary
-// requests in no known order, and a brightness request normally switches the power too. While the window is
-// open, brightness and adjust requests set the level only, so a restored "off" stays off. An optional
-// observer (alexa_set_observer, before alexa_begin_sinric) is called from inside each callback, on the Sinric
-// task, with the resulting state and whether the window was open.
+// In state-only mode the restore window starts open and reopens for 5 s on every Sinric connection.
+// Sinric Pro sends the stored power and brightness as two ordinary requests in either order.
+// While the window is open, brightness and adjust requests set the level only, so a restored "off"
+// stays off. An optional observer (alexa_set_observer, before alexa_begin_sinric) runs inside each
+// callback on the Sinric task with the resulting state and whether the window was open.
 #pragma once
 #include <atomic>
+#include <esp_timer.h>
 #include <FastLED.h>
 #include <WiFi.h>
 #include "SinricPro.h"
@@ -26,14 +26,15 @@ static uint8_t alexa_max = 255;
 static bool alexa_state_only = false;
 static TaskHandle_t alexa_task_handle = nullptr;
 static std::atomic<bool> alexa_link{false};  // Sinric Pro connected (set by its task, read by the stats line)
-static std::atomic<bool> alexa_window{true};  // restore window (state-only mode only), open from boot
+// Only the Sinric task accesses the window. A restore can arrive before the next draw loop iteration.
+static constexpr int64_t kAlexaRestoreUs = 5000000;
+static int64_t alexa_last_connect_us = -1;
 
 enum class AlexaCb : uint8_t { kPower, kLevel, kConnected, kDisconnected };
 using AlexaObserver = void (*)(AlexaCb what, uint32_t packed_state, bool in_window);
 static std::atomic<AlexaObserver> alexa_observer{nullptr};
 
 static void alexa_set_observer(AlexaObserver f) { alexa_observer = f; }
-static void alexa_restore_window(bool open) { alexa_window = open; }
 
 static uint32_t alexa_pack(bool power, int level) { return (power ? 1u << 8 : 0u) | (uint32_t)level; }
 static bool alexa_power_of(uint32_t s) { return s & (1u << 8); }
@@ -51,7 +52,9 @@ static void alexa_apply() {
   if (!alexa_state_only) FastLED.setBrightness(alexa_brightness());
 }
 
-static bool alexa_in_window() { return alexa_state_only && alexa_window.load(); }
+static bool alexa_in_window() {
+  return alexa_state_only && (alexa_last_connect_us < 0 || esp_timer_get_time() - alexa_last_connect_us < kAlexaRestoreUs);
+}
 
 static void alexa_notify(AlexaCb what, bool in_window) {
   if (AlexaObserver f = alexa_observer.load()) f(what, alexa_state.load(), in_window);
@@ -97,6 +100,7 @@ static bool alexa_begin_sinric(uint8_t max_brightness, uint32_t stack_bytes, boo
   light.onBrightness(alexa_on_brightness);
   light.onAdjustBrightness(alexa_on_adjust);
   SinricPro.onConnected([] {
+    alexa_last_connect_us = esp_timer_get_time();
     alexa_link = true;
     Serial.println("Connected to SinricPro");
     alexa_notify(AlexaCb::kConnected, alexa_in_window());

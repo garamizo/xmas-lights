@@ -21,10 +21,15 @@ static void observe(AlexaCb what, uint32_t packed, bool in_window) {  // prints 
          in_window ? 1 : 0);
 }
 
+static void connect_and_wait() {
+  stub.on_connected();
+  sim_now_us += 5000000;
+}
+
 // The sketch's dark boot, simulated in 10 ms steps: the observer keeps the first connect and power times (as
-// the sketch does), the gate drives the window, and the brightness is min(ramp 0 -> 64 over 3 s, Alexa's).
-struct Step { int ms; int kind; int v; };  // kind 0 power, 1 brightness, 3 connect
-static int64_t first_connect_us = -1, first_power_us = -1, sim_now_us = 0;
+// the sketch does), the brightness is min(ramp 0 -> 64 over 3 s, Alexa's).
+struct Step { int ms; int kind; int v; };  // kind 0 power, 1 brightness, 2 adjust, 3 connect, 4 disconnect
+static int64_t first_connect_us = -1, first_power_us = -1;
 static void sim_observe(AlexaCb what, uint32_t, bool) {
   if (what == AlexaCb::kConnected && first_connect_us < 0) first_connect_us = sim_now_us;
   if (what == AlexaCb::kPower && first_power_us < 0) first_power_us = sim_now_us;
@@ -40,10 +45,10 @@ static int simulate(const Step *steps, int n_steps, const int *print_ms, const c
     for (int i = 0; i < n_steps; i++)
       if (steps[i].ms == ms) {
         if (steps[i].kind == 3) stub.on_connected();
+        else if (steps[i].kind == 4) stub.on_disconnected();
         else fire(steps[i].kind, steps[i].v);
       }
     const gate::Inputs in{sim_now_us, true, first_connect_us, first_power_us};
-    alexa_restore_window(gate::restore_window_open(in));
     if (g.step(in)) ramp_start_us = sim_now_us;
     int ramp = 0;
     if (ramp_start_us >= 0) {
@@ -64,7 +69,7 @@ int main(int argc, char **argv) {
   const char *s = argv[1];
   if (!strcmp(s, "state_only")) {
     CHECK(alexa_begin_sinric(64, 8192, true), "begin_sinric returned false");
-    alexa_restore_window(false);  // live commands (the restore window starts open)
+    connect_and_wait();
     fire(0, 0);
     printf("b0=%d\n", alexa_brightness());
     fire(1, 40);
@@ -89,7 +94,7 @@ int main(int argc, char **argv) {
     printf("ok=%d\nhandle_null=%d\n", ok, alexa_task() == nullptr);
   } else if (!strcmp(s, "levels")) {  // legacy semantics: 0 turns off, turn-on after 0 gives 100, adjust clamps
     CHECK(alexa_begin_sinric(100, 8192, true), "begin");
-    alexa_restore_window(false);
+    connect_and_wait();
     fire(1, 0);
     printf("a=%d\n", alexa_brightness());
     fire(0, 1);
@@ -117,10 +122,19 @@ int main(int argc, char **argv) {
   } else if (!strcmp(s, "window_closed")) {
     alexa_set_observer(observe);
     CHECK(alexa_begin_sinric(100, 8192, true), "begin");
+    connect_and_wait();
     fire(0, 0);
-    alexa_restore_window(false);
     fire(1, 50);
     printf("bright=%d\n", alexa_brightness());
+  } else if (!strcmp(s, "window_timing")) {
+    CHECK(alexa_begin_sinric(100, 8192, true), "begin");
+    sim_now_us = 70000000;
+    printf("offline=%d\n", alexa_in_window());
+    stub.on_connected();
+    sim_now_us += 2000000;
+    printf("early=%d\n", alexa_in_window());
+    sim_now_us += 4000000;
+    printf("late=%d\n", alexa_in_window());
   } else if (!strcmp(s, "connects")) {
     alexa_set_observer(observe);
     CHECK(alexa_begin_sinric(100, 8192, true), "begin");
@@ -153,6 +167,20 @@ int main(int argc, char **argv) {
     const int pr[] = {65000, 76000, 90000};
     const char *lb[] = {"65", "76", "90"};
     CHECK(!SIM(st, pr, lb, 90000), "sim");
+  } else if (!strcmp(s, "combo_reconnect")) {
+    // Already off. Sinric reconnects and replays off, then 100% brightness 30 ms later.
+    const Step st[] = {{0, 3, 0}, {6000, 0, 0}, {9000, 4, 0}, {10000, 3, 0},
+                       {13730, 0, 0}, {13760, 1, 100}, {15000, 1, 50}};
+    const int pr[] = {9000, 13760, 14990, 15000};
+    const char *lb[] = {"9", "13.76", "14.99", "15"};
+    CHECK(!SIM(st, pr, lb, 15000), "sim");
+  } else if (!strcmp(s, "combo_reconnect_early")) {
+    // Level arrives before the next frame. Another reconnect renews protection, even for adjustments.
+    const Step st[] = {{0, 3, 0}, {6000, 0, 0}, {9000, 4, 0}, {10000, 3, 0}, {10000, 1, 80},
+                       {10030, 0, 0}, {12000, 4, 0}, {13000, 3, 0}, {16000, 2, -30}, {16010, 0, 1}};
+    const int pr[] = {10000, 16000, 16010};
+    const char *lb[] = {"10", "16", "16.01"};
+    CHECK(!SIM(st, pr, lb, 16010), "sim");
   } else if (!strcmp(s, "combo_edge")) {  // window closes 5 s after the 2 s connect
     const Step st[] = {{2000, 3, 0}, {2100, 0, 0}, {6900, 1, 80}, {7100, 1, 80}};
     const int pr[] = {7000, 7200};

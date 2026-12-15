@@ -122,6 +122,11 @@ Default build, music playing.
    - Router off, reset the board: dark for 60 s, then on; with the router back, `ev=led why=offline` arrives
      (queued meanwhile).
 
+3. Turn the tree off with Alexa and let Sinric reconnect without resetting the board. Check for
+   `ev=sinric link=0` followed by `link=1` with the same boot number. During the first 5 s, restored
+   brightness should log both `win=1` and `power=0` and the LEDs should stay dark.
+   After 5 s, ask Alexa to set brightness to 50 %. The LEDs should turn on.
+
 Pass: all commands act; no light before the decision; a restored "off" stays dark.
 
 ## 6. Flicker (pass/fail), then music

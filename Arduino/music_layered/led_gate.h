@@ -53,10 +53,4 @@ struct LedGate {
   }
 };
 
-// alexa.h's restore window: open from boot until 5 s after the first Sinric connect, whatever was decided, so a
-// restored brightness that follows a restored power still only sets the level.
-inline bool restore_window_open(const Inputs& in) {
-  return in.alexa && (in.connected_us < 0 || in.now_us - in.connected_us < kNoStateUs);
-}
-
 }  // namespace gate
