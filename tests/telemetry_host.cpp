@@ -295,15 +295,16 @@ int main(int argc, char** argv) {
     const tele::Event evs[] = {
         ev(tele::Ev::kBoot, 43, 0, 0, 0, "power_on", "streaming"),
         ev(tele::Ev::kLed, 0, 80, 310, -1, "restored"),
-        ev(tele::Ev::kAlexa, 1, 50, 0),
+        ev(tele::Ev::kAlexa, 0, 20, 1, 0, "blocked_on"),
         ev(tele::Ev::kSinric, 1),
         ev(tele::Ev::kWifi, 0, 201),
         ev(tele::Ev::kServer, 1),
         ev(tele::Ev::kAudio, 1, 3),
         ev(tele::Ev::kMusic, 1),
         ev(tele::Ev::kPattern, 0, 0, 0, 0, "rings"),
+        ev(tele::Ev::kPowerStore, 0, 0, 0, 0, "save"),
     };
-    for (int i = 0; i < 9; i++) {
+    for (int i = 0; i < 10; i++) {
       char line[tele::kMaxLine], key[8];
       CHECK(tele::format_event(line, sizeof line, {1, 2, 5000, (uint32_t)i}, evs[i]) > 0, "format %d", i);
       snprintf(key, sizeof key, "l%d", i);

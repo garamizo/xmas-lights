@@ -52,9 +52,12 @@ The default branch is `main`.
     `min(ramp, Alexa level)`, Alexa's 100 % = `LED_BRIGHTNESS`. Dark boot (`led_gate.h`, host-tested in
     `tests/test_telemetry.py` and, with `alexa.h`'s restore window, `tests/test_alexa.py`): brightness 0 until
     Sinric Pro's restore delivers a power callback (`restored`), or 5 s after the first connect without one
-    (`no_state`, on), or 60 s after boot (`offline`, on), or at once without Alexa (`no_alexa`); then a 0 -> level
-    ramp over 3 s. Telemetry (`telemetry.h`, host-tested in `tests/test_telemetry.py`): a status line every 10 s
-    (aggregated over the 10 one-second stats ticks) and event lines (boot, led, alexa, sinric, wifi, server,
+    (`no_state`), or 60 s after boot (`offline`), or at once without Alexa (`no_alexa`). When on, it ramps
+    up over 3 s. `power_store.h` keeps the power bit in NVS (`mlayered` key `power`). The draw loop saves the
+    first accepted power setting and changes only. A saved OFF survives timeouts and task startup failure.
+    Without a saved value timeouts default to on. `NO_ALEXA` diagnostics ignore the saved bit.
+    Telemetry (`telemetry.h`, host-tested in `tests/test_telemetry.py`): a status line every 10 s
+    (aggregated over the 10 one-second stats ticks) and event lines (boot, led, power, alexa, sinric, wifi, server,
     audio, mic, music, pattern; queued in a 32-deep drop-oldest ring from any task, at most 3 lines sent per
     second, status included: lwIP holds only 3 packets while it looks up the PC's address) over UDP (lwIP socket,
     non-blocking `sendto`, numeric `LOG_HOST` only) to the board relay (`src/xmas_lights/board_relay.py`,
@@ -107,6 +110,7 @@ The default branch is `main`.
     and calls `alexa_begin_sinric(max, stack, true)`: state-only, it reads `alexa_brightness()`,
     `alexa_connected()`, `alexa_task()`; in state-only mode the restore window starts open and reopens
     for 5 s on every Sinric connection. Brightness and adjust requests set only the level during that window.
+    OFF always takes effect. A request to turn an off tree on during restore is logged as `cmd=blocked_on`.
     An observer reports the resulting state after each callback. `alexa_begin` with its own background WiFi is unused now),
     `credentials.h` (`WIFI_SSID`, `WIFI_PASS`, `APP_KEY`, `APP_SECRET`, `LIGHT_ID`; gitignored, template
     `credentials.example.h`), `mic_pins.h` (INMP441 GPIO defaults: SCK 14, WS 27, SD 4, L/R to GND; shared by

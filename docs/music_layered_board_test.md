@@ -61,8 +61,8 @@ Default build: `just lights-music-layered <port>`.
 
 1. Boot. Check: every `boot allocation ... ok`; the tree stays dark until the LED gate decides (`ev=led why=...`:
    `restored` when Sinric Pro sends the stored power state, `no_state` 5 s after connecting without one, `offline`
-   60 s after boot, `no_alexa` at once without Alexa, e.g. `-DNO_ALEXA`), then ramps up over 3 s; the playlist runs
-   with no viewer connected. Record the boot line `free heap ... largest block`.
+   60 s after boot, `no_alexa` at once without Alexa, e.g. `-DNO_ALEXA`). When on, it ramps up over 3 s.
+   The playlist runs with no viewer connected. Record the boot line `free heap ... largest block`.
 2. Record `heap` and `largest` from the first stats line after `server up`, and again from the first line
    with `sinric 1`.
 3. Play music near the tree for 10 minutes, with the page open on a phone and a PC. During the run:
@@ -117,17 +117,17 @@ Default build, music playing.
    name). Each acts within a few seconds; the music reaction and the page keep running.
 2. Dark boot. Run `just board-relay tail` on the home PC (the firewall rule in [firmware.md](firmware.md#board-telemetry) first).
    - Alexa on at 100 %, reset the board: dark, then a 3 s ramp; `events.txt` has `ev=led why=restored power=1`.
-   - "Alexa, turn off <device>", reset the board: it stays dark; `ev=led why=restored power=0`. The `pwr_ms` and
-     `lvl_ms` fields say how long after connecting Sinric sent the stored state.
-   - Router off, reset the board: dark for 60 s, then on; with the router back, `ev=led why=offline` arrives
-     (queued meanwhile).
+   - Turn the tree off. Wait for `ev=power op=save power=0`. Reset the board and verify
+     `ev=power op=load power=0` and `ev=led why=restored power=0`. The tree stays dark.
+   - Reset with WiFi unavailable. A saved OFF should stay dark past 60 s. Restore WiFi and check for
+     `ev=led why=offline power=0`. Repeat with a saved ON and expect a ramp after 60 s.
+3. With the tree off, let Sinric reconnect twice without resetting the board. Check for `ev=sinric link=0`
+   followed by `link=1` with the same boot number. For the first 5 s, a restored brightness logs
+   `cmd=level` and an incoming ON logs `cmd=blocked_on`. Both should have `win=1` and `power=0` in the log
+   and neither should light the LEDs. After 5 s, set brightness to 50 %. Expect the LEDs to turn on and
+   one `ev=power op=save power=1`. Changing to 60 % should produce no further save.
 
-3. Turn the tree off with Alexa and let Sinric reconnect without resetting the board. Check for
-   `ev=sinric link=0` followed by `link=1` with the same boot number. During the first 5 s, restored
-   brightness should log both `win=1` and `power=0` and the LEDs should stay dark.
-   After 5 s, ask Alexa to set brightness to 50 %. The LEDs should turn on.
-
-Pass: all commands act; no light before the decision; a restored "off" stays dark.
+Pass if OFF survives restarts and reconnects, and live commands work after the restore interval.
 
 ## 6. Flicker (pass/fail), then music
 

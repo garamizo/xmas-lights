@@ -8,8 +8,12 @@
   explosions, the pattern holds while a song plays and changes between songs (a gap in the music, a tempo jump,
   or 4 minutes at most).
 - Alexa (Sinric Pro) turns it on and off and sets the brightness (Alexa's 100 % = `-DLED_BRIGHTNESS`, default
-  64). At boot the tree stays dark until Alexa's stored on/off state arrives (on after 5 s without one, or after
-  60 s offline), then ramps up over 3 s.
+  64). The ESP32 remembers power in non-volatile storage (NVS). Brightness still comes from Sinric Pro.
+  The tree stays dark at boot until a power request arrives, 5 s pass after connecting, or it spends 60 s
+  offline. It then ramps up over 3 s only if on. Without a saved value, the timeout defaults to on.
+- For the first 5 s of every Sinric connection, including after a restart, OFF takes priority. A brightness
+  update sets only the level. If the tree is off, the board ignores ON during this interval because a
+  replayed ON looks identical to a live command. Repeat a genuine ON after the 5 s have passed.
 - `http://<board ip>/` (the address is printed at boot) is a read-only monitor: microphone level, tracker meters
   (activation trace, beat confidence, tempo), the show and the board's numbers; two viewers at once (a third is
   refused). `/log` lists the last 16 boots (reset reason, how far each got, uptime).
@@ -55,6 +59,12 @@ Alexa commands, Sinric and WiFi connects and drops, microphone init failures and
 changes) over UDP to the home PC. A relay there dates them and appends them to
 `~/.local/share/xmas-lights/board-log/status.txt` and `events.txt`, with its own `relay silent` / `relay heard`
 lines when the board goes quiet.
+
+For a suspected unexpected turn-on, check `ev=alexa` for the resulting `power`, the restore window
+(`win=1` while active) and `cmd=power`, `cmd=level` or `cmd=blocked_on`. The ESP32 logs `ev=power`
+when loading or saving power. A first boot with no saved value shows `op=load power=-1`. The first
+accepted power setting initializes the key. Further writes happen only on changes. A failed write
+(`op=failed`) retries after 5 s. If NVS cannot open (`op=unavailable`), protection still works in RAM.
 
 ```bash
 just board-relay install     # systemd user service; survives reboots (reinstall from the main checkout after a merge)

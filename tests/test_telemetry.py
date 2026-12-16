@@ -94,19 +94,20 @@ def test_text_values_have_no_spaces(t):
 
 
 def test_event_lines(t):
-    o = t("event_lines")  # one of each kind, l0..l8
-    lines = [_line(o, f"l{i}") for i in range(9)]
+    o = t("event_lines")  # l0..l9
+    lines = [_line(o, f"l{i}") for i in range(10)]
     assert all(line.startswith("e id=") for line in lines)
     tail = [line.split()[5:] for line in lines]
     assert tail[0] == ["ev=boot", "rr=power_on", "prev_stage=streaming", "prev_up=43"]
     assert tail[1] == ["ev=led", "why=restored", "power=0", "level=80", "pwr_ms=310", "lvl_ms=-"]
-    assert tail[2] == ["ev=alexa", "power=1", "level=50", "win=0"]
+    assert tail[2] == ["ev=alexa", "power=0", "level=20", "win=1", "cmd=blocked_on"]
     assert tail[3] == ["ev=sinric", "link=1"]
     assert tail[4] == ["ev=wifi", "link=0", "reason=201"]
     assert tail[5] == ["ev=server", "ok=1"]
     assert tail[6] == ["ev=audio", "live=1", "gen=3"]
     assert tail[7] == ["ev=music", "on=1"]
     assert tail[8] == ["ev=pattern", "name=rings"]
+    assert tail[9] == ["ev=power", "op=save", "power=0"]
 
 
 def test_boot_without_previous_record(t):

@@ -3,10 +3,11 @@
 // tests/test_telemetry.py and, with alexa.h's restore window, by tests/test_alexa.py.
 //
 // Decision, once, in this order:
-//   no_alexa  Alexa is not running (NO_ALEXA, its task failed, or the boot allocation failed): on at once;
+//   no_alexa  Alexa is not running (NO_ALEXA, its task failed, or the boot allocation failed): decide at once;
 //   restored  Sinric Pro's restore delivered a power callback: Alexa's state decides (off stays dark);
-//   no_state  Sinric connected but no power callback within 5 s: on;
-//   offline   not decided 60 s after boot (no WiFi or no Sinric): on, since Alexa cannot turn it on offline.
+//   no_state  Sinric connected but no power callback within 5 s: use local power;
+//   offline   not decided 60 s after boot (no WiFi or no Sinric): use local power.
+// Local power defaults to on if nothing was saved. NO_ALEXA diagnostics always start on.
 // The firmware starts its 0 -> level ramp at the decision and caps the brightness with Alexa's level, so a
 // late "off" still turns the tree off.
 #pragma once

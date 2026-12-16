@@ -123,4 +123,27 @@ def test_reconnect_protects_first_callback_and_renews_without_restarting_ramp(ho
     o = host("combo_reconnect_early")
     assert o["bright_at_10"] == "0"  # no flash before the restored off
     assert o["bright_at_16"] == "0"  # adjustment sets the level only
-    assert o["bright_at_16.01"] == "32"  # explicit on takes effect immediately
+    assert o["bright_at_16.01"] == "0"  # even a power-on request cannot undo off during restore
+    assert o["bright_at_18"] == "32"  # live on at the boundary, no new ramp
+
+
+def test_dec16_second_reconnect_cannot_turn_tree_back_on(host):
+    assert host("overnight") == {"first": "0", "reply": "0", "second": "0", "level": "0", "live": "12"}
+
+
+def test_power_store_persists_changes_once_and_retries_failures(host):
+    assert host("store")["writes"] == "4"
+
+
+def test_saved_off_rejects_on_after_brightness_and_reports_actual_power(host):
+    o = host("saved_off")
+    assert o["cb2"] == "blocked_on,0,20,1"
+    assert o["blocked"] == "0" and o["live"] == "12"
+
+
+def test_saved_off_survives_offline_timeout_and_late_first_connect(host):
+    assert host("saved_off_offline") == {"bright_at_65": "0", "bright_at_79": "0", "bright_at_80": "32"}
+
+
+def test_saved_off_survives_no_state_timeout(host):
+    assert host("saved_off_no_state") == {"bright_at_10": "0", "bright_at_11": "64"}

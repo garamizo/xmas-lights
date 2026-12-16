@@ -7,8 +7,9 @@
 // brightness and reads alexa_brightness() (power + level, one atomic word) in its draw loop.
 // In state-only mode the restore window starts open and reopens for 5 s on every Sinric connection.
 // Sinric Pro sends the stored power and brightness as two ordinary requests in either order.
-// While the window is open, brightness and adjust requests set the level only, so a restored "off"
-// stays off. An optional observer (alexa_set_observer, before alexa_begin_sinric) runs inside each
+// While the window is open, brightness and adjust requests set the level only. OFF always wins over
+// a replayed ON, including an OFF loaded from NVS before the task starts. Live ON requests in these
+// five seconds also need to be repeated. An optional observer (alexa_set_observer) runs inside each
 // callback on the Sinric task with the resulting state and whether the window was open.
 #pragma once
 #include <atomic>
@@ -30,7 +31,7 @@ static std::atomic<bool> alexa_link{false};  // Sinric Pro connected (set by its
 static constexpr int64_t kAlexaRestoreUs = 5000000;
 static int64_t alexa_last_connect_us = -1;
 
-enum class AlexaCb : uint8_t { kPower, kLevel, kConnected, kDisconnected };
+enum class AlexaCb : uint8_t { kPower, kLevel, kConnected, kDisconnected, kBlockedOn };
 using AlexaObserver = void (*)(AlexaCb what, uint32_t packed_state, bool in_window);
 static std::atomic<AlexaObserver> alexa_observer{nullptr};
 
@@ -39,6 +40,9 @@ static void alexa_set_observer(AlexaObserver f) { alexa_observer = f; }
 static uint32_t alexa_pack(bool power, int level) { return (power ? 1u << 8 : 0u) | (uint32_t)level; }
 static bool alexa_power_of(uint32_t s) { return s & (1u << 8); }
 static int alexa_level_of(uint32_t s) { return s & 0xFF; }
+
+// Called in setup before the Sinric task can deliver any commands.
+static void alexa_init_power(bool power) { alexa_state = alexa_pack(power, 100); }
 
 static uint8_t alexa_brightness() {
   uint32_t s = alexa_state.load();
@@ -70,11 +74,18 @@ static void alexa_set_level(int level) {
 }
 
 static bool alexa_on_power(const String &, bool &state) {
-  int level = alexa_level_of(alexa_state.load());
+  const bool win = alexa_in_window();
+  const uint32_t current = alexa_state.load();
+  if (win && state && !alexa_power_of(current)) {
+    state = false;  // Sinric uses this reference for the reply. Report the actual state.
+    alexa_notify(AlexaCb::kBlockedOn, win);
+    return true;
+  }
+  int level = alexa_level_of(current);
   if (state && level == 0) level = 100;  // "turn on" after dimming to 0 must light up
   alexa_state = alexa_pack(state, level);
   alexa_apply();
-  alexa_notify(AlexaCb::kPower, alexa_in_window());
+  alexa_notify(AlexaCb::kPower, win);
   return true;
 }
 

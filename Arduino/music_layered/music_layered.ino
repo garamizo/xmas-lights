@@ -18,9 +18,10 @@
 //
 // Dark boot (led_gate.h): the LEDs stay dark from power-up until Alexa's stored on/off state arrives through
 // Sinric Pro's restore (alexa.h's restore window keeps a restored brightness from switching it on), then ramp
-// to Alexa's level over 3 s; with no state 5 s after Sinric connects, or nothing decided 60 s after boot, the
-// tree turns on. Telemetry (telemetry.h): a status line every 10 s and an event line as things happen, over
-// UDP to the board relay on the home PC (LOG_HOST:LOG_PORT, src/xmas_lights/board_relay.py), which dates them
+// over 3 s. The 5 s no-state and 60 s offline fallbacks respect the power bit saved in NVS. An OFF
+// stays dark through stale ON requests in the restore window on every connection.
+// Telemetry (telemetry.h): a status line every 10 s and an event line as things happen, over UDP
+// to the board relay on the home PC (LOG_HOST:LOG_PORT, src/xmas_lights/board_relay.py), which dates them
 // into events.txt and status.txt.
 #include <FastLED.h>
 #include <Preferences.h>
@@ -43,6 +44,7 @@
 #include "song.h"
 #ifndef NO_ALEXA
 #include "../common/alexa.h"
+#include "power_store.h"
 #endif
 #include "mic_audio.h"
 #include "monitor_server.h"
@@ -107,6 +109,9 @@ static bool alexa_up = false;         // the Sinric task runs: Alexa's level cap
 audio::BootLog g_boot_log = {};
 static audio::BootRecord* boot_rec = nullptr;
 static Preferences prefs;
+#ifndef NO_ALEXA
+static PowerStore power_store;
+#endif
 static bool streamed = false, full_bright = false;
 static int64_t next_log_save_us = 60000000;
 
@@ -210,10 +215,11 @@ static void tele_push(const tele::Event& e) { tele_ring.push(e); }
 static void tele_push(const tele::Event&) {}
 #endif
 
-// Alexa's power and level as 0..LED_BRIGHTNESS; LED_BRIGHTNESS without Alexa (NO_ALEXA, or its task failed).
+// Even if the task fails to start, honour a saved OFF. NO_ALEXA remains a standalone diagnostic.
 static uint8_t alexa_level() {
 #ifndef NO_ALEXA
   if (alexa_up) return alexa_brightness();
+  if (!alexa_power_of(alexa_state.load())) return 0;
 #endif
   return LED_BRIGHTNESS;
 }
@@ -298,10 +304,8 @@ static void tele_tick(int64_t now, const audio::BoardStats& b, float fps, float 
     const int64_t t1 = esp_timer_get_time();
     int sinric = 0, power = 1, level = 100;
 #ifndef NO_ALEXA
-    if (alexa_up) {
-      const uint32_t st_alexa = alexa_state.load();
-      sinric = alexa_connected() ? 1 : 0, power = alexa_power_of(st_alexa) ? 1 : 0, level = alexa_level_of(st_alexa);
-    }
+    const uint32_t st_alexa = alexa_state.load();
+    sinric = alexa_connected() ? 1 : 0, power = alexa_power_of(st_alexa) ? 1 : 0, level = alexa_level_of(st_alexa);
 #endif
     const tele::Now s{(int)WiFi.RSSI(), tx_dbm(), sinric, power, level, (int)FastLED.getBrightness(),
                       audio_live ? 1 : 0, detector.music() ? 1 : 0, bpm(detector.song_tempo_s()),
@@ -327,11 +331,9 @@ static layered::ShowInfo show_info(float front_ms, float back_ms, const MicAudio
   li.bursts = bursts_total;
   li.power = 1, li.level = 100;
 #ifndef NO_ALEXA
-  if (alexa_up) {
-    const uint32_t a = alexa_state.load();
-    li.power = alexa_power_of(a) ? 1 : 0, li.level = alexa_level_of(a);
-    li.sinric = alexa_connected();
-  }
+  const uint32_t a = alexa_state.load();
+  li.power = alexa_power_of(a) ? 1 : 0, li.level = alexa_level_of(a);
+  li.sinric = alexa_connected();
 #endif
   li.bright = FastLED.getBrightness();
   snprintf(li.led, sizeof li.led, "%s", ramp_start_us < 0 ? "-" : gate::why_name(led_gate.why));
@@ -493,10 +495,8 @@ static void led_gate_tick(int64_t now) {
   ramp_start_us = now;
   int power = 1, level = 100;
 #ifndef NO_ALEXA
-  if (alexa_up) {
-    const uint32_t a = alexa_state.load();
-    power = alexa_power_of(a) ? 1 : 0, level = alexa_level_of(a);
-  }
+  const uint32_t a = alexa_state.load();
+  power = alexa_power_of(a) ? 1 : 0, level = alexa_level_of(a);
 #endif
   const auto after_connect_ms = [&](int64_t t) -> int32_t {
     return t >= 0 && in.connected_us >= 0 ? (int32_t)((t - in.connected_us) / 1000) : -1;
@@ -611,6 +611,13 @@ void setup() {
 #endif
   }
 
+#ifndef NO_ALEXA
+  const int saved_power = boot_rec ? power_store.load(prefs) : -1;
+  if (saved_power >= 0) alexa_init_power(saved_power != 0);
+  tele_push(tele_event(tele::Ev::kPowerStore, esp_timer_get_time(), saved_power, 0, 0, 0,
+                       boot_rec ? "load" : "unavailable"));
+#endif
+
   const esp_partition_t* part = esp_ota_get_running_partition();
   Serial.printf("music_layered: free heap %u bytes, largest block %u bytes at boot; partition %s (%u KB)\n",
                 free_before, largest_before, part ? part->label : "?", part ? (unsigned)(part->size / 1024) : 0u);
@@ -683,14 +690,18 @@ void setup() {
     // the .ino converter would prototype a named function above alexa.h's types.)
     alexa_set_observer([](AlexaCb what, uint32_t packed, bool in_window) {
       const int64_t now = esp_timer_get_time();
+      const bool power_cb = what == AlexaCb::kPower || what == AlexaCb::kBlockedOn;
       portENTER_CRITICAL(&gate_mux);
       if (what == AlexaCb::kConnected && first_connect_us < 0) first_connect_us = now;
-      if (what == AlexaCb::kPower && first_power_us < 0) first_power_us = now;
+      if (power_cb && first_power_us < 0) first_power_us = now;
       if (what == AlexaCb::kLevel && first_level_us < 0) first_level_us = now;
       portEXIT_CRITICAL(&gate_mux);
-      if (what == AlexaCb::kPower || what == AlexaCb::kLevel)
-        tele_push(tele_event(tele::Ev::kAlexa, now, alexa_power_of(packed) ? 1 : 0, alexa_level_of(packed), in_window));
-      else
+      if (power_cb || what == AlexaCb::kLevel) {
+        const bool power = alexa_power_of(packed);
+        if (what == AlexaCb::kPower || !in_window) power_store.request(power);
+        const char* cmd = what == AlexaCb::kBlockedOn ? "blocked_on" : power_cb ? "power" : "level";
+        tele_push(tele_event(tele::Ev::kAlexa, now, power, alexa_level_of(packed), in_window, 0, cmd));
+      } else
         tele_push(tele_event(tele::Ev::kSinric, now, what == AlexaCb::kConnected ? 1 : 0));
     });
     alexa_up = alexa_begin_sinric(LED_BRIGHTNESS, SINRIC_STACK, true);
@@ -749,6 +760,15 @@ void loop() {
   FastLED.setBrightness(
       std::min(audio::boot_brightness(now, ramp_start_us, 0, LED_BRIGHTNESS, kRampUs), alexa_level()));
   FastLED.show();
+#ifndef NO_ALEXA
+  if (boot_rec && alexa_up) {
+    int power;
+    const auto result = power_store.flush(prefs, now, power);
+    if (result != PowerStore::Result::kIdle)
+      tele_push(tele_event(tele::Ev::kPowerStore, now, power, 0, 0, 0,
+                           result == PowerStore::Result::kSaved ? "save" : "failed"));
+  }
+#endif
   if (!full_bright && ramp_start_us >= 0 && now - ramp_start_us >= kRampUs) {
     full_bright = true;
     boot_stage(audio::BootStage::kFullBrightness, now);

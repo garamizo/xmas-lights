@@ -4,6 +4,7 @@
 #include <string.h>
 #include "../Arduino/common/alexa.h"
 #include "../Arduino/music_layered/led_gate.h"
+#include "../Arduino/music_layered/power_store.h"
 
 #define CHECK(cond, ...) do { if (!(cond)) { fprintf(stderr, "FAIL: " __VA_ARGS__); fputc('\n', stderr); return 1; } } while (0)
 
@@ -16,10 +17,24 @@ static void fire(int kind, int v) {  // 0 power, 1 brightness, 2 adjust
 
 static int n_cb = 0;
 static void observe(AlexaCb what, uint32_t packed, bool in_window) {  // prints cb<i>=<what>,<power>,<level>,<win>
-  static const char *names[] = {"power", "level", "connected", "disconnected"};
+  static const char *names[] = {"power", "level", "connected", "disconnected", "blocked_on"};
   printf("cb%d=%s,%d,%d,%d\n", n_cb++, names[(int)what], alexa_power_of(packed) ? 1 : 0, alexa_level_of(packed),
          in_window ? 1 : 0);
 }
+
+struct FakePrefs {
+  int value = -1, writes = 0;
+  bool fail = false;
+  uint8_t getUChar(const char *key, uint8_t fallback) {
+    return !strcmp(key, "power") && value >= 0 ? value : fallback;
+  }
+  size_t putUChar(const char *key, uint8_t power) {
+    ++writes;
+    if (fail || strcmp(key, "power")) return 0;
+    value = power;
+    return 1;
+  }
+};
 
 static void connect_and_wait() {
   stub.on_connected();
@@ -32,7 +47,7 @@ struct Step { int ms; int kind; int v; };  // kind 0 power, 1 brightness, 2 adju
 static int64_t first_connect_us = -1, first_power_us = -1;
 static void sim_observe(AlexaCb what, uint32_t, bool) {
   if (what == AlexaCb::kConnected && first_connect_us < 0) first_connect_us = sim_now_us;
-  if (what == AlexaCb::kPower && first_power_us < 0) first_power_us = sim_now_us;
+  if ((what == AlexaCb::kPower || what == AlexaCb::kBlockedOn) && first_power_us < 0) first_power_us = sim_now_us;
 }
 static int simulate(const Step *steps, int n_steps, const int *print_ms, const char *const *labels, int n_print,
                     int end_ms) {
@@ -167,6 +182,85 @@ int main(int argc, char **argv) {
     const int pr[] = {65000, 76000, 90000};
     const char *lb[] = {"65", "76", "90"};
     CHECK(!SIM(st, pr, lb, 90000), "sim");
+  } else if (!strcmp(s, "store")) {
+    FakePrefs prefs;
+    PowerStore store;
+    using R = PowerStore::Result;
+    int out;
+    CHECK(store.load(prefs) == -1 && store.flush(prefs, 0, out) == R::kIdle, "uninitialized");
+    store.request(false);
+    CHECK(store.flush(prefs, 1, out) == R::kSaved && prefs.value == 0, "initial off");
+    PowerStore reboot;
+    CHECK(reboot.load(prefs) == 0, "lost off");
+    reboot.request(false);
+    CHECK(reboot.flush(prefs, 2, out) == R::kIdle && prefs.writes == 1, "rewrote unchanged off");
+    reboot.request(true);
+    CHECK(reboot.flush(prefs, 3, out) == R::kSaved && prefs.value == 1, "on");
+    reboot.request(true);
+    CHECK(reboot.flush(prefs, 4, out) == R::kIdle && prefs.writes == 2, "rewrote unchanged on");
+    PowerStore again;
+    CHECK(again.load(prefs) == 1, "lost on");
+    prefs.fail = true;
+    again.request(false);
+    CHECK(again.flush(prefs, 5, out) == R::kFailed && prefs.value == 1, "failed write");
+    prefs.fail = false;
+    CHECK(again.flush(prefs, 6, out) == R::kIdle && prefs.writes == 3, "retry storm");
+    CHECK(again.flush(prefs, 5000005, out) == R::kSaved && prefs.value == 0, "retry");
+    prefs.value = 3;
+    CHECK(again.load(prefs) == -1, "corrupt key");
+    printf("writes=%d\n", prefs.writes);
+  } else if (!strcmp(s, "saved_off")) {
+    FakePrefs prefs{0};
+    PowerStore store;
+    alexa_init_power(store.load(prefs) != 0);
+    alexa_set_observer(observe);
+    CHECK(alexa_begin_sinric(64, 8192, true), "begin");
+    stub.on_connected();
+    fire(1, 20);
+    fire(0, 1);
+    printf("blocked=%d\n", alexa_brightness());
+    sim_now_us = 5000000;
+    fire(0, 1);
+    printf("live=%d\n", alexa_brightness());
+  } else if (!strcmp(s, "saved_off_offline")) {
+    alexa_init_power(false);
+    const Step st[] = {{75000, 3, 0}, {78000, 0, 1}, {78030, 1, 20}, {80000, 1, 50}};
+    const int pr[] = {65000, 79000, 80000};
+    const char *lb[] = {"65", "79", "80"};
+    CHECK(!SIM(st, pr, lb, 80000), "sim");
+  } else if (!strcmp(s, "saved_off_no_state")) {
+    alexa_init_power(false);
+    const Step st[] = {{2000, 3, 0}, {11000, 0, 1}};
+    const int pr[] = {10000, 11000};
+    const char *lb[] = {"10", "11"};
+    CHECK(!SIM(st, pr, lb, 11000), "sim");
+  } else if (!strcmp(s, "overnight")) {
+    CHECK(alexa_begin_sinric(64, 8192, true), "begin");
+    connect_and_wait();
+    fire(1, 20);
+    fire(0, 0);
+    // Dec 16, boot 700. The second reconnect brought ON 3518 ms after link-up.
+    stub.on_disconnected();
+    sim_now_us = 17518264000LL;
+    stub.on_connected();
+    sim_now_us += 3638000;
+    fire(0, 0);
+    sim_now_us += 33000;
+    fire(1, 20);
+    printf("first=%d\n", alexa_brightness());
+    stub.on_disconnected();
+    sim_now_us = 28397594000LL;
+    stub.on_connected();
+    sim_now_us += 3518000;
+    bool on = true;
+    stub.on_power("", on);
+    printf("reply=%d second=%d\n", on, alexa_brightness());
+    sim_now_us += 32000;
+    fire(1, 20);
+    printf("level=%d\n", alexa_brightness());
+    sim_now_us += 1450000;
+    fire(0, 1);
+    printf("live=%d\n", alexa_brightness());
   } else if (!strcmp(s, "combo_reconnect")) {
     // Already off. Sinric reconnects and replays off, then 100% brightness 30 ms later.
     const Step st[] = {{0, 3, 0}, {6000, 0, 0}, {9000, 4, 0}, {10000, 3, 0},
@@ -177,10 +271,10 @@ int main(int argc, char **argv) {
   } else if (!strcmp(s, "combo_reconnect_early")) {
     // Level arrives before the next frame. Another reconnect renews protection, even for adjustments.
     const Step st[] = {{0, 3, 0}, {6000, 0, 0}, {9000, 4, 0}, {10000, 3, 0}, {10000, 1, 80},
-                       {10030, 0, 0}, {12000, 4, 0}, {13000, 3, 0}, {16000, 2, -30}, {16010, 0, 1}};
-    const int pr[] = {10000, 16000, 16010};
-    const char *lb[] = {"10", "16", "16.01"};
-    CHECK(!SIM(st, pr, lb, 16010), "sim");
+                       {10030, 0, 0}, {12000, 4, 0}, {13000, 3, 0}, {16000, 2, -30}, {16010, 0, 1}, {18000, 0, 1}};
+    const int pr[] = {10000, 16000, 16010, 18000};
+    const char *lb[] = {"10", "16", "16.01", "18"};
+    CHECK(!SIM(st, pr, lb, 18000), "sim");
   } else if (!strcmp(s, "combo_edge")) {  // window closes 5 s after the 2 s connect
     const Step st[] = {{2000, 3, 0}, {2100, 0, 0}, {6900, 1, 80}, {7100, 1, 80}};
     const int pr[] = {7000, 7200};

@@ -16,7 +16,7 @@ namespace tele {
 
 constexpr int kMaxLine = 400;
 
-enum class Ev : uint8_t { kBoot, kLed, kAlexa, kSinric, kWifi, kServer, kAudio, kMusic, kPattern, kMic };
+enum class Ev : uint8_t { kBoot, kLed, kAlexa, kSinric, kWifi, kServer, kAudio, kMusic, kPattern, kMic, kPowerStore };
 
 // What one second's send may contain: at most kLinesPerTick lines, the status line (when due) among them. While
 // lwIP looks up the PC's hardware address (after boot, after each reconnect, or when its entry expires) it holds
@@ -40,7 +40,8 @@ inline SendPlan send_plan(bool linked, bool status_due) {
 //            (rr= prev_stage= prev_up=)
 //   led      text decision, a power 0/1, b level 0..100, c / d power / level callback ms after connect, -1 none
 //            (why= power= level= pwr_ms= lvl_ms=)
-//   alexa    a power, b level, c in the restore window (power= level= win=)
+//   alexa    a power, b level, c in the restore window, text power/level/blocked_on (power= level= win= cmd=)
+//   power    text load/save/failed/unavailable, a stored or requested power, -1 unknown (op= power=)
 //   sinric   a connected (link=)
 //   wifi     a connected; connected: b RSSI, c channel (link=1 rssi= ch=); lost: b IDF reason (link=0 reason=)
 //   server   a started (ok=)
@@ -292,7 +293,12 @@ inline int format_event(char* out, size_t cap, const Header& h, const Event& e) 
       detail::ms_or_dash(o, "pwr_ms", e.c);
       detail::ms_or_dash(o, "lvl_ms", e.d);
       break;
-    case Ev::kAlexa: o.add(" ev=alexa power=%d level=%d win=%d", (int)e.a, (int)e.b, (int)e.c); break;
+    case Ev::kAlexa:
+      o.add(" ev=alexa power=%d level=%d win=%d cmd=%s", (int)e.a, (int)e.b, (int)e.c, detail::clean(e.text, t1));
+      break;
+    case Ev::kPowerStore:
+      o.add(" ev=power op=%s power=%d", detail::clean(e.text, t1), (int)e.a);
+      break;
     case Ev::kSinric: o.add(" ev=sinric link=%d", (int)e.a); break;
     case Ev::kWifi:
       if (e.a) o.add(" ev=wifi link=1 rssi=%d ch=%d", (int)e.b, (int)e.c);
