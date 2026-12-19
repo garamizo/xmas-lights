@@ -1,4 +1,4 @@
-# CLAUDE.md
+# AGENTS.md
 
 Christmas-tree LED controller plus a camera-based calibration that recovers the 3D position
 of every bulb, so the firmware can draw space-dependent patterns that react to music.
